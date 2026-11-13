@@ -2,6 +2,32 @@
 
 ## [Unreleased] — May 28, 2026
 
+### Full component review fixes (2026-11-13)
+
+- **Added** `specs/README.md`, the component specification for the deployment script, preflight, every phase, the orchestrator backend and UI, the hosted gateway and sandbox, the add-ons, teardown and the public tickets. Each component states its inputs, behavior contract, verification commands, known limits and status.
+- **Added** portable hosted deployment. `hosted/Deploy-HostedOrchestrator.ps1` takes `-DeploymentProfile` (a PSD1 file in `hosted/profiles/`; `jbatl.psd1` holds the `hls.jbatl.dev` values and `example.psd1` is a template), `-GitHubRepo` and `-DnsZone`. The registry, vault and storage names are parameters; when they are not set, the script derives deterministic names. The script checks that the signed-in `gh` user is an admin of `-GitHubRepo` instead of checking for one fixed account.
+- **Added** `-AllowedDomains` to the hosted deployment script. At deploy time, the script resolves each domain to its Entra tenant through OpenID discovery and adds that tenant to `HLS_ALLOWED_TENANTS`. Approving a domain admits every account in its tenant. Consumer Microsoft-account tenants are refused.
+- **Changed** the hosted allowlist defaults. A fork gets no default allowlist, and a fresh deployment with an empty allowlist stops. On a redeploy, the live gateway allowlist stays authoritative: the script keeps the live users and tenants unless you pass `-AllowedUsers`, `-AllowedTenants` or `-AllowedDomains`. A redeploy also reuses the live registry, vault, storage account and custom domain. `hosted/README.md` documents the access policy of `hls.jbatl.dev`: Microsoft employees in the Microsoft tenant plus three operator accounts.
+- **Changed** the gateway to take the sandbox registry from `HLS_SANDBOX_IMAGE` instead of a fixed registry name.
+- **Changed** the WardFlow bundle. It packages `caldova-cardio` and `rayfin-wardflow-persona-app`, and the build stops when either directory is missing at the target commit. `-WardflowCommit none` builds an empty bundle for forks without WardFlow. The sandbox UI build stage uses `node:22-bookworm-slim`, as the Rayfin app engines require.
+- **Fixed** repeat alert emails for a device that keeps alerting. `scripts/deploy_clinical_activator.py` builds a stateful Reflex rule: the KQL source returns one row per device with `alert_active`, and the rule fires when `alert_active` becomes greater than 0. A device sends one email per alert episode; it can send another only after it has had no qualifying alert for the cooldown window. `Deploy-All.ps1` passes `-AlertCooldownMinutes` (default 10) as `--cooldown-minutes`. Before, the parameter defaulted to 15 and was never passed.
+- **Fixed** `-AlertTierThreshold` having no effect. `Deploy-All.ps1` passes it as `--min-tier` (`WARNING`, `URGENT` or `CRITICAL`; default `URGENT`). Before, the Reflex source always used CRITICAL and URGENT.
+- **Fixed** phase switches. `-Phase3` and `-Phase5` no longer deploy the bedside activator, and `-Phase3` skips Phase 7. The bedside activator runs on full runs and on `-Phase4`.
+- **Fixed** `-RunEval` checking the wrong device count. `Deploy-All.ps1` passes the expected device associations (115 with the TCGA cohort, else 100), the resource group and the subscription to the evaluation harness.
+- **Fixed** the evaluation's Eventstream gate stopping on a transient state after a capacity resume. A Failed node is terminal only when no node is creating, updating, pausing or resuming, the stream is not waiting for this run's resume, and 180 s have passed since the resume. Failures on streams that the run did not touch still stop the gate at once.
+- **Fixed** patient fan-out in the Population Health & Quality model. Its patient relationships pointed to `agg_quality_measures.patient_id`, which is not unique. The six patient relationships now point to a new `dim_patient` table, which phase 5 fills with the distinct patient IDs of seven patient-level tables. If `dim_patient` is empty while those tables have rows, the run stops.
+- **Fixed** duplicate `dim_hcc` keys. The table has one row per `hcc_code` (19 codes), and `run_pipeline` uses the one module-level CMS-HCC mapping list.
+- **Fixed** empty `AppointmentDim.LocationKey` values in POA. Synthetic appointments carry a Location participant, and the demo bundle includes the Location resources.
+- **Fixed** FHIR loader failures on throttling. All loader calls share one HTTP session that retries HTTP 429, 5xx and connection errors with backoff, and each response's status is still checked.
+- **Fixed** teardown leaving companion items behind. Teardown deletes the UserDataFunction and SQL database items of every known Rayfin app, also when the app backend is already gone.
+- **Fixed** preflight results lost when the script printed extra output. The backend parses the last complete JSON document in the preflight output and logs a parse failure with an excerpt.
+- **Fixed** cancellation on Linux and macOS. Each PowerShell run starts in its own process group, and cancel or shutdown stops the whole group. The kill refuses the server's own process group and runs only when the process leads its group. A finished or failed run always leaves the active-process table.
+- **Added** learned stage ETAs. The backend records the duration of each succeeded phase and add-on (the last 20 per stage) in `stage_eta_samples.json` in its data directory. A hosted sandbox also reads the other sandboxes' samples read-only from `HLS_SHARED_DATA_DIR` and skips peer files over 512 KiB. `GET /api/stage-etas` returns the median of each stage that has at least 3 samples. The deploy wizard and the phase monitor use built-in estimates for the other stages.
+- **Changed** the device sign-in link to a button. It copies the user code and opens the Microsoft device page in a new tab.
+- **Fixed** add-on handling of a missing WardFlow checkout. All add-ons use one `WARDFLOW_ROOT` resolver. When WardFlow is missing, the rayfin add-on skips only the WardFlow persona app and deploys the three repository apps. Alert-recipient warnings show in the add-on status and clear at the start of each run.
+- **Added** `npm test` to `orchestrator-ui` (Vitest 3.2.7).
+- **Fixed** `rayfin-imaging` lint. The app has an ESLint 9 flat configuration, and the keyboard-handler and effect findings are fixed.
+
 ### CMA TMDL-only deployment (2026-11-12)
 
 - **Changed** CMA semantic-model deployment to use the repo TMDL as its only source. Python HDS deployment creates or updates the CMA model and report before the vendor Power BI deployer runs. The duplicate PowerShell CMA finalization step is removed; no model rewrite runs after enrichment. Repeat deployments retain the existing model and report IDs.
@@ -41,6 +67,48 @@
 - **Added** the companion URL to the cardiology add-on resources (`rayfinUrl`) and to the Container App as `CALDOVA_RAYFIN_APP_URL`. Any failure in these steps fails the cardiology add-on. The add-on also fails if the Container App has no `CALDOVA_AUTH_CLIENT_ID`, so it never builds an unauthenticated bundle.
 - **Fixed** new-instance cardiology redeployments losing the existing Rayfin origin. Without current-instance history, the add-on recovers the installed CORS origins or companion link before phase 8 reconciles its registration. An interrupted deployment can recover registered SPA origins from the existing single-tenant registration only when its estate owner tag and exact app callback match. Lookup errors, invalid origins, or an unowned registration fail before that reconciliation.
 - **Fixed** cardiology add-on reruns refused by preflight when the US data-zone quota of every candidate model is in use. As phase 8 does, preflight now accepts the candidate model that the environment already runs (a `DataZoneStandard` deployment in the `cardiology-app` AI account of `rg-<workspace>-cardio`). Only a new environment or an explicitly requested model needs 50K TPM of free quota.
+
+### Hosted sandbox hardening and add-on runtime (2026-11-07 to 2026-11-10)
+
+- **Changed** the hosted Azure sign-in seal. The AES key now comes from the per-sandbox gateway key, with the user's `tid:oid` bound in as HKDF info. The old key came from `tid:oid` alone, so any sandbox on the shared Azure Files root could decrypt another user's refresh token. A seal under an old key is decrypted once and sealed again with the current key. If that fails, the old seal is deleted.
+- **Added** hotfix validation for hosted sandboxes. A hotfix tar in the sandbox's own `HLS_DATA_DIR` applies only when its `.hls-hotfix-commit` member equals the image's `HLS_IMAGE_COMMIT`. Any other tar is renamed `<name>.rejected` and is not unpacked. Tars in the shared root are refused. A failed unpack stops the sandbox at start. Applied tars apply again at boot while their marker matches the image.
+- **Changed** the sandbox image build. `Deploy-HostedOrchestrator.ps1` archives one resolved commit and passes it as the `HLS_IMAGE_COMMIT` build argument. The Dockerfile rejects a value that is not a 40-character SHA.
+- **Changed** shared run-history import. Peer snapshots open read-only (`mode=ro`), and nothing is written into a peer directory. Imported runs carry `customStatus.importedFrom`; they do not count as active runs, and restart recovery skips them. An import replaces only unknown IDs and earlier imports, never a run that this sandbox owns.
+- **Fixed** continuation phase skips. The skip decision uses the latest outcome of each phase across the continuation chain, so an older failure no longer blocks a phase that a newer attempt completed.
+- **Changed** Databricks metastore-pause continuations to live in `orchestrator/shared/continuations.py`, so a hot reload of `activities.addons` keeps them.
+- **Fixed** the sandbox image for add-ons. The orchestrator venv installs `utilities/repository-data-requirements.lock`, so the rayfin add-on finds `pyarrow`. The image ships the repo-root `scripts/` directory, so the researcher persona, clinical activator and SpO2 stopwatch steps can run.
+- **Fixed** the Databricks OneLake interop step failing with "Expected exactly one clinical_lakehouse, found 0". The step lists Fabric items again before the lookup, because the rayfin add-on creates the lakehouses later in the same run. When the Rayfin lakehouses are absent, the step is marked skipped with the reason.
+- **Fixed** the rayfin add-on's Silver TCGA check. It imported a function that does not exist and queried columns that HDS Silver does not have. It now reads `identifier_string` for the GDC TCGA barcode over pyodbc and ODBC Driver 18. `04-unity-catalog-bootstrap.sh` treats `DELTA_FEATURE_DROP_FEATURE_NOT_PRESENT` as an already-dropped `catalogManaged` feature, so reruns succeed.
+- **Fixed** recovered PowerShell retries counted as errors. The log classifier uses the explicit `[INFO]`, `[WARN]` and `[ERROR]` tags before keyword matches, so a recovered retry no longer forces an HDS pipeline rerun.
+- **Changed** the demonstration add-on steps (ticket 012). The rayfin add-on runs TCGA cohort seeding (default on), the researcher persona (opt-in `enable_researcher_persona`), the SpO2 alert stopwatch and clinical activator (default on; needs an alert email) and Databricks interop (default on). A failed step raises with the script's error output, and a missing script raises. `Deploy-All.ps1` calls `scripts/deploy_clinical_activator.py` instead of its inline Reflex builder.
+- **Added** elapsed timers to the deployment history and a final duration to the phase monitor ("Completed in", "Failed (…)", "Cancelled (…)"). A finished run uses `completedAt` or the backend `durationSeconds` before the sum of phase durations.
+- **Added** a "100% synthetic / public de-identified data" badge with a HIPAA Safe Harbor note to the rayfin-imaging header.
+
+### Az PowerShell tokens, HDS run reuse and Reflex retries (2026-11-09)
+
+- **Changed** the Az PowerShell preflight check. When the Azure CLI is signed in and no Az context exists, the check reports "delegated to Azure CLI". When neither is signed in, it reports "Not logged in to Azure PowerShell".
+- **Added** a process-scoped `Get-AzAccessToken` shim to `Deploy-All.ps1`. When the Az context is missing or belongs to another tenant, the shim gets tokens with `az account get-access-token --tenant <expected>`. It refuses a token for any other tenant.
+- **Changed** `-SeedTcgaCohort` in `Deploy-All.ps1` to default to `$false`. The orchestrator passes `-SeedTcgaCohort:$true` only when the rayfin add-on will seed the TCGA cohort; Deploy-All then sizes the emulator for 115 devices instead of 100.
+- **Added** `-ReseedData` and `-ReuseRunsStartedAfterUtc` to the HDS pipeline calls. A Completed Fabric pipeline run is reused only when it started after the current deployment began. `-ReseedData` never reuses a run.
+- **Fixed** Reflex creation in `scripts/deploy_clinical_activator.py`. Each Fabric call is tried up to eight times on HTTP 429, a 5xx status, a 403 `RequestDeniedByInboundPolicy` response or a network error. The wait honours `Retry-After` and is capped at 60 s. Before it sends a create again, the script lists the Reflex items and reuses one that exists.
+- **Changed** the ontology v1 probe in `phase-4/deploy-ontology.ps1`. An ontology counts as legacy v1 only when its `getDefinition` call succeeds and returns no `.tmdl` part. A failed probe or a failed DELETE stops the deployment. The LRO wait limit is 5 minutes.
+
+### Continuations, LRO handling and add-on inputs (2026-10-27 to 2026-10-28)
+
+- **Fixed** Phase 7 Eventstream and PayerOpsActivator updates. Each update polls its own LRO. A `Failed` or `Cancelled` status stops the deployment with the operation body.
+- **Changed** continuation skips. A succeeded "HDS SOURCE DEPLOYMENT" or "HDS PIPELINES" phase sets `skip_hds_source`.
+- **Fixed** Phase 4 Fabric REST timeouts. Each call has a 60 s timeout and is retried up to six times. On a continuation, Phase 4 skips when `ClinicalDeviceOntology` and the clinical Data Agents already exist.
+- **Changed** the cardiology resource prefix. `DeployRequest` accepts 3–12 lowercase letters or digits that start with a letter, and the derived prefix is capped at 12 characters.
+- **Fixed** Databricks CLI runs without tenant context. The add-on exports `ARM_TENANT_ID` from the expected tenant.
+- **Added** history-backed add-on inputs. The Databricks environment and admin group, cardiology location, prefix, app and reviewer users, and chat model and version keep recent values and offer built-in suggestions.
+- **Added** a region fallback. When the cardiology model quota check fails, the validation panel offers to deploy AI Foundry in the region that preflight suggests.
+
+### Hosted sign-in and deploy wizard (2026-10-09)
+
+- **Fixed** the device-code parser for Azure CLI 2.91. It accepts `https://login.microsoft.com/device` and returns the user code.
+- **Changed** the deploy wizard. It no longer shows mock subscriptions or capacities when Azure is not signed in. It shows "Sign in to Azure to load your accessible subscriptions" or a live-scan warning.
+- **Fixed** hosted sign-out with no Az context. `Disconnect-AzAccount` runs only when `Get-AzContext` returns a context, then `Clear-AzContext` runs, and sign-out returns `signed_out`.
+- **Changed** the saved sign-in target. Only GUID-shaped tenant and subscription IDs persist.
 
 ### Material 3 frontend redesign (2026-10-09)
 

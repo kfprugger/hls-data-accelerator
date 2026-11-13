@@ -111,10 +111,11 @@ This specification defines the complete, verified component architecture of the 
      - Bedside Activator (Phase 5 Step 9) runs only during full platform deployments or as the terminal step of standalone `-Phase4`. It does not run under `-Phase2`, `-Phase3`, `-Phase5`, or `-Phase7`.
      - `-Phase3` sets `$SkipPhase7 = $true`, preventing Phase 7 execution during imaging-only runs.
      - CLI switch `-Phase2` executes Phase 2 (Fabric RTI enrichment, DICOM shortcut, HDS pipelines, and Data Agents), then exits before Phase 3. It does not resume Phase 3 through Phase 7.
-  6. **Evaluation Alignment**: Passes the effective device count (100, 115 with TCGA, or explicit `-DeviceCount`) to `eval/deployment_eval_harness.py` via `--expected-device-associations`.
+  6. **Evaluation Alignment**: Passes the seeded device-association count to `eval/deployment_eval_harness.py` via `--expected-device-associations`: 100, or 115 with `-SeedTcgaCohort`. It also passes `--resource-group` and `--subscription`. `-DeviceCount` sizes only the telemetry emulator; it does not change the expected count.
   7. Supports clean, pinned teardown deleting created Azure resource groups and Fabric items (`-Teardown`).
 - **Verification Commands**:
   - Script AST syntax check: `pwsh -NoProfile -Command "[System.Management.Automation.Language.Parser]::ParseFile('Deploy-All.ps1', [ref]\$null, [ref]\$errors); if (\$errors) { throw \$errors }"`
+  - Deploy-All AST tests (bedside activator guard, `-Phase3` Phase 7 skip, phase-switch evaluation, eval argument bindings, expected device count): `pwsh -NoProfile -File ./test_deploy_logic.ps1`
   - Parallel HDS logic test: `pwsh -NoProfile -File ./test_parallel_hds_deployment.ps1`
   - Retry logic verification: `pwsh -NoProfile -File ./test_phase6_retry_logic.ps1`
 - **Known Limits**: Requires an active Fabric capacity (F2 or higher); capacity pausing blocks pipeline execution.
@@ -541,7 +542,7 @@ This specification defines the complete, verified component architecture of the 
 
 Execute the following offline commands from the repository root to verify syntax, contracts, and component integrity:
 
-### 1. PowerShell Script AST Syntax Checks
+### 1. PowerShell Script AST Checks
 ```bash
 pwsh -NoProfile -Command "
   \$scripts = @(
@@ -564,6 +565,7 @@ pwsh -NoProfile -Command "
   }
   Write-Host 'All PowerShell scripts parsed cleanly.' -ForegroundColor Green
 "
+pwsh -NoProfile -File ./test_deploy_logic.ps1
 ```
 
 ### 2. Infrastructure as Code (Bicep) Validation
