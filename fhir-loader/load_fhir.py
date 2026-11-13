@@ -167,8 +167,8 @@ class FHIRClient:
             params=params or {},
             timeout=60
         )
+        response.raise_for_status()
         result = response.json()
-        return result.get('entry', [])
     
     def get_count(self, resource_type: str) -> int:
         """Get count of resources"""
@@ -178,6 +178,7 @@ class FHIRClient:
             params={'_summary': 'count'},
             timeout=60
         )
+        response.raise_for_status()
         return response.json().get('total', 0)
 
     def bulk_delete_all(self) -> None:
