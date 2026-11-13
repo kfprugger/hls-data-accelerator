@@ -3339,12 +3339,6 @@ async def get_stage_etas_endpoint():
     from shared.stage_eta import get_stage_etas
     return get_stage_etas()
 
-
-@app.get("/api/stage-mapping")
-async def get_stage_mapping_endpoint():
-    """Return canonical stage keys and regex pattern rules used for normalization."""
-    from shared.stage_eta import get_stage_mapping
-    return get_stage_mapping()
 # ── Dismissed Teardowns API ────────────────────────────────────────────
 
 @app.get("/api/dismissed-teardowns")

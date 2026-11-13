@@ -59,10 +59,23 @@ class StageEtaTests(unittest.TestCase):
             ("databricks", "addon_databricks"),
             ("cardiology", "addon_cardiology"),
             ("rayfin", "addon_rayfin"),
+            ("Synthetic FHIR Demo Enrichment", None),
+            ("Phase 1: FHIR $export (catch-up)", None),
+            ("Databricks: Preserve FHIR export", None),
         ]
         for name, expected in test_cases:
             with self.subTest(name=name):
                 self.assertEqual(resolve_stage_key(name), expected)
+
+    def test_stage_title_keys_fixture(self):
+        """Verify every entry in the shared stage_title_keys.json fixture (N-5)."""
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "stage_title_keys.json"
+        data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        for item in data:
+            title = item["title"]
+            expected = item["key"]
+            with self.subTest(title=title):
+                self.assertEqual(resolve_stage_key(title), expected)
 
     def test_recording_rules_valid_duration(self):
         """Positive duration samples are recorded with timestamp and duration only."""
@@ -252,8 +265,10 @@ class StageEtaTests(unittest.TestCase):
         self.assertEqual(ws_eta["median_minutes"], 2.0)
 
     def test_step_name_reconciliations_and_enrichment_removal(self):
-        """Step names are reconciled per R-5 and bare 'enrichment' is rejected."""
-        self.assertEqual(resolve_stage_key("Synthetic FHIR Demo Enrichment"), "phase_1_fhir")
+        """Step names are reconciled per N-1 and unrecorded steps return None."""
+        self.assertIsNone(resolve_stage_key("Synthetic FHIR Demo Enrichment"))
+        self.assertIsNone(resolve_stage_key("Phase 1: FHIR $export (catch-up)"))
+        self.assertIsNone(resolve_stage_key("Databricks: Preserve FHIR export"))
         self.assertIsNone(resolve_stage_key("enrichment"))
         self.assertEqual(resolve_stage_key("Phase 2: Fabric RTI"), "phase_2_rti_ingest")
         self.assertEqual(resolve_stage_key("Phase 2: Fabric RTI Ingest"), "phase_2_rti_ingest")

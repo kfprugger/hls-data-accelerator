@@ -762,8 +762,6 @@ class AddonRunner:
 
     async def databricks(self, fresh_export=False):
         import yaml
-        if hasattr(self, "deployment") and isinstance(self.deployment, dict):
-            ((self.deployment.get("customStatus") or {}).get("addons") or {}).get("databricks", {}).pop("warnings", None)
         cfg = self.config
         await asyncio.to_thread(ensure_providers_registered, cfg, DATABRICKS_PROVIDERS, True, 300)
         root = self.working_copy(ROOT / "azure-databricks/implementation", "databricks")
@@ -993,12 +991,6 @@ class AddonRunner:
         if found:
             if getattr(self, "phase", None) is not None and hasattr(self, "substep") and callable(self.substep):
                 self.substep("Check Databricks alert recipient", "succeeded")
-            if hasattr(self, "deployment") and isinstance(self.deployment, dict):
-                dbx_state = ((self.deployment.get("customStatus") or {}).get("addons") or {}).get("databricks", {})
-                if "warnings" in dbx_state:
-                    dbx_state["warnings"] = [w for w in dbx_state["warnings"] if "Databricks clinical alert stays PAUSED without email" not in w]
-                    if not dbx_state["warnings"]:
-                        dbx_state.pop("warnings", None)
             return email
         msg = (
             f"{email} is not a Databricks workspace user (address must be a workspace user); "
@@ -1165,8 +1157,6 @@ class AddonRunner:
         existing_res = dict(((self.deployment.get("customStatus") or {}).get("addons") or {}).get("rayfin", {}).get("resources") or {})
         rayfin_apps = ("rayfin-health-command-center", "rayfin-clinical-triage-app", "rayfin-imaging", "rayfin-wardflow-persona-app")
         result.update({k: v for k, v in existing_res.items() if k in rayfin_apps and v})
-        if hasattr(self, "deployment") and isinstance(self.deployment, dict):
-            ((self.deployment.get("customStatus") or {}).get("addons") or {}).get("rayfin", {}).pop("warnings", None)
         wardflow_root = None
         try:
             wardflow_root = resolve_wardflow_root()
