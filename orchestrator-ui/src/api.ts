@@ -789,3 +789,20 @@ export async function getStageEtas(): Promise<StageEtasResponse> {
     retry: 1,
   });
 }
+
+export interface StageMappingRule {
+  stage_key: string;
+  patterns: string[];
+}
+
+export interface StageMappingResponse {
+  canonical_keys: string[];
+  patterns: StageMappingRule[];
+}
+
+export async function getStageMapping(): Promise<StageMappingResponse> {
+  return requestJson<StageMappingResponse>(`${API_BASE}/stage-mapping`, {
+    timeoutMs: 10000,
+    retry: 1,
+  });
+}
