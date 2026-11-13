@@ -697,6 +697,7 @@ class AddonRunner:
                         record_stage_sample(f"addon_{name}", duration_sec)
                     except Exception as ex:
                         logger.warning("Could not record addon stage sample for %s: %s", name, ex)
+            except BaseException as exc:
                 state.update(status="failed", detail=str(exc), finishedAt=now())
                 self.phase.update(status="failed", detail=str(exc))
                 self.log(str(exc), "error")
