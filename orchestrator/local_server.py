@@ -2352,6 +2352,8 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
                         substep["status"] = "succeeded"
                         if duration and not substep.get("duration"):
                             substep["duration"] = duration
+    step_start_monotonic: dict[str, float] = {}
+
     def step_callback(event: str, step_name: str, detail: str, duration: str):
         """Handle step events from PowerShell output parser."""
         if event == "step_start":
@@ -2363,6 +2365,16 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
                 if p["status"] == "running":
                     p["status"] = "succeeded"
                     _complete_running_substeps_for_phase(p["phase"])
+                    prior_start = step_start_monotonic.pop(p["phase"], None)
+                    if prior_start is not None:
+                        elapsed_sec = time.monotonic() - prior_start
+                        if elapsed_sec > 0:
+                            try:
+                                from shared.stage_eta import record_stage_sample
+                                record_stage_sample(p["phase"], elapsed_sec)
+                            except Exception as ex:
+                                logger.warning("Could not record stage sample for %s: %s", p["phase"], ex)
+            step_start_monotonic[step_name] = time.monotonic()
             phase = {"phase": step_name, "status": "running"}
             existing_substeps = deployment["customStatus"].setdefault("subStepsByPhase", {}).get(step_name)
             if existing_substeps:
@@ -2377,14 +2389,27 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
                     p["status"] = "succeeded"
                     p["duration"] = duration
                     _complete_running_substeps_for_phase(p["phase"], duration)
+                    phase_start = step_start_monotonic.pop(p["phase"], None) or step_start_monotonic.pop(step_name, None)
+                    if phase_start is not None:
+                        elapsed_sec = time.monotonic() - phase_start
+                        if elapsed_sec > 0:
+                            try:
+                                from shared.stage_eta import record_stage_sample
+                                record_stage_sample(p["phase"], elapsed_sec)
+                            except Exception as ex:
+                                logger.warning("Could not record stage sample for %s: %s", p["phase"], ex)
                     break
         elif event == "step_failed":
+            step_start_monotonic.pop(step_name, None)
             for p in reversed(phases):
                 if p["status"] == "running":
+                    step_start_monotonic.pop(p["phase"], None)
                     p["status"] = "failed"
                     p["detail"] = detail
                     p["duration"] = duration
                     break
+        elif event == "step_skipped":
+            step_start_monotonic.pop(step_name, None)
         elif event == "substep_update":
             _upsert_substep(step_name, detail, duration)
         elif event == "step_warning":
@@ -3248,6 +3273,14 @@ async def add_form_history_endpoint(field: str, value: str):
     return {"message": "Saved"}
 
 
+
+# ── Stage ETA Memory API ──────────────────────────────────────────────
+
+@app.get("/api/stage-etas")
+async def get_stage_etas_endpoint():
+    """Return per-stage median minutes and sample counts learned across runs."""
+    from shared.stage_eta import get_stage_etas
+    return get_stage_etas()
 # ── Dismissed Teardowns API ────────────────────────────────────────────
 
 @app.get("/api/dismissed-teardowns")
@@ -4229,10 +4262,11 @@ if _UI_DIST.is_dir():
 
 
 if __name__ == "__main__":
-    logger.info("Starting local dev server on http://localhost:7071")
+    port = int(os.environ.get("PORT", "7071"))
+    logger.info("Starting local dev server on http://localhost:%d", port)
     logger.info("This calls real Azure/Fabric APIs using your current az login credentials")
     try:
-        uvicorn.run(app, host="0.0.0.0", port=7071, log_level="info", timeout_graceful_shutdown=3)
+        uvicorn.run(app, host="0.0.0.0", port=port, log_level="info", timeout_graceful_shutdown=3)
     except KeyboardInterrupt:
         logger.info("Server stopped by user (Ctrl+C)")
     except SystemExit:

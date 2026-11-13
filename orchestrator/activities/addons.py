@@ -687,10 +687,16 @@ class AddonRunner:
             start = time.monotonic()
             try:
                 result = await getattr(self, name)(fresh_export=fresh_export)
+                duration_sec = time.monotonic() - start
                 state.update(status="succeeded", detail="Deployment completed", resources=result, finishedAt=now())
-                self.phase.update(status="succeeded", duration=f"{(time.monotonic()-start)/60:.1f} min")
+                self.phase.update(status="succeeded", duration=f"{duration_sec/60:.1f} min")
                 cs["completedPhases"] = sum(p.get("status") == "succeeded" for p in self.deployment["output"]["phases"])
-            except BaseException as exc:
+                if duration_sec > 0:
+                    try:
+                        from shared.stage_eta import record_stage_sample
+                        record_stage_sample(f"addon_{name}", duration_sec)
+                    except Exception as ex:
+                        logger.warning("Could not record addon stage sample for %s: %s", name, ex)
                 state.update(status="failed", detail=str(exc), finishedAt=now())
                 self.phase.update(status="failed", detail=str(exc))
                 self.log(str(exc), "error")
