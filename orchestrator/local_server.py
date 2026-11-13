@@ -471,6 +471,12 @@ def _kill_process_group(pid: int, grace_seconds: float = 1.0) -> None:
         pgid = os.getpgid(pid)
     except (ProcessLookupError, OSError):
         return
+    if pgid == os.getpgrp() or pgid != pid:
+        logger.warning(
+            "Refusing to kill process group %d for PID %d (server pgid: %d, expected session leader pgid == pid)",
+            pgid, pid, os.getpgrp(),
+        )
+        return
 
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -2429,15 +2435,7 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
                 if p["status"] == "running":
                     p["status"] = "succeeded"
                     _complete_running_substeps_for_phase(p["phase"])
-                    prior_start = step_start_monotonic.pop(p["phase"], None)
-                    if prior_start is not None:
-                        elapsed_sec = time.monotonic() - prior_start
-                        if elapsed_sec > 0:
-                            try:
-                                from shared.stage_eta import record_stage_sample
-                                record_stage_sample(p["phase"], elapsed_sec)
-                            except Exception as ex:
-                                logger.warning("Could not record stage sample for %s: %s", p["phase"], ex)
+                    step_start_monotonic.pop(p["phase"], None)
             step_start_monotonic[step_name] = time.monotonic()
             phase = {"phase": step_name, "status": "running"}
             existing_substeps = deployment["customStatus"].setdefault("subStepsByPhase", {}).get(step_name)
@@ -2648,6 +2646,7 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
         }
 
     finally:
+        active_processes.pop(instance_id, None)
         touch_hosted_activity()
         _logging.getLogger("activities.invoke_powershell").removeHandler(handler)
         deployment["lastUpdatedTime"] = now_iso()
@@ -3339,6 +3338,13 @@ async def get_stage_etas_endpoint():
     """Return per-stage median minutes and sample counts learned across runs."""
     from shared.stage_eta import get_stage_etas
     return get_stage_etas()
+
+
+@app.get("/api/stage-mapping")
+async def get_stage_mapping_endpoint():
+    """Return canonical stage keys and regex pattern rules used for normalization."""
+    from shared.stage_eta import get_stage_mapping
+    return get_stage_mapping()
 # ── Dismissed Teardowns API ────────────────────────────────────────────
 
 @app.get("/api/dismissed-teardowns")
