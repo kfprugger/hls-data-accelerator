@@ -49,7 +49,7 @@ class StageEtaTests(unittest.TestCase):
             ("Phase 4: Ontology", "phase_4_ontology"),
             ("Phase 4: Ontology Deployment", "phase_4_ontology"),
             ("Phase 4: Ontology-Aware Data Agents", "phase_4_agents"),
-            ("Phase 2: Data Agents", "phase_4_agents"),
+            ("Phase 2: Data Agents", "phase_2_agents"),
             ("Phase 5: Data Activator", "phase_5_alerts"),
             ("Phase 6: CMS Quality Measures", "phase_6_quality"),
             ("Phase 7: Payer RTI & Ops", "phase_7_payer_ops"),
@@ -226,6 +226,72 @@ class StageEtaTests(unittest.TestCase):
         ont_eta = etas["stages"][stage]
         self.assertEqual(ont_eta["sample_count"], 3)
         self.assertEqual(ont_eta["median_minutes"], 4.0)
+
+    def test_hosted_mode_does_not_double_count_own_samples(self):
+        """In hosted mode, samples in own directory inside shared_data_dir are counted once (R-4)."""
+        own_dir = self.data_dir / "data"
+        own_dir.mkdir(parents=True)
+        shared_dir = self.data_dir / "data-share"
+        own_on_share = shared_dir / "sbx-me"
+        own_on_share.mkdir(parents=True)
+        peer_sandbox = shared_dir / "sbx-peer"
+        peer_sandbox.mkdir()
+
+        # Record 2 samples in own sandbox and 1 in peer
+        record_stage_sample("phase_1_workspace", 120.0, data_dir=own_on_share)
+        record_stage_sample("phase_1_workspace", 180.0, data_dir=own_on_share)
+        record_stage_sample("phase_1_workspace", 60.0, data_dir=peer_sandbox)
+        # Hard link models the bind mount between /data and /data-share/sbx-me
+        os.link(own_on_share / SAMPLES_FILENAME, own_dir / SAMPLES_FILENAME)
+
+        # In hosted mode, data_dir is /data and shared_data_dir is /data-share
+        etas = get_stage_etas(data_dir=own_dir, shared_data_dir=shared_dir, force_refresh=True)
+        ws_eta = etas["stages"]["phase_1_workspace"]
+        # Total samples: 2 own + 1 peer = 3 (NOT 5)
+        self.assertEqual(ws_eta["sample_count"], 3)
+        self.assertEqual(ws_eta["median_minutes"], 2.0)
+
+    def test_step_name_reconciliations_and_enrichment_removal(self):
+        """Step names are reconciled per R-5 and bare 'enrichment' is rejected."""
+        self.assertEqual(resolve_stage_key("Synthetic FHIR Demo Enrichment"), "phase_1_fhir")
+        self.assertIsNone(resolve_stage_key("enrichment"))
+        self.assertEqual(resolve_stage_key("Phase 2: Fabric RTI"), "phase_2_rti_ingest")
+        self.assertEqual(resolve_stage_key("Phase 2: Fabric RTI Ingest"), "phase_2_rti_ingest")
+        self.assertEqual(resolve_stage_key("Shared HDS Infrastructure"), "phase_1_base_infra")
+        self.assertEqual(resolve_stage_key("Phase 1: Shared HDS Infrastructure"), "phase_1_base_infra")
+        self.assertEqual(resolve_stage_key("FHIR Infrastructure Scaffold"), "phase_1_fhir")
+        self.assertEqual(resolve_stage_key("Phase 1: FHIR Infrastructure Scaffold"), "phase_1_fhir")
+
+    def test_data_agents_phase_separation(self):
+        """Phase 2 Data Agents and Phase 4 Ontology-Aware Data Agents map to distinct keys (R-6)."""
+        self.assertEqual(resolve_stage_key("Phase 2: Data Agents"), "phase_2_agents")
+        self.assertEqual(resolve_stage_key("Phase 4: Ontology-Aware Data Agents"), "phase_4_agents")
+        self.assertEqual(resolve_stage_key("Phase 4: Data Agents"), "phase_4_agents")
+
+    def test_canonical_stages_only_schema_and_size_cap(self):
+        """get_stage_etas returns only {'stages'}, canonical keys only, and skips files > 512 KiB (R-9)."""
+        shared_dir = self.data_dir / "data-share"
+        shared_dir.mkdir(parents=True)
+        peer_dir = shared_dir / "sbx-large"
+        peer_dir.mkdir()
+        large_file = peer_dir / SAMPLES_FILENAME
+        # Create a file over 512 KiB
+        large_file.write_text(" " * (513 * 1024), encoding="utf-8")
+
+        good_peer = shared_dir / "sbx-good"
+        good_peer.mkdir()
+        record_stage_sample("phase_1_workspace", 60.0, data_dir=good_peer)
+
+        with self.assertLogs("shared.stage_eta", level="WARNING") as cm:
+            etas = get_stage_etas(shared_data_dir=shared_dir, force_refresh=True)
+
+        # Warning logged for oversized file
+        self.assertTrue(any("Skipping oversized peer sample file" in log for log in cm.output))
+        # Result has only {"stages": ...}
+        self.assertEqual(set(etas.keys()), {"stages"})
+        # All keys in stages are canonical
+        self.assertEqual(set(etas["stages"].keys()), set(CANONICAL_STAGE_KEYS))
+        self.assertEqual(etas["stages"]["phase_1_workspace"]["sample_count"], 1)
 
     def test_api_endpoint_returns_json(self):
         """Test GET /api/stage-etas returns valid schema and status 200."""

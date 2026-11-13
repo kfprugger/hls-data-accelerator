@@ -56,6 +56,8 @@ orchestrator-ui/frontend-stdout.log
 orchestrator-ui/frontend-stderr.log
 orchestrator/orchestrator-session-*.log
 orchestrator/backend-crash-dump.log
+orchestrator/stage_eta_samples.json
+**/stage_eta_samples.json
 .codegraph/
 $null
 

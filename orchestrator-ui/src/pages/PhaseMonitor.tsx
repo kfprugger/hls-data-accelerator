@@ -34,6 +34,7 @@ import {
   type StageEta,
   type StageEtasResponse,
 } from "../api";
+import { getStageKeyForPhase, calculateEta } from "../stageMapping";
 import {
   isMockInstance,
   getMockStatus,
@@ -480,28 +481,87 @@ function getStepWeight(phaseName: string): number {
     }
     return 1;
 }
+type MilestoneDef = {
+    label: string;
+    shortLabel?: string;
+    phaseIndices: number[];
+    namePatterns: string[];
+    position: number;
+    endWeight: number;
+    phaseNumber?: number;
+};
 
-function getStageKeyForPhase(phaseName: string): string | null {
-    const s = phaseName.toUpperCase();
-    if (s.includes("WORKSPACE")) return "phase_1_workspace";
-    if (s.includes("BASE AZURE") || s.includes("AZURE INFRASTRUCTURE") || s.includes("SHARED HDS INFRASTRUCTURE") || s.includes("EMULATOR INFRA")) return "phase_1_base_infra";
-    if (s.includes("FHIR") || s.includes("SYNTHEA")) return "phase_1_fhir";
-    if (s.includes("DICOM LOADER") || s.includes("IMAGINGSTUDY")) return "phase_1_dicom";
-    if (s.includes("RTI INGEST") || s.includes("PHASE 2A") || s.includes("EVENTHOUSE") || s.includes("EVENTSTREAM")) return "phase_2_rti_ingest";
-    if (s.includes("HDS SOURCE") || s.includes("PHASE 2B")) return "phase_3_hds_source";
-    if (s.includes("RTI ENRICHMENT") || s.includes("PHASE 2C") || s.includes("ENRICHMENT")) return "phase_2_rti_enrichment";
-    if (s.includes("HDS PIPELINE") || s.includes("DICOM SHORTCUT") || s.includes("ROW GATES")) return "phase_3_hds_pipelines";
-    if (s.includes("COHORTING") || s.includes("DICOM VIEWER") || s.includes("IMAGING")) return "phase_4_imaging";
-    if (s.includes("DATA AGENT") || s.includes("PATIENT 360") || s.includes("CONVERSATIONAL")) return "phase_4_agents";
-    if (s.includes("ONTOLOGY") || s.includes("DEVICEASSOCIATION")) return "phase_4_ontology";
-    if (s.includes("ACTIVATOR") || s.includes("REFLEX") || s.includes("CLINICALALERT")) return "phase_5_alerts";
-    if (s.includes("QUALITY") || s.includes("CMS") || s.includes("SCORECARD") || s.includes("PDC")) return "phase_6_quality";
-    if (s.includes("PAYER") || s.includes("CLAIM-STREAM") || s.includes("OPS") || s.includes("HEALTHCAREOPS") || s.includes("GRAPH AGENT")) return "phase_7_payer_ops";
-    if (s.includes("DATABRICKS")) return "addon_databricks";
-    if (s.includes("CARDIOLOGY")) return "addon_cardiology";
-    if (s.includes("RAYFIN")) return "addon_rayfin";
-    return null;
-}
+const TEARDOWN_MILESTONES: MilestoneDef[] = [
+    "Preflight", "Front-End Apps", "Databricks Unity Catalog", "Fabric Connections",
+    "Workspace Identity", "Delete Workspace", "Front-End Entra Apps",
+    "Front-End Resource Groups", "Azure Resource Group", "Verification",
+].map((name, index) => ({
+    label: name, phaseIndices: [index], namePatterns: [name], position: 8 + index * 9, endWeight: (index + 1) * 10,
+}));
+
+const MILESTONES: MilestoneDef[] = [
+    { label: "1. Data Fabric Foundation", shortLabel: "Foundation", phaseIndices: [0, 1, 2, 3], namePatterns: ["Fabric Workspace", "Base Azure Infrastructure", "FHIR", "Shared HDS Infrastructure", "DICOM Loader", "ImagingStudy"], position: 8, endWeight: 34, phaseNumber: 1 },
+    { label: "2. Active Patient Telemetry", shortLabel: "Telemetry", phaseIndices: [4, 5, 6], namePatterns: ["Fabric RTI", "Fabric RTI (auto)", "Telemetry", "Eventhouse", "Eventstream", "RTI Phase 2", "Enrichment", "HDS Deployment", "HDS Detection", "HDS Guidance", "Healthcare Data Solutions"], position: 24, endWeight: 46, phaseNumber: 2 },
+    { label: "3. HDS Bridge + Row Gates", shortLabel: "HDS Bridge", phaseIndices: [7], namePatterns: ["DICOM Shortcut", "HDS Pipelines", "Pipeline Triggers", "Row Gates"], position: 40, endWeight: 57, phaseNumber: 3 },
+    { label: "4. Semantic Intelligence & UX", shortLabel: "Semantic UX", phaseIndices: [8, 9, 10], namePatterns: ["Imaging", "Cohorting", "DICOM Viewer", "Direct Lake", "Ontology", "DeviceAssociation", "Data Agent", "Conversational"], position: 56, endWeight: 74, phaseNumber: 4 },
+    { label: "5. Bedside Alerting & Action", shortLabel: "Alerts", phaseIndices: [11], namePatterns: ["Activator", "Reflex"], position: 75, endWeight: 77, phaseNumber: 5 },
+    { label: "6. Population Health & Quality", shortLabel: "Quality", phaseIndices: [12], namePatterns: ["Quality", "Claims", "CMS", "Scorecard", "PDC", "Adherence", "HCC", "RAF", "Readmission", "Utilization", "PMPM", "Star Rating"], position: 92, endWeight: 89, phaseNumber: 6 },
+    { label: "7. Payer RTI & Ops", shortLabel: "Payer Ops", phaseIndices: [13], namePatterns: ["Payer", "Fraud", "HighCost", "CareGap", "claim-stream", "PayerOps", "HealthcareOpsAgent", "Graph Agent"], position: 98, endWeight: 97, phaseNumber: 7 },
+];
+
+const cleanPhaseName = (name: string) => name.toLowerCase()
+    .replace(/^(phase\s*\d+:|\d+[a-z]?\.\s*[^:]+:)/i, "")
+    .replace(/\s*\(auto\)\s*/i, "")
+    .replace(/\s*\(manual\)\s*/i, "")
+    .trim();
+
+const phaseMatchesTemplate = (phase: PhaseInfo, template: PhaseInfo): boolean => {
+    if (phase.phase === template.phase)
+        return true;
+    if (template.id === "phase_5_alerts" && /phase\s*5|data activator|clinicalalertactivator|reflex/i.test(phase.phase))
+        return true;
+    if (template.id === "phase_7_payer_ops" && /payer|claim-stream|healthcareopsagent|graph agent/i.test(phase.phase))
+        return true;
+    const pClean = cleanPhaseName(phase.phase);
+    const templateClean = cleanPhaseName(template.phase);
+    if (pClean === templateClean)
+        return true;
+    if (pClean.includes("workspace") && templateClean.includes("workspace"))
+        return true;
+    if (((pClean.includes("base azure") || pClean.includes("shared hds infrastructure")) && templateClean.includes("base azure")))
+        return true;
+    if (pClean.includes("fhir service") && templateClean.includes("fhir service"))
+        return true;
+    if ((pClean.includes("dicom loader") || pClean.includes("dicom service") || pClean.includes("imagingstudy")) && (templateClean.includes("dicom loader") || templateClean.includes("imagingstudy")))
+        return true;
+    if ((pClean.includes("healthcare data solutions") || pClean.includes("hds guidance") || pClean.includes("hds deployment")) && (templateClean.includes("hds deployment") || templateClean.includes("hds detection")))
+        return true;
+    if (pClean.includes("dicom shortcut") && templateClean.includes("dicom shortcut"))
+        return true;
+    if ((pClean.includes("swa viewer") || pClean.includes("imaging & reporting") || pClean.includes("imaging and reporting")) && (templateClean.includes("swa viewer") || templateClean.includes("direct lake")))
+        return true;
+    if ((pClean.includes("conversational") || pClean.includes("data agents")) && templateClean.includes("conversational"))
+        return true;
+    if (pClean.includes("ontology") && templateClean.includes("ontology"))
+        return true;
+    if ((pClean.includes("reflex alerts") || pClean.includes("data activator")) && templateClean.includes("reflex alerts"))
+        return true;
+    if ((pClean.includes("analytics pipeline") || pClean.includes("cms quality") || pClean.includes("quality")) && templateClean.includes("analytics pipeline"))
+        return true;
+    if ((pClean.includes("payer") || pClean.includes("claim")) && templateClean.includes("payer rti"))
+        return true;
+    if (templateClean === "fabric rti ingest") {
+        const lower = phase.phase.toLowerCase();
+        const isEnrichment = lower.includes("enrichment") || lower.includes("phase 2: fabric rti (") || lower.includes("rti phase 2");
+        return pClean.includes("fabric rti") && !isEnrichment;
+    }
+    if (templateClean === "fabric rti enrichment") {
+        const lower = phase.phase.toLowerCase();
+        const isEnrichment = lower.includes("enrichment") || lower.includes("phase 2: fabric rti (") || lower.includes("rti phase 2");
+        return pClean.includes("fabric rti") && isEnrichment;
+    }
+    return pClean.includes(templateClean) || templateClean.includes(pClean);
+};
 
 export function PhaseMonitor() {
     const styles = useStyles();
@@ -924,53 +984,112 @@ export function PhaseMonitor() {
         acc[level] = (acc[level] ?? 0) + 1;
         return acc;
     }, {} as Record<string, number>);
+    // ── Adaptive milestones: determine active milestones from instance ID ──
+    function getActiveMilestoneNumbers(): Set<number> {
+        const deployConfig = (status?.customStatus as Record<string, unknown>)?.deployConfig as DeploymentConfig | undefined;
+        const id = instanceId ?? "";
+        const pMatch = id.match(/^P(\d+)-/i);
+        const idMilestones = pMatch
+            ? new Set(pMatch[1].split("").map(Number).filter((n) => n >= 1 && n <= 7))
+            : null;
+        if (deployConfig && !isTeardown) {
+            const set = new Set<number>(idMilestones ?? [1]);
+            if (!deployConfig.skip_fabric || !deployConfig.skip_rti_phase2 || instanceId?.startsWith("P"))
+                set.add(2);
+            if (!deployConfig.skip_hds_pipelines)
+                set.add(3);
+            if (!(deployConfig.skip_imaging && deployConfig.skip_data_agents && deployConfig.skip_ontology))
+                set.add(4);
+            if (!deployConfig.skip_activator)
+                set.add(5);
+            if (!deployConfig.skip_quality_measures)
+                set.add(6);
+            if (!deployConfig.skip_phase7)
+                set.add(7);
+            if (set.has(5) && !set.has(6))
+                set.add(6);
+            return set;
+        }
+        if (idMilestones) {
+            if (idMilestones.has(5) && !idMilestones.has(6)) {
+                idMilestones.add(6);
+            }
+            return idMilestones;
+        }
+        if (id.startsWith("ALLPHASES") || id.startsWith("PHASE2+") || id.startsWith("FABRIC"))
+            return new Set([1, 2, 3, 4, 5, 6, 7]);
+        return new Set([1, 2, 3, 4, 5, 6, 7]);
+    }
+    const activeMilestoneNumbers = getActiveMilestoneNumbers();
+    if (!isTeardown && activeMilestoneNumbers.has(7) && !phases.some((p) => /payer|claim-stream|healthcareopsagent|graph agent/i.test(p.phase))) {
+        phases = [...phases, { phase: "7. Payer RTI & Ops: Claim stream, scoring, activator, and agents", status: "pending", milestone: 7 }];
+    }
+    const skippedByConfig = (template: PhaseInfo): boolean => {
+        const deployConfig = (status?.customStatus as Record<string, unknown> | null)?.deployConfig as DeploymentConfig | undefined;
+        if (!deployConfig)
+            return false;
+        switch (template.id) {
+            case "phase_1_base_infra":
+                return deployConfig.skip_base_infra;
+            case "phase_1_fhir":
+                return deployConfig.skip_fhir || deployConfig.skip_synthea;
+            case "phase_2_rti_ingest":
+                return deployConfig.skip_fabric;
+            case "phase_2_rti_enrichment":
+                return deployConfig.skip_rti_phase2;
+            case "phase_1_dicom":
+                return deployConfig.skip_dicom;
+            case "phase_3_hds_detection":
+            case "phase_3_hds_pipelines":
+                return deployConfig.skip_hds_pipelines;
+            case "phase_4_imaging":
+                return deployConfig.skip_imaging;
+            case "phase_4_agents":
+                return deployConfig.skip_data_agents;
+            case "phase_4_ontology":
+                return deployConfig.skip_ontology;
+            case "phase_5_alerts":
+                return deployConfig.skip_activator;
+            case "phase_6_quality":
+                return deployConfig.skip_quality_measures;
+            case "phase_7_payer_ops":
+                return deployConfig.skip_phase7;
+            default:
+                return false;
+        }
+    };
+    const displayPhaseTemplate = isTeardown
+        ? phases
+        : ALL_PHASES.filter((phase) => activeMilestoneNumbers.has(phase.milestone ?? 0));
+    const displayPhases = isTeardown
+        ? phases
+        : displayPhaseTemplate.map((template) => {
+            const matches = phases.filter((phase) => phaseMatchesTemplate(phase, template));
+            const activeMatch = matches.find((phase) => phase.status === "running" || phase.status === "waiting_for_input");
+            const resolved = activeMatch ?? matches[matches.length - 1];
+            const currentMatchesTemplate = currentPhase
+                ? phaseMatchesTemplate({ phase: currentPhase, status: "running" }, template)
+                : false;
+            if (!resolved && !currentMatchesTemplate)
+                return { ...template, status: skippedByConfig(template) ? "skipped" : "pending" as const };
+            const statusForCurrentPhase = isRunning && currentMatchesTemplate
+                ? "running"
+                : resolved?.status ?? "pending";
+            return { ...template, ...resolved, phase: template.phase, status: statusForCurrentPhase };
+        });
+
     const elapsedMinutes = elapsedSeconds / 60;
-    const completedBeforeActions = phases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
-    const completedOrPartial = completedBeforeActions + (phases.some((p) => p.status === "running") ? 0.35 : 0);
-    const remainingPhases = Math.max(phases.length - completedOrPartial, 0);
-    const fallbackEtaMinutes = isRunning && elapsedMinutes > 0 && completedOrPartial > 0
-        ? Math.min(180, Math.max(1, Math.round((remainingPhases / completedOrPartial) * elapsedMinutes)))
-        : 0;
-
+    const completedBeforeActions = displayPhases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
     const { etaMinutes, etaLearnedRuns } = useMemo(() => {
-        if (!isRunning) {
-            return { etaMinutes: 0, etaLearnedRuns: 0 };
-        }
-        let totalRemaining = 0;
-        const learnedRunsList: number[] = [];
-        let hasLearnedStage = false;
-
-        for (const p of phases) {
-            if (p.status === "succeeded" || p.status === "skipped") {
-                continue;
-            }
-            const stageKey = getStageKeyForPhase(p.phase);
-            const entry = stageKey ? stageEtas[stageKey] : undefined;
-            let stageDurationMinutes: number;
-
-            if (entry && typeof entry.median_minutes === "number" && entry.sample_count >= 3 && !isNaN(entry.median_minutes)) {
-                stageDurationMinutes = Math.max(0.5, entry.median_minutes);
-                learnedRunsList.push(entry.sample_count);
-                hasLearnedStage = true;
-            } else {
-                stageDurationMinutes = getStepWeight(p.phase);
-            }
-
-            if (p.status === "running") {
-                totalRemaining += Math.max(0.2, stageDurationMinutes * 0.65);
-            } else {
-                totalRemaining += stageDurationMinutes;
-            }
-        }
-
-        if (hasLearnedStage && totalRemaining > 0) {
-            const calculatedEta = Math.min(180, Math.max(1, Math.round(totalRemaining)));
-            const maxRuns = learnedRunsList.length > 0 ? Math.max(...learnedRunsList) : 0;
-            return { etaMinutes: calculatedEta, etaLearnedRuns: maxRuns };
-        }
-
-        return { etaMinutes: fallbackEtaMinutes, etaLearnedRuns: 0 };
-    }, [isRunning, phases, stageEtas, fallbackEtaMinutes]);
+        return calculateEta({
+            isRunning,
+            activePhases: displayPhases,
+            stageEtas,
+            elapsedMinutes,
+            getStageKey: getStageKeyForPhase,
+            getStepWeightFallback: getStepWeight,
+        });
+    }, [isRunning, displayPhases, stageEtas, elapsedMinutes]);
     const copyDiagnostics = () => {
         const diagnostics = {
             instanceId,
@@ -1080,198 +1199,6 @@ export function PhaseMonitor() {
         return 92;
     }
     // Milestone definitions (static templates)
-    type MilestoneDef = {
-        label: string;
-        shortLabel?: string;
-        phaseIndices: number[];
-        namePatterns: string[];
-        position: number;
-        endWeight: number;
-        phaseNumber?: number;
-    };
-    // The shared runner emits only applicable phases; each operation has its own group.
-    const TEARDOWN_MILESTONES: MilestoneDef[] = [
-        "Preflight", "Front-End Apps", "Databricks Unity Catalog", "Fabric Connections",
-        "Workspace Identity", "Delete Workspace", "Front-End Entra Apps",
-        "Front-End Resource Groups", "Azure Resource Group", "Verification",
-    ].map((name, index) => ({
-        label: name, phaseIndices: [index], namePatterns: [name], position: 8 + index * 9, endWeight: (index + 1) * 10,
-    }));
-    const MILESTONES: MilestoneDef[] = [
-        { label: "1. Data Fabric Foundation", shortLabel: "Foundation", phaseIndices: [0, 1, 2, 3], namePatterns: ["Fabric Workspace", "Base Azure Infrastructure", "FHIR", "Shared HDS Infrastructure", "DICOM Loader", "ImagingStudy"], position: 8, endWeight: 34, phaseNumber: 1 },
-        { label: "2. Active Patient Telemetry", shortLabel: "Telemetry", phaseIndices: [4, 5, 6], namePatterns: ["Fabric RTI", "Fabric RTI (auto)", "Telemetry", "Eventhouse", "Eventstream", "RTI Phase 2", "Enrichment", "HDS Deployment", "HDS Detection", "HDS Guidance", "Healthcare Data Solutions"], position: 24, endWeight: 46, phaseNumber: 2 },
-        { label: "3. HDS Bridge + Row Gates", shortLabel: "HDS Bridge", phaseIndices: [7], namePatterns: ["DICOM Shortcut", "HDS Pipelines", "Pipeline Triggers", "Row Gates"], position: 40, endWeight: 57, phaseNumber: 3 },
-        { label: "4. Semantic Intelligence & UX", shortLabel: "Semantic UX", phaseIndices: [8, 9, 10], namePatterns: ["Imaging", "Cohorting", "DICOM Viewer", "Direct Lake", "Ontology", "DeviceAssociation", "Data Agent", "Conversational"], position: 56, endWeight: 74, phaseNumber: 4 },
-        { label: "5. Bedside Alerting & Action", shortLabel: "Alerts", phaseIndices: [11], namePatterns: ["Activator", "Reflex"], position: 75, endWeight: 77, phaseNumber: 5 },
-        { label: "6. Population Health & Quality", shortLabel: "Quality", phaseIndices: [12], namePatterns: ["Quality", "Claims", "CMS", "Scorecard", "PDC", "Adherence", "HCC", "RAF", "Readmission", "Utilization", "PMPM", "Star Rating"], position: 92, endWeight: 89, phaseNumber: 6 },
-        { label: "7. Payer RTI & Ops", shortLabel: "Payer Ops", phaseIndices: [13], namePatterns: ["Payer", "Fraud", "HighCost", "CareGap", "claim-stream", "PayerOps", "HealthcareOpsAgent", "Graph Agent"], position: 98, endWeight: 97, phaseNumber: 7 },
-    ];
-    // ── Adaptive milestones: determine active milestones from instance ID ──
-    // Instance ID format: P<milestone-digits>-<timestamp> (e.g. P12345-20260406-195906)
-    // Legacy formats: ALLPHASES-*, PHASE2+-*, FABRIC-*, teardown*
-    function getActiveMilestoneNumbers(): Set<number> {
-        const deployConfig = (status?.customStatus as Record<string, unknown>)?.deployConfig as DeploymentConfig | undefined;
-        const id = instanceId ?? "";
-        const pMatch = id.match(/^P(\d+)-/i);
-        const idMilestones = pMatch
-            ? new Set(pMatch[1].split("").map(Number).filter((n) => n >= 1 && n <= 7))
-            : null;
-        // Overrule legacy IDs if we have the rich deployment config saved, but do
-        // not delete milestone digits already encoded in a P123... instance id.
-        // Resumed runs legitimately set skip_* flags for already-completed work;
-        // hiding those milestones makes the frontend look like phases were missed.
-        if (deployConfig && !isTeardown) {
-            const set = new Set<number>(idMilestones ?? [1]);
-            // Keep milestone 2 visible when Phase 2 telemetry work was part of the
-            // original journey, even if this resumed run skipped already-completed
-            // Fabric/RTI steps. Hiding it makes the journey line jump from 1 to 3.
-            if (!deployConfig.skip_fabric || !deployConfig.skip_rti_phase2 || instanceId?.startsWith("P"))
-                set.add(2);
-            if (!deployConfig.skip_hds_pipelines)
-                set.add(3);
-            if (!(deployConfig.skip_imaging && deployConfig.skip_data_agents && deployConfig.skip_ontology))
-                set.add(4);
-            if (!deployConfig.skip_activator)
-                set.add(5);
-            if (!deployConfig.skip_quality_measures)
-                set.add(6);
-            if (!deployConfig.skip_phase7)
-                set.add(7);
-            if (set.has(5) && !set.has(6))
-                set.add(6);
-            return set;
-        }
-        // New format: P followed by milestone digits (P12345, P2345, P3, etc.)
-        if (idMilestones) {
-            if (idMilestones.has(5) && !idMilestones.has(6)) {
-                // If it had the 5-digit full deploy, map to all 6 milestones under the new model
-                idMilestones.add(6);
-            }
-            return idMilestones;
-        }
-        // Legacy formats
-        if (id.startsWith("ALLPHASES"))
-            return new Set([1, 2, 3, 4, 5, 6, 7]);
-        if (id.startsWith("PHASE2+"))
-            return new Set([1, 2, 3, 4, 5, 6, 7]);
-        if (id.startsWith("FABRIC"))
-            return new Set([1, 2, 3, 4, 5, 6, 7]);
-        // Default: show all current deployment milestones.
-        return new Set([1, 2, 3, 4, 5, 6, 7]);
-    }
-    const activeMilestoneNumbers = getActiveMilestoneNumbers();
-    // The backend only emits phases that actually logged a Deploy-All step.
-    // Keep Phase 7 visible when it was selected in the deployment config but did
-    // not produce an output phase, so operators can see the gap instead of
-    // mistaking the deployment screen for a six-phase plan.
-    if (!isTeardown && activeMilestoneNumbers.has(7) && !phases.some((p) => /payer|claim-stream|healthcareopsagent|graph agent/i.test(p.phase))) {
-        phases = [...phases, { phase: "7. Payer RTI & Ops: Claim stream, scoring, activator, and agents", status: "pending", milestone: 7 }];
-    }
-    const cleanPhaseName = (name: string) => name.toLowerCase()
-        .replace(/^(phase\s*\d+:|\d+[a-z]?\.\s*[^:]+:)/i, "")
-        .replace(/\s*\(auto\)\s*/i, "")
-        .replace(/\s*\(manual\)\s*/i, "")
-        .trim();
-    const phaseMatchesTemplate = (phase: PhaseInfo, template: PhaseInfo): boolean => {
-        if (phase.phase === template.phase)
-            return true;
-        if (template.id === "phase_5_alerts" && /phase\s*5|data activator|clinicalalertactivator|reflex/i.test(phase.phase))
-            return true;
-        if (template.id === "phase_7_payer_ops" && /payer|claim-stream|healthcareopsagent|graph agent/i.test(phase.phase))
-            return true;
-        const pClean = cleanPhaseName(phase.phase);
-        const templateClean = cleanPhaseName(template.phase);
-        if (pClean === templateClean)
-            return true;
-        if (pClean.includes("workspace") && templateClean.includes("workspace"))
-            return true;
-        if (((pClean.includes("base azure") || pClean.includes("shared hds infrastructure")) && templateClean.includes("base azure")))
-            return true;
-        if (pClean.includes("fhir service") && templateClean.includes("fhir service"))
-            return true;
-        if ((pClean.includes("dicom loader") || pClean.includes("dicom service") || pClean.includes("imagingstudy")) && (templateClean.includes("dicom loader") || templateClean.includes("imagingstudy")))
-            return true;
-        if ((pClean.includes("healthcare data solutions") || pClean.includes("hds guidance") || pClean.includes("hds deployment")) && (templateClean.includes("hds deployment") || templateClean.includes("hds detection")))
-            return true;
-        if (pClean.includes("dicom shortcut") && templateClean.includes("dicom shortcut"))
-            return true;
-        if ((pClean.includes("swa viewer") || pClean.includes("imaging & reporting") || pClean.includes("imaging and reporting")) && (templateClean.includes("swa viewer") || templateClean.includes("direct lake")))
-            return true;
-        if ((pClean.includes("conversational") || pClean.includes("data agents")) && templateClean.includes("conversational"))
-            return true;
-        if (pClean.includes("ontology") && templateClean.includes("ontology"))
-            return true;
-        if ((pClean.includes("reflex alerts") || pClean.includes("data activator")) && templateClean.includes("reflex alerts"))
-            return true;
-        if ((pClean.includes("analytics pipeline") || pClean.includes("cms quality") || pClean.includes("quality")) && templateClean.includes("analytics pipeline"))
-            return true;
-        if ((pClean.includes("payer") || pClean.includes("claim")) && templateClean.includes("payer rti"))
-            return true;
-        if (templateClean === "fabric rti ingest") {
-            const lower = phase.phase.toLowerCase();
-            const isEnrichment = lower.includes("enrichment") || lower.includes("phase 2: fabric rti (") || lower.includes("rti phase 2");
-            return pClean.includes("fabric rti") && !isEnrichment;
-        }
-        if (templateClean === "fabric rti enrichment") {
-            const lower = phase.phase.toLowerCase();
-            const isEnrichment = lower.includes("enrichment") || lower.includes("phase 2: fabric rti (") || lower.includes("rti phase 2");
-            return pClean.includes("fabric rti") && isEnrichment;
-        }
-        return pClean.includes(templateClean) || templateClean.includes(pClean);
-    };
-    const skippedByConfig = (template: PhaseInfo): boolean => {
-        const deployConfig = (status?.customStatus as Record<string, unknown> | null)?.deployConfig as DeploymentConfig | undefined;
-        if (!deployConfig)
-            return false;
-        switch (template.id) {
-            case "phase_1_base_infra":
-                return deployConfig.skip_base_infra;
-            case "phase_1_fhir":
-                return deployConfig.skip_fhir || deployConfig.skip_synthea;
-            case "phase_2_rti_ingest":
-                return deployConfig.skip_fabric;
-            case "phase_2_rti_enrichment":
-                return deployConfig.skip_rti_phase2;
-            case "phase_1_dicom":
-                return deployConfig.skip_dicom;
-            case "phase_3_hds_detection":
-            case "phase_3_hds_pipelines":
-                return deployConfig.skip_hds_pipelines;
-            case "phase_4_imaging":
-                return deployConfig.skip_imaging;
-            case "phase_4_agents":
-                return deployConfig.skip_data_agents;
-            case "phase_4_ontology":
-                return deployConfig.skip_ontology;
-            case "phase_5_alerts":
-                return deployConfig.skip_activator;
-            case "phase_6_quality":
-                return deployConfig.skip_quality_measures;
-            case "phase_7_payer_ops":
-                return deployConfig.skip_phase7;
-            default:
-                return false;
-        }
-    };
-    const displayPhaseTemplate = isTeardown
-        ? phases
-        : ALL_PHASES.filter((phase) => activeMilestoneNumbers.has(phase.milestone ?? 0));
-    const displayPhases = isTeardown
-        ? phases
-        : displayPhaseTemplate.map((template) => {
-            const matches = phases.filter((phase) => phaseMatchesTemplate(phase, template));
-            const activeMatch = matches.find((phase) => phase.status === "running" || phase.status === "waiting_for_input");
-            const resolved = activeMatch ?? matches[matches.length - 1];
-            const currentMatchesTemplate = currentPhase
-                ? phaseMatchesTemplate({ phase: currentPhase, status: "running" }, template)
-                : false;
-            if (!resolved && !currentMatchesTemplate)
-                return { ...template, status: skippedByConfig(template) ? "skipped" : "pending" as const };
-            const statusForCurrentPhase = isRunning && currentMatchesTemplate
-                ? "running"
-                : resolved?.status ?? "pending";
-            return { ...template, ...resolved, phase: template.phase, status: statusForCurrentPhase };
-        });
     const isProblemSubStep = (subStep: PhaseSubStep) => subStep.status === "failed" || subStep.status === "warning";
     const phaseSubSteps = (phase: PhaseInfo) => phase.subSteps ?? [];
     const actionRequiredSubSteps = displayPhases.flatMap((phase) => phaseSubSteps(phase)

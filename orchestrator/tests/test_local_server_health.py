@@ -867,5 +867,54 @@ class LocalServerHealthTests(unittest.TestCase):
             self.local_server.deployments[instance_id]["runtimeStatus"],
             "Terminated",
         )
+    def test_failed_deploy_cleans_up_active_processes_in_finally(self) -> None:
+        """When run_deploy raises an exception, instance_id is popped from active_processes in finally (R-1)."""
+        import activities.invoke_powershell as ip
+
+        instance_id = "test-fail-cleanup"
+        self.local_server.deployments[instance_id] = {
+            "instanceId": instance_id,
+            "runtimeStatus": "Running",
+            "customStatus": {"status": "running"},
+            "createdTime": "2026-11-13T00:00:00+00:00",
+            "output": None,
+        }
+        req = self.local_server.DeployRequest(
+            fabric_workspace_name="ws",
+            resource_group_name="rg",
+            expected_tenant_id="00000000-0000-0000-0000-000000000001",
+            expected_subscription_id="00000000-0000-0000-0000-000000000002",
+        )
+
+        def failing_run_deploy(config, step_callback=None, pid_callback=None):
+            if pid_callback:
+                pid_callback(999888)
+            self.assertEqual(self.local_server.active_processes.get(instance_id), 999888)
+            raise RuntimeError("Simulated deploy failure")
+
+        with patch.object(ip, "run_deploy", failing_run_deploy):
+            asyncio.run(self.local_server._run_deploy(instance_id, req))
+
+        self.assertEqual(self.local_server.deployments[instance_id]["runtimeStatus"], "Failed")
+        self.assertNotIn(instance_id, self.local_server.active_processes)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only process group test")
+    def test_kill_process_group_safety_guards(self) -> None:
+        """_kill_process_group refuses when pgid == server pgid or pgid != pid (R-1)."""
+        import subprocess
+
+        # Child started in current process group (pgid == os.getpgrp())
+        child = subprocess.Popen(["sleep", "10"])
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        self.assertEqual(os.getpgid(child.pid), os.getpgrp())
+
+        with self.assertLogs("local_server", level="WARNING") as cm:
+            survived = self.local_server._kill_process_group(child.pid)
+
+        self.assertFalse(survived)
+        self.assertTrue(any("Refusing to kill process group" in log for log in cm.output))
+        # Child should still be alive
+        self.assertIsNone(child.poll())
+
 if __name__ == "__main__":
     unittest.main()
