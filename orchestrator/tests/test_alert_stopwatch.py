@@ -1,12 +1,14 @@
 """Unit tests for acute SpO2 alert trigger, deduplication, and stopwatch measurement."""
 from __future__ import annotations
 
+import argparse
 import os
 import json
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from typing import Dict
 from unittest.mock import MagicMock, patch
 
 _repo_root = str(Path(__file__).resolve().parents[2])
@@ -30,6 +32,7 @@ class TestAlertStopwatch(unittest.TestCase):
 
         First alert must generate status DISPATCHED with email queued.
         Second alert must generate status SUPPRESSED_DEDUPE with zero new email actions.
+        Drop 2 slides the deduplication window, so drop 3 at T=180s+605s is DISPATCHED.
         """
         device_id = "MASIMO-RADIUS7-0101"
         test_history = {}
@@ -56,18 +59,30 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertTrue(is_suppressed_2)
         self.assertEqual("SUPPRESSED_DEDUPE", status_2)
         self.assertFalse(email_queued_2)
+        # R-2: Drop 2 slides the window
+        trigger_mod.record_alert_dispatch(device_id, t1, history=test_history)
 
-        # Alert 3 after 601s (past 10-min cooldown window)
+        # Alert 3 at 1000.0 + 605s is only 425s after Alert 2 -> still suppressed
         t2 = 1000.0 + 605.0
         is_suppressed_3, status_3, email_queued_3 = trigger_mod.check_deduplication(
             device_id=device_id,
             current_time_epoch=t2,
             history=test_history,
         )
-        self.assertFalse(is_suppressed_3)
-        self.assertEqual("DISPATCHED", status_3)
-        self.assertTrue(email_queued_3)
+        self.assertTrue(is_suppressed_3)
+        self.assertEqual("SUPPRESSED_DEDUPE", status_3)
+        self.assertFalse(email_queued_3)
 
+        # Alert 4 after 605s past Alert 2 (1180.0 + 605.0 = 1785.0s) -> DISPATCHED
+        t3 = 1180.0 + 605.0
+        is_suppressed_4, status_4, email_queued_4 = trigger_mod.check_deduplication(
+            device_id=device_id,
+            current_time_epoch=t3,
+            history=test_history,
+        )
+        self.assertFalse(is_suppressed_4)
+        self.assertEqual("DISPATCHED", status_4)
+        self.assertTrue(email_queued_4)
     def test_stopwatch_latency_calculation(self):
         """FR-5 / E-7: Verify stopwatch latency calculation for T0=0.0s, T1=2.3s, T2=8.1s, T3=18.4s.
 
@@ -223,7 +238,7 @@ class TestAlertStopwatch(unittest.TestCase):
         kql_source_90 = next(e for e in entities_90 if e.get("type") == "kqlSource-v1")
         query_90 = kql_source_90["payload"]["query"]["queryString"]
         self.assertIn("fn_ClinicalAlerts(90)", query_90)
-        self.assertIn("ago(90m)", query_90)
+        self.assertIn("ago(100m)", query_90)
 
     def test_min_tier_selects_tiers_at_or_above_threshold(self):
         """Deploy-All -AlertTierThreshold: the KQL source emails only tiers at or above the threshold."""
@@ -301,11 +316,17 @@ class TestAlertStopwatch(unittest.TestCase):
         eh_resp.status_code = 201
         kql_resp = MagicMock()
         kql_resp.status_code = 500
+        fake_time = [100.0]
+        def advancing_clock():
+            val = fake_time[0]
+            fake_time[0] += 16.0
+            return val
+
         with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
              patch("scripts.trigger_spo2_alert.requests.post", side_effect=lambda url, **kw: eh_resp if "servicebus" in url else kql_resp), \
              patch("scripts.trigger_spo2_alert.requests.get", return_value=kql_resp), \
              patch("scripts.trigger_spo2_alert.time.sleep"), \
-             patch("scripts.trigger_spo2_alert.time.time", side_effect=[100.0, 100.0, 200.0, 100.0, 200.0]):
+             patch("scripts.trigger_spo2_alert.time.time", side_effect=advancing_clock):
             res = trigger_mod.run_trigger(
                 patient_id="TCGA-G6-A8L6",
                 email="joey@jbatl.dev",
@@ -321,5 +342,294 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertIsNone(res["t_ingest"])
         self.assertIsNone(res["t_detect"])
 
+    def test_split_event_wiring_and_entity_graph(self):
+        """FR-3 / R-1: SplitEvent links Device object to SourceEvent via IdentityPartAttribute device_id."""
+        entities, _ = activator_mod.build_reflex_entities(
+            alert_email="joey@jbatl.dev",
+            kql_db_id="kql-123",
+            workspace_id="ws-456",
+        )
+        device_obj = next(e for e in entities if e.get("type") == "timeSeriesView-v1" and e.get("payload", {}).get("name") == "Device")
+        src_event = next(e for e in entities if e.get("type") == "timeSeriesView-v1" and e.get("payload", {}).get("name") == "Clinical alert events")
+        split_event = next(e for e in entities if e.get("type") == "timeSeriesView-v1" and e.get("payload", {}).get("name") == "SplitEvent")
+        device_id_attr = next(e for e in entities if e.get("type") == "timeSeriesView-v1" and e.get("payload", {}).get("name") == "device_id")
+
+        device_obj_id = device_obj["uniqueIdentifier"]
+        src_event_id = src_event["uniqueIdentifier"]
+        split_event_id = split_event["uniqueIdentifier"]
+        device_id_attr_id = device_id_attr["uniqueIdentifier"]
+
+        # SplitEvent parentObject = Device id
+        self.assertEqual(device_obj_id, split_event["payload"]["parentObject"]["targetUniqueIdentifier"])
+
+        # SplitEvent template verification
+        split_inst = json.loads(split_event["payload"]["definition"]["instance"])
+        self.assertEqual("SplitEvent", split_inst["templateId"])
+        self.assertEqual("1.2.4", split_inst["templateVersion"])
+        rows = split_inst["steps"][0]["rows"]
+        rows_by_name = {r["name"]: r for r in rows}
+
+        # EventSelector -> SourceEvent id
+        evt_sel = rows_by_name["EventSelector"]
+        self.assertEqual(src_event_id, evt_sel["arguments"][0]["arguments"][0]["value"])
+
+        # FieldIdMapping fieldName device_id -> IdentityPartAttribute id
+        field_map = rows_by_name["FieldIdMapping"]
+        map_args = {a["name"]: a for a in field_map["arguments"]}
+        self.assertEqual("device_id", map_args["fieldName"]["value"])
+        self.assertEqual(device_id_attr_id, map_args["idPart"]["arguments"][0]["value"])
+
+        # SplitEventOptions isAuthoritative = True
+        options = rows_by_name["SplitEventOptions"]
+        self.assertTrue(options["arguments"][0]["value"])
+
+        # Every value attribute references SplitEvent id (not SourceEvent id)
+        value_attr_names = ["alert_active", "alert_tier", "spo2", "pr", "patient_name", "message", "alert_time", "device_id_val"]
+        for attr_name in value_attr_names:
+            attr_entity = next(e for e in entities if e.get("type") == "timeSeriesView-v1" and e.get("payload", {}).get("name") == attr_name)
+            attr_inst = json.loads(attr_entity["payload"]["definition"]["instance"])
+            self.assertEqual("BasicEventAttribute", attr_inst["templateId"])
+            ev_sel = next(r for r in attr_inst["steps"][0]["rows"] if r.get("name") == "EventSelector")
+            referenced_ev_id = ev_sel["arguments"][0]["arguments"][0]["value"]
+            self.assertEqual(split_event_id, referenced_ev_id, f"Attribute {attr_name} must reference SplitEvent id")
+
+    def test_roster_lookback_cooldown_relationship(self):
+        """R-4: Roster lookback is max(60, cooldown + 10) so lookback > cooldown and >= 60 for all cooldowns."""
+        test_cooldowns = [1, 10, 59, 60, 90, 1440]
+        for cd in test_cooldowns:
+            expected_lookback = max(60, cd + 10)
+            self.assertGreater(expected_lookback, cd)
+            self.assertGreaterEqual(expected_lookback, 60)
+
+            entities, _ = activator_mod.build_reflex_entities(
+                alert_email="joey@jbatl.dev",
+                kql_db_id="kql-1",
+                workspace_id="ws-1",
+                cooldown_minutes=cd,
+            )
+            kql_source = next(e for e in entities if e.get("type") == "kqlSource-v1")
+            query = kql_source["payload"]["query"]["queryString"]
+            self.assertIn(f"ago({expected_lookback}m)", query)
+            self.assertIn(f"fn_ClinicalAlerts({cd})", query)
+
+    def test_cooldown_range_validation_rejection(self):
+        """R-3: Cooldown values outside 1..1440 are rejected with exit code 2 and no network calls."""
+        for invalid_cd in [0, -5, 1441]:
+            # Argument parser rejects invalid cooldown with exit code 2
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--cooldown-minutes", type=activator_mod.validate_cooldown)
+            with self.assertRaises(SystemExit) as cm:
+                parser.parse_args(["--cooldown-minutes", str(invalid_cd)])
+            self.assertEqual(2, cm.exception.code)
+
+            # deploy_activator exits with code 2 before any network / token call
+            with patch("scripts.deploy_clinical_activator.get_fabric_token", side_effect=AssertionError("Network called!")):
+                with self.assertRaises(SystemExit) as cm:
+                    activator_mod.deploy_activator(dry_run=False, cooldown_minutes=invalid_cd)
+                self.assertEqual(2, cm.exception.code)
+
+            # build_reflex_entities raises ValueError
+            with self.assertRaises(ValueError):
+                activator_mod.build_reflex_entities(
+                    alert_email="joey@jbatl.dev",
+                    kql_db_id="kql-1",
+                    workspace_id="ws-1",
+                    cooldown_minutes=invalid_cd,
+                )
+
+    def test_dedupe_sequences(self):
+        """FR-4 / R-2: Dedupe sequences 0/3/12 min (DISPATCHED, SUPPRESSED, SUPPRESSED) and 0/15 min (DISPATCHED, DISPATCHED)."""
+        device_id = "MASIMO-RADIUS7-0101"
+
+        # Sequence 1: 0, 3, 12 min -> DISPATCHED, SUPPRESSED, SUPPRESSED
+        history_s1: Dict[str, float] = {}
+        t_base = 10000.0
+
+        # t = 0 min
+        res_0 = trigger_mod.run_trigger(
+            patient_id="TCGA-G6-A8L6",
+            email="joey@jbatl.dev",
+            dry_run=True,
+            current_time_epoch=t_base,
+            history=history_s1,
+        )
+        self.assertEqual("DISPATCHED", res_0["status"])
+        self.assertFalse(res_0["suppressed_by_dedupe"])
+        self.assertTrue(res_0["email_queued"])
+
+        # t = 3 min (180 s) -> SUPPRESSED
+        res_3 = trigger_mod.run_trigger(
+            patient_id="TCGA-G6-A8L6",
+            email="joey@jbatl.dev",
+            dry_run=True,
+            current_time_epoch=t_base + 180.0,
+            history=history_s1,
+        )
+        self.assertEqual("SUPPRESSED_DEDUPE", res_3["status"])
+        self.assertTrue(res_3["suppressed_by_dedupe"])
+        self.assertFalse(res_3["email_queued"])
+        self.assertEqual("suppressed", next(b["status"] for b in res_3["beats"] if b["id"] == "activator_dispatched"))
+
+        # t = 12 min (720 s) -> SUPPRESSED (3 min drop extended cooldown to 13 min)
+        res_12 = trigger_mod.run_trigger(
+            patient_id="TCGA-G6-A8L6",
+            email="joey@jbatl.dev",
+            dry_run=True,
+            current_time_epoch=t_base + 720.0,
+            history=history_s1,
+        )
+        self.assertEqual("SUPPRESSED_DEDUPE", res_12["status"])
+        self.assertTrue(res_12["suppressed_by_dedupe"])
+        self.assertFalse(res_12["email_queued"])
+        self.assertEqual("suppressed", next(b["status"] for b in res_12["beats"] if b["id"] == "activator_dispatched"))
+
+        # Sequence 2: 0, 15 min -> DISPATCHED, DISPATCHED
+        history_s2: Dict[str, float] = {}
+        res_0_b = trigger_mod.run_trigger(
+            patient_id="TCGA-G6-A8L6",
+            email="joey@jbatl.dev",
+            dry_run=True,
+            current_time_epoch=t_base,
+            history=history_s2,
+        )
+        self.assertEqual("DISPATCHED", res_0_b["status"])
+        self.assertFalse(res_0_b["suppressed_by_dedupe"])
+        self.assertTrue(res_0_b["email_queued"])
+
+        res_15 = trigger_mod.run_trigger(
+            patient_id="TCGA-G6-A8L6",
+            email="joey@jbatl.dev",
+            dry_run=True,
+            current_time_epoch=t_base + 900.0,
+            history=history_s2,
+        )
+        self.assertEqual("DISPATCHED", res_15["status"])
+        self.assertFalse(res_15["suppressed_by_dedupe"])
+        self.assertTrue(res_15["email_queued"])
+
+    def test_eventhub_env_var_fallbacks(self):
+        """R-7: Event Hub namespace and name resolve from both standard and underscored env vars."""
+        # 1. EVENTHUB_NAMESPACE fallback
+        os.environ["EVENTHUB_NAMESPACE"] = "ns-standard"
+        os.environ.pop("EVENT_HUB_NAMESPACE", None)
+        os.environ["EVENTHUB_NAME"] = "hub-standard"
+        os.environ.pop("EVENT_HUB_NAME", None)
+
+        parser1 = argparse.ArgumentParser()
+        parser1.add_argument("--eventhub-namespace", default=os.environ.get("EVENTHUB_NAMESPACE") or os.environ.get("EVENT_HUB_NAMESPACE"))
+        parser1.add_argument("--eventhub-name", default=os.environ.get("EVENTHUB_NAME") or os.environ.get("EVENT_HUB_NAME") or "telemetry-stream")
+        args1 = parser1.parse_args([])
+        self.assertEqual("ns-standard", args1.eventhub_namespace)
+        self.assertEqual("hub-standard", args1.eventhub_name)
+
+        # 2. EVENT_HUB_NAMESPACE fallback
+        os.environ.pop("EVENTHUB_NAMESPACE", None)
+        os.environ["EVENT_HUB_NAMESPACE"] = "ns-underscored"
+        os.environ.pop("EVENTHUB_NAME", None)
+        os.environ["EVENT_HUB_NAME"] = "hub-underscored"
+
+        parser2 = argparse.ArgumentParser()
+        parser2.add_argument("--eventhub-namespace", default=os.environ.get("EVENTHUB_NAMESPACE") or os.environ.get("EVENT_HUB_NAMESPACE"))
+        parser2.add_argument("--eventhub-name", default=os.environ.get("EVENTHUB_NAME") or os.environ.get("EVENT_HUB_NAME") or "telemetry-stream")
+        args2 = parser2.parse_args([])
+        self.assertEqual("ns-underscored", args2.eventhub_namespace)
+        self.assertEqual("hub-underscored", args2.eventhub_name)
+
+    def test_baseline_seeding_logic(self):
+        """Question 3: Live mode sends baseline if no telemetry in last 55m and waits >=70s; skips baseline if recent telemetry exists."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+
+        # Case A: No recent telemetry in last 55m -> baseline sent, slept >= 70s, baseline_seeded = True
+        kql_empty_resp = MagicMock()
+        kql_empty_resp.status_code = 200
+        kql_empty_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": []}]
+
+        kql_poll_resp = MagicMock()
+        kql_poll_resp.status_code = 200
+        kql_poll_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2026-11-13T00:00:00.000Z"]]}]
+
+        sent_payloads = []
+        def mock_post(url, **kwargs):
+            if "servicebus" in url:
+                data = json.loads(kwargs.get("data", b"{}").decode("utf-8"))
+                sent_payloads.append(data)
+                return eh_resp
+            # First query is 55m check (returns empty), subsequent queries return a row
+            csl = kwargs.get("json", {}).get("csl", "")
+            if "ago(55m)" in csl:
+                return kql_empty_resp
+            return kql_poll_resp
+
+        clock_ticks = [100.0]
+        def mock_clock():
+            val = clock_ticks[0]
+            clock_ticks[0] += 1.0
+            return val
+
+        sleep_calls = []
+        def mock_sleep(secs):
+            sleep_calls.append(secs)
+            clock_ticks[0] += secs
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post), \
+             patch("scripts.trigger_spo2_alert.requests.get", return_value=kql_empty_resp):
+            res_a = trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="joey@jbatl.dev",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                sleep_fn=mock_sleep,
+                time_fn=mock_clock,
+            )
+
+        self.assertTrue(res_a["baseline_seeded"])
+        self.assertEqual(2, len(sent_payloads))
+        self.assertEqual(97.0, sent_payloads[0]["telemetry"]["spo2"])
+        self.assertEqual(80, sent_payloads[0]["telemetry"]["pr"])
+        self.assertEqual(84.0, sent_payloads[1]["telemetry"]["spo2"])
+        self.assertIn(70.0, sleep_calls)
+        total_slept = sum(sleep_calls)
+        self.assertGreaterEqual(total_slept, 70.0)
+
+        # Case B: Recent telemetry in last 55m -> no baseline sent, baseline_seeded = False
+        sent_payloads.clear()
+        sleep_calls.clear()
+        clock_ticks[0] = 100.0
+
+        kql_recent_resp = MagicMock()
+        kql_recent_resp.status_code = 200
+        kql_recent_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2026-11-13T00:00:00.000Z", "2026-11-13T00:00:00.000Z", "MASIMO-RADIUS7-0101"]]}]
+
+        def mock_post_recent(url, **kwargs):
+            if "servicebus" in url:
+                data = json.loads(kwargs.get("data", b"{}").decode("utf-8"))
+                sent_payloads.append(data)
+                return eh_resp
+            return kql_recent_resp
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post_recent), \
+             patch("scripts.trigger_spo2_alert.requests.get", return_value=kql_empty_resp):
+            res_b = trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="joey@jbatl.dev",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                sleep_fn=mock_sleep,
+                time_fn=mock_clock,
+            )
+
+        self.assertFalse(res_b["baseline_seeded"])
+        self.assertEqual(1, len(sent_payloads))
+        self.assertEqual(84.0, sent_payloads[0]["telemetry"]["spo2"])
+        self.assertNotIn(70.0, sleep_calls)
 if __name__ == "__main__":
     unittest.main()

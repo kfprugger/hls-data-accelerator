@@ -53,6 +53,16 @@ def tiers_at_or_above(min_tier: str) -> Tuple[str, ...]:
         raise ValueError(f"min_tier must be one of {', '.join(ALERT_TIERS)}; got {min_tier!r}")
     return ALERT_TIERS[: ALERT_TIERS.index(tier) + 1]
 
+def validate_cooldown(val: Any) -> int:
+    """Validate alert cooldown window in minutes (1..1440). Exits with 2 on CLI failure."""
+    try:
+        ival = int(val)
+    except (ValueError, TypeError):
+        raise argparse.ArgumentTypeError(f"Cooldown must be an integer between 1 and 1440, got '{val}'")
+    if not (1 <= ival <= 1440):
+        raise argparse.ArgumentTypeError(f"Cooldown must be between 1 and 1440 minutes, got {ival}")
+    return ival
+
 
 def validate_recipient_allowlist(email_arg: Optional[str] = None) -> str:
     """Validate recipient against HLS_ALERT_EMAIL allowlist. Exits with 2 on failure."""
@@ -131,6 +141,7 @@ def build_reflex_entities(
     container_id = str(uuid.uuid4())
     kql_source_id = str(uuid.uuid4())
     event_view_id = str(uuid.uuid4())
+    split_event_id = str(uuid.uuid4())
     object_view_id = str(uuid.uuid4())
     attr_device_id = str(uuid.uuid4())
     attr_device_id_val = str(uuid.uuid4())
@@ -142,7 +153,10 @@ def build_reflex_entities(
     attr_message_id = str(uuid.uuid4())
     attr_alert_time_id = str(uuid.uuid4())
 
-    roster_lookback = max(60, cooldown_minutes)
+    if not (1 <= cooldown_minutes <= 1440):
+        raise ValueError(f"cooldown_minutes must be between 1 and 1440; got {cooldown_minutes}")
+
+    roster_lookback = max(60, cooldown_minutes + 10)
     tier_filter = ", ".join(f"'{tier}'" for tier in tiers_at_or_above(min_tier))
     kql_query = (
         f"let roster = TelemetryRaw\n"
@@ -182,6 +196,49 @@ def build_reflex_entities(
             }
         ],
     }
+    split_evt_inst = {
+        "templateId": "SplitEvent",
+        "templateVersion": "1.2.4",
+        "steps": [
+            {
+                "name": "SplitEventStep",
+                "id": str(uuid.uuid4()),
+                "rows": [
+                    {
+                        "name": "EventSelector",
+                        "kind": "Event",
+                        "arguments": [
+                            {
+                                "kind": "EventReference",
+                                "type": "complex",
+                                "arguments": [{"name": "entityId", "type": "string", "value": event_view_id}],
+                                "name": "event",
+                            }
+                        ],
+                    },
+                    {
+                        "name": "FieldIdMapping",
+                        "kind": "FieldIdMapping",
+                        "arguments": [
+                            {"name": "fieldName", "type": "string", "value": "device_id"},
+                            {
+                                "kind": "AttributeReference",
+                                "type": "complex",
+                                "arguments": [{"name": "entityId", "type": "string", "value": attr_device_id}],
+                                "name": "idPart",
+                            },
+                        ],
+                    },
+                    {
+                        "name": "SplitEventOptions",
+                        "kind": "EventOptions",
+                        "arguments": [{"name": "isAuthoritative", "type": "boolean", "value": True}],
+                    },
+                ],
+            }
+        ],
+    }
+
 
     id_part_inst = {
         "templateId": "IdentityPartAttribute",
@@ -254,15 +311,16 @@ def build_reflex_entities(
         },
         {"uniqueIdentifier": event_view_id, "payload": {"name": "Clinical alert events", "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Event", "instance": json.dumps(src_evt_inst)}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": object_view_id, "payload": {"name": "Device", "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Object"}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": split_event_id, "payload": {"name": "SplitEvent", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Event", "instance": json.dumps(split_evt_inst)}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_device_id, "payload": {"name": "device_id", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(id_part_inst)}}, "type": "timeSeriesView-v1"},
-        {"uniqueIdentifier": attr_device_id_val, "payload": {"name": "device_id_val", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "device_id", "Text"))}}, "type": "timeSeriesView-v1"},
-        {"uniqueIdentifier": attr_alert_active, "payload": {"name": "alert_active", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "alert_active", "Number"))}}, "type": "timeSeriesView-v1"},
-        {"uniqueIdentifier": attr_alert_tier, "payload": {"name": "alert_tier", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "alert_tier", "Text"))}}, "type": "timeSeriesView-v1"},
-        {"uniqueIdentifier": attr_spo2_id, "payload": {"name": "spo2", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "spo2", "Number"))}}, "type": "timeSeriesView-v1"},
-        {"uniqueIdentifier": attr_pr_id, "payload": {"name": "pr", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "pr", "Number"))}}, "type": "timeSeriesView-v1"},
-        {"uniqueIdentifier": attr_patient_id, "payload": {"name": "patient_name", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "patient_name", "Text"))}}, "type": "timeSeriesView-v1"},
-        {"uniqueIdentifier": attr_message_id, "payload": {"name": "message", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "message", "Text"))}}, "type": "timeSeriesView-v1"},
-        {"uniqueIdentifier": attr_alert_time_id, "payload": {"name": "alert_time", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "alert_time", "Text"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_device_id_val, "payload": {"name": "device_id_val", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "device_id", "Text"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_alert_active, "payload": {"name": "alert_active", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "alert_active", "Number"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_alert_tier, "payload": {"name": "alert_tier", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "alert_tier", "Text"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_spo2_id, "payload": {"name": "spo2", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "spo2", "Number"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_pr_id, "payload": {"name": "pr", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "pr", "Number"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_patient_id, "payload": {"name": "patient_name", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "patient_name", "Text"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_message_id, "payload": {"name": "message", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "message", "Text"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_alert_time_id, "payload": {"name": "alert_time", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "alert_time", "Text"))}}, "type": "timeSeriesView-v1"},
     ]
 
     if include_rule:
@@ -533,6 +591,10 @@ def deploy_activator(
     recipient = validate_recipient_allowlist(email)
     alert_tiers = tiers_at_or_above(min_tier)
 
+    if not (1 <= cooldown_minutes <= 1440):
+        sys.stderr.write(f"Error: cooldown_minutes must be between 1 and 1440, got {cooldown_minutes}\n")
+        sys.exit(2)
+
     reflex_name = "ClinicalAlertActivator"
 
     if dry_run:
@@ -692,7 +754,12 @@ def main():
     parser.add_argument("--dry-run", action="store_true", default=False, help="Dry run mode (validates without deployment)")
     parser.add_argument("--live", action="store_true", help="Live deployment against Fabric workspace")
     parser.add_argument("--cleanup", action="store_true", help="Delete ClinicalAlertActivator Reflex item")
-    parser.add_argument("--cooldown-minutes", type=int, default=10, help="Alert suppression cooldown window in minutes (default: 10)")
+    parser.add_argument(
+        "--cooldown-minutes",
+        type=validate_cooldown,
+        default=10,
+        help="Alert suppression cooldown window in minutes (1..1440; default: 10)",
+    )
     parser.add_argument(
         "--min-tier",
         type=str.upper,

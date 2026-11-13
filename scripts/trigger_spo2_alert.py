@@ -4,10 +4,9 @@
 Provides deterministic SpO2 drop injection for patient Marcus Vance (TCGA-G6-A8L6),
 enforcing a single-address recipient allowlist from HLS_ALERT_EMAIL with a 10-minute
 deduplication window, and reports an end-to-end stopwatch breakdown.
-
 Environment Variables:
-  EVENTHUB_NAMESPACE: Azure Event Hubs namespace for live telemetry emission
-  EVENTHUB_NAME: Event Hub entity name (default: telemetry-stream)
+  EVENTHUB_NAMESPACE: Azure Event Hubs namespace (also accepts EVENT_HUB_NAMESPACE)
+  EVENTHUB_NAME: Event Hub entity name (also accepts EVENT_HUB_NAME; default: telemetry-stream)
   RESOURCE_GROUP: Azure resource group containing the Event Hub namespace
   EVENTHOUSE_QUERY_URI: Eventhouse KQL cluster query URI (MasimoEventhouse)
   HLS_ALERT_EMAIL: Allowlisted recipient email address (single address)
@@ -25,7 +24,7 @@ import socket
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
@@ -108,7 +107,7 @@ def record_alert_dispatch(
     current_time_epoch: Optional[float] = None,
     history: Optional[Dict[str, float]] = None,
 ) -> None:
-    """Record that an alert was dispatched for device_id."""
+    """Record that an alert drop occurred for device_id (both dispatched and suppressed drops slide window)."""
     now = current_time_epoch if current_time_epoch is not None else time.time()
     if history is not None:
         history[device_id] = now
@@ -265,14 +264,18 @@ def run_trigger(
     resource_group: Optional[str] = None,
     eventhouse_query_uri: Optional[str] = None,
     eventhub_name: Optional[str] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    time_fn: Optional[Callable[[], float]] = None,
 ) -> Dict[str, Any]:
     """Execute SpO2 alert trigger, dedupe check, and stopwatch measurement.
 
     Parameters:
-      eventhub_namespace: Target Azure Event Hubs namespace (defaults to EVENTHUB_NAMESPACE env var).
+      eventhub_namespace: Target Azure Event Hubs namespace (defaults to EVENTHUB_NAMESPACE or EVENT_HUB_NAMESPACE env var).
       resource_group: Azure resource group (defaults to RESOURCE_GROUP env var).
       eventhouse_query_uri: Eventhouse KQL cluster query URI (defaults to EVENTHOUSE_QUERY_URI env var).
-      eventhub_name: Event Hub entity name (defaults to EVENTHUB_NAME env var or 'telemetry-stream').
+      eventhub_name: Event Hub entity name (defaults to EVENTHUB_NAME or EVENT_HUB_NAME env var or 'telemetry-stream').
+      sleep_fn: Sleep callable for testing / live delays (defaults to time.sleep).
+      time_fn: Clock callable for testing / stopwatch timestamps (defaults to time.time).
     """
     if cleanup:
         if HISTORY_FILE.is_file():
@@ -308,25 +311,28 @@ def run_trigger(
     }
 
     is_suppressed, status_str, email_queued = check_deduplication(device_id, t0_epoch, history)
-    if not is_suppressed:
-        if history is not None or not dry_run:
-            record_alert_dispatch(device_id, t0_epoch, history)
-
+    # FR-4 / R-2: Record every injected drop time so the script's dedupe window slides with Activator's alert_active
+    if history is not None or not dry_run:
+        record_alert_dispatch(device_id, t0_epoch, history)
     kql_telemetry_raw: Any = None
     kql_alert_row: Any = None
     graph_msg: Any = None
     graph_error: Optional[str] = None
 
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    clock = time_fn if time_fn is not None else time.time
+    baseline_seeded = False
+
     if live and not dry_run:
         rg = resource_group or os.environ.get("RESOURCE_GROUP")
-        eh_name = eventhub_name or os.environ.get("EVENTHUB_NAME", "telemetry-stream")
-        ns = eventhub_namespace or os.environ.get("EVENTHUB_NAMESPACE")
+        eh_name = eventhub_name or os.environ.get("EVENTHUB_NAME") or os.environ.get("EVENT_HUB_NAME") or "telemetry-stream"
+        ns = eventhub_namespace or os.environ.get("EVENTHUB_NAMESPACE") or os.environ.get("EVENT_HUB_NAMESPACE")
         query_uri = (eventhouse_query_uri or os.environ.get("EVENTHOUSE_QUERY_URI", "")).rstrip("/")
 
         if not (rg and ns and query_uri):
             missing = []
             if not ns:
-                missing.append("--eventhub-namespace / EVENTHUB_NAMESPACE")
+                missing.append("--eventhub-namespace / EVENTHUB_NAMESPACE or EVENT_HUB_NAMESPACE")
             if not rg:
                 missing.append("--resource-group / RESOURCE_GROUP")
             if not query_uri:
@@ -343,9 +349,95 @@ def run_trigger(
                 sys.exit(1)
             eh_token = json.loads(proc_tok.stdout)["accessToken"]
 
-        # 1. Send telemetry to Event Hub
+        kusto_tok = get_msal_token("https://kusto.kusto.windows.net/.default")
+        q_headers = {"Authorization": f"Bearer {kusto_tok}", "Content-Type": "application/json"}
         url = f"https://{ns}.servicebus.windows.net/{eh_name}/messages"
-        t0_live = time.time()
+
+        # Question 3: Check KQL for telemetry from target device in last 55 minutes
+        csl_check = (
+            f"TelemetryRaw\n"
+            f"| where tostring(device_id) == '{device_id}' and todatetime(timestamp) > ago(55m)\n"
+            f"| project ingestion_time(), timestamp, device_id\n"
+            f"| take 1"
+        )
+        has_recent = False
+        try:
+            res_check = requests.post(
+                f"{query_uri}/v2/rest/query",
+                headers=q_headers,
+                json={"db": "MasimoEventhouse", "csl": csl_check},
+                timeout=10,
+            )
+            if res_check.status_code == 200:
+                frames = res_check.json()
+                primary = next((f for f in frames if f.get("TableKind") == "PrimaryResult"), None)
+                if primary and primary.get("Rows") and len(primary["Rows"]) > 0:
+                    has_recent = True
+        except Exception:
+            pass
+
+        if not has_recent:
+            baseline_seeded = True
+            base_now_dt = dt.datetime.now(dt.timezone.utc)
+            base_payload = {
+                "device_id": device_id,
+                "timestamp": base_now_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                "telemetry": {
+                    "spo2": 97.0,
+                    "pr": 80,
+                    "pi": 2.5,
+                    "pvi": 12,
+                    "sphb": 13.0,
+                    "signal_iq": 98,
+                },
+            }
+            try:
+                base_resp = requests.post(
+                    url,
+                    data=json.dumps(base_payload).encode("utf-8"),
+                    headers={"Authorization": f"Bearer {eh_token}", "Content-Type": "application/json"},
+                    timeout=15,
+                )
+                if base_resp.status_code not in (200, 201):
+                    sys.stderr.write("EventHub delivery timed out after 15s\n")
+                    sys.exit(1)
+            except requests.Timeout:
+                sys.stderr.write("EventHub delivery timed out after 15s\n")
+                sys.exit(1)
+
+            # Wait until the baseline row is queryable in TelemetryRaw (up to 30s deadline)
+            sleeper(3.0)
+            csl_base_poll = (
+                f"TelemetryRaw\n"
+                f"| where tostring(device_id) == '{device_id}' and todouble(telemetry.spo2) == 97.0\n"
+                f"| project ingestion_time(), timestamp, device_id\n"
+                f"| top 1 by ingestion_time() desc"
+            )
+            base_deadline = clock() + 30.0
+            while clock() < base_deadline:
+                try:
+                    r_b = requests.post(
+                        f"{query_uri}/v2/rest/query",
+                        headers=q_headers,
+                        json={"db": "MasimoEventhouse", "csl": csl_base_poll},
+                        timeout=10,
+                    )
+                    if r_b.status_code == 200:
+                        frames = r_b.json()
+                        primary = next((f for f in frames if f.get("TableKind") == "PrimaryResult"), None)
+                        if primary and primary.get("Rows"):
+                            break
+                except Exception:
+                    pass
+                sleeper(3.0)
+
+            # Wait one Activator evaluation interval (60s) plus 10s before drop
+            sleeper(70.0)
+
+        # 1. Send SpO2 drop telemetry to Event Hub
+        t0_live = clock()
+        t0_dt = dt.datetime.now(dt.timezone.utc)
+        payload["timestamp"] = t0_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
         try:
             resp = requests.post(
                 url,
@@ -361,15 +453,12 @@ def run_trigger(
             sys.exit(1)
 
         # 2. Wait and query Eventhouse KQL for ingestion_time() with deadline
-        time.sleep(3)
-        kusto_tok = get_msal_token("https://kusto.kusto.windows.net/.default")
-        q_headers = {"Authorization": f"Bearer {kusto_tok}", "Content-Type": "application/json"}
-
+        sleeper(3.0)
         # Query TelemetryRaw for T1 (up to 30s deadline)
         csl_t1 = f"TelemetryRaw | where tostring(device_id) == '{device_id}' and todouble(telemetry.spo2) == {spo2_val} | project ingestion_time(), timestamp, EventEnqueuedUtcTime, device_id, telemetry | top 1 by ingestion_time() desc"
         t1_epoch: Optional[float] = None
-        t1_deadline = time.time() + 30.0
-        while time.time() < t1_deadline:
+        t1_deadline = clock() + 30.0
+        while clock() < t1_deadline:
             try:
                 res_t1 = requests.post(f"{query_uri}/v2/rest/query", headers=q_headers, json={"db": "MasimoEventhouse", "csl": csl_t1}, timeout=10)
                 if res_t1.status_code == 200:
@@ -386,17 +475,17 @@ def run_trigger(
                                 ing_clean = f"{parts[0]}.{frac}+00:00"
                             t1_epoch = dt.datetime.fromisoformat(ing_clean).timestamp()
                         except Exception:
-                            t1_epoch = time.time()
+                            t1_epoch = clock()
                         break
             except Exception:
                 pass
-            time.sleep(3)
+            sleeper(3.0)
 
         # Query fn_ClinicalAlerts for T2 (up to 30s deadline)
         csl_t2 = f"fn_ClinicalAlerts(10) | where tostring(device_id) == '{device_id}'"
         t2_epoch: Optional[float] = None
-        t2_deadline = time.time() + 30.0
-        while time.time() < t2_deadline:
+        t2_deadline = clock() + 30.0
+        while clock() < t2_deadline:
             try:
                 res_t2 = requests.post(f"{query_uri}/v2/rest/query", headers=q_headers, json={"db": "MasimoEventhouse", "csl": csl_t2}, timeout=10)
                 if res_t2.status_code == 200:
@@ -404,48 +493,49 @@ def run_trigger(
                     primary = next((f for f in frames if f.get("TableKind") == "PrimaryResult"), None)
                     if primary and primary.get("Rows"):
                         kql_alert_row = primary["Rows"][0]
-                        t2_epoch = time.time()
+                        t2_epoch = clock()
                         break
             except Exception:
                 pass
-            time.sleep(3)
+            sleeper(3.0)
 
-        # 3. Query Microsoft Graph for mailbox messages (T3)
-        graph_tok = get_msal_token("https://graph.microsoft.com/Mail.Read")
-        if not graph_tok:
-            graph_tok = get_msal_token("https://graph.microsoft.com/.default")
+        # 3. Query Microsoft Graph for mailbox messages (T3) if not suppressed
+        t3_epoch = None
+        if email_queued:
+            graph_tok = get_msal_token("https://graph.microsoft.com/Mail.Read")
+            if not graph_tok:
+                graph_tok = get_msal_token("https://graph.microsoft.com/.default")
 
-        t3_epoch: Optional[float] = None
-        if graph_tok:
-            try:
-                g_url = f"https://graph.microsoft.com/v1.0/me/messages?$filter=receivedDateTime ge {t0_str}&$orderby=receivedDateTime desc&$top=5"
-                g_resp = requests.get(g_url, headers={"Authorization": f"Bearer {graph_tok}"}, timeout=15)
-                if g_resp.status_code == 200:
-                    messages = g_resp.json().get("value", [])
-                    activator_msg = next((m for m in messages if "CLINICAL ALERT" in m.get("subject", "") or "MASIMO" in m.get("subject", "")), None)
-                    if activator_msg:
-                        graph_msg = {
-                            "subject": activator_msg.get("subject"),
-                            "from": activator_msg.get("from", {}).get("emailAddress", {}).get("address"),
-                            "receivedDateTime": activator_msg.get("receivedDateTime"),
-                        }
-                        try:
-                            t3_epoch = dt.datetime.fromisoformat(activator_msg["receivedDateTime"].replace("Z", "+00:00")).timestamp()
-                        except Exception:
-                            t3_epoch = time.time()
-                else:
-                    graph_error = f"HTTP {g_resp.status_code}: {g_resp.text}"
-            except Exception as e:
-                graph_error = str(e)
-        else:
-            graph_error = "AADSTS65002: Consent between application and Graph API resource blocked (Mail.Read preauthorization required)"
+            if graph_tok:
+                try:
+                    g_url = f"https://graph.microsoft.com/v1.0/me/messages?$filter=receivedDateTime ge {t0_str}&$orderby=receivedDateTime desc&$top=5"
+                    g_resp = requests.get(g_url, headers={"Authorization": f"Bearer {graph_tok}"}, timeout=15)
+                    if g_resp.status_code == 200:
+                        messages = g_resp.json().get("value", [])
+                        activator_msg = next((m for m in messages if "CLINICAL ALERT" in m.get("subject", "") or "MASIMO" in m.get("subject", "")), None)
+                        if activator_msg:
+                            graph_msg = {
+                                "subject": activator_msg.get("subject"),
+                                "from": activator_msg.get("from", {}).get("emailAddress", {}).get("address"),
+                                "receivedDateTime": activator_msg.get("receivedDateTime"),
+                            }
+                            try:
+                                t3_epoch = dt.datetime.fromisoformat(activator_msg["receivedDateTime"].replace("Z", "+00:00")).timestamp()
+                            except Exception:
+                                t3_epoch = clock()
+                    else:
+                        graph_error = f"HTTP {g_resp.status_code}: {g_resp.text}"
+                except Exception as e:
+                    graph_error = str(e)
+            else:
+                graph_error = "AADSTS65002: Consent between application and Graph API resource blocked (Mail.Read preauthorization required)"
 
         t0_epoch = t0_live
 
     else:
         t1_epoch = t0_epoch + 2.3
         t2_epoch = t0_epoch + 8.1
-        t3_epoch = t0_epoch + 18.4
+        t3_epoch = (t0_epoch + 18.4) if email_queued else None
 
     latencies = calculate_stopwatch(t0_epoch, t1_epoch, t2_epoch, t3_epoch)
 
@@ -504,6 +594,7 @@ def run_trigger(
         "recipient": recipient,
         "suppressed_by_dedupe": is_suppressed,
         "email_queued": email_queued,
+        "baseline_seeded": baseline_seeded,
         "mode": "DRY RUN (no live network writes)" if (dry_run or not live) else "LIVE",
         "t_ingest": latencies["t_ingest"],
         "t_detect": latencies["t_detect"],
@@ -529,10 +620,10 @@ def main() -> int:
     parser.add_argument("--cleanup", action="store_true", help="Reset alert history and synthetic records")
     parser.add_argument("--json", action="store_true", help="Output JSON only")
     parser.add_argument("--workspace-name", "--workspace", dest="workspace_name", default=os.environ.get("FABRIC_WORKSPACE_NAME"), help="Fabric workspace name")
-    parser.add_argument("--eventhub-namespace", default=os.environ.get("EVENTHUB_NAMESPACE"), help="Event Hub namespace via EVENTHUB_NAMESPACE env var (required in --live)")
+    parser.add_argument("--eventhub-namespace", default=os.environ.get("EVENTHUB_NAMESPACE") or os.environ.get("EVENT_HUB_NAMESPACE"), help="Event Hub namespace via EVENTHUB_NAMESPACE or EVENT_HUB_NAMESPACE env var (required in --live)")
     parser.add_argument("--resource-group", default=os.environ.get("RESOURCE_GROUP"), help="Azure resource group (required in --live)")
     parser.add_argument("--eventhouse-query-uri", default=os.environ.get("EVENTHOUSE_QUERY_URI"), help="Eventhouse KQL cluster query URI (required in --live)")
-    parser.add_argument("--eventhub-name", default=os.environ.get("EVENTHUB_NAME", "telemetry-stream"), help="Event Hub entity name (default: telemetry-stream)")
+    parser.add_argument("--eventhub-name", default=os.environ.get("EVENTHUB_NAME") or os.environ.get("EVENT_HUB_NAME") or "telemetry-stream", help="Event Hub entity name via EVENTHUB_NAME or EVENT_HUB_NAME env var (default: telemetry-stream)")
     args = parser.parse_args()
 
     if args.live:
@@ -589,6 +680,7 @@ def main() -> int:
     print(f"Recipient: {res['recipient']}")
     print(f"Status: {res['status']}")
     print(f"Mode: {res['mode']}")
+    print(f"Baseline Seeded: {res['baseline_seeded']}")
     print("")
     print(format_ascii_table(res["beats"], res["t_total"]))
     print("")
@@ -600,7 +692,7 @@ def main() -> int:
         print(json.dumps(res["kql_alert_row"]))
     if res.get("graph_error"):
         print(f"Microsoft Graph Mailbox Notice: {res['graph_error']}")
-    print(f"Structured Result: {json.dumps({'status': res['status'], 'total_seconds': res['t_total'], 'suppressed_by_dedupe': res['suppressed_by_dedupe']})}")
+    print(f"Structured Result: {json.dumps({'status': res['status'], 'total_seconds': res['t_total'], 'suppressed_by_dedupe': res['suppressed_by_dedupe'], 'baseline_seeded': res['baseline_seeded']})}")
 
     if args.live and not (t1_observed and t2_observed):
         sys.stderr.write(f"ERROR: Live alert verification failed: T1 observed={t1_observed}, T2 observed={t2_observed}\n")

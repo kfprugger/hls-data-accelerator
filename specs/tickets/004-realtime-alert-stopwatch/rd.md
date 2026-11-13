@@ -1,6 +1,6 @@
 # 004: Real-Time Bedside Alert Trigger, Email Notification, and Measured Stopwatch
 
-**Open check:** E-12 email arrival in joey@jbatl.dev needs a human inbox check (Graph Mail.Read blocked by tenant consent).
+**Open check:** E-11, E-12, and E-13 are pending live verification (evidence predates Method 2 rewrite and SplitEvent wiring; re-run needs a live redeploy, getDefinition readback and decoded entity graph, raw KQL output, and an inbox check).
 
 **Status:** done
 | **Risk** | High: Acute SpO2 drop notification failure or unauthorized recipient dispatch in bedside monitoring |
@@ -79,3 +79,5 @@ Healthcare IT leaders evaluating Microsoft Fabric need concrete evidence that Re
 - **Decided by the router**: Marcus Vance's paired device is `MASIMO-RADIUS7-0101` per ticket 002 (the TCGA devices are `0101`–`0115`, outside the original emulator range).
 - **Decided by the ticket writer**: `scripts/trigger_spo2_alert.py` runs with `--dry-run` by default to avoid unintended telemetry injection during test walks.
 - **Decided by the ticket writer**: Fabric Activator definition uses `executionIntervalInSeconds = 60` on `kqlSource-v1`. It implements Microsoft Learn Method 2 stateful alerting with `alert_active` transitions on `Device` objects over a 10-minute cooldown window, and omits `isStopped` to satisfy live Fabric schema constraints.
+- **Decided by the reviewer (2026-11-13)**: One email per alert episode while drops continue inside the cooldown. The episode only ends after the cooldown window elapses without alert drops, following FR-4's at-most-one rule.
+- **Decided by the reviewer (2026-11-13)**: No new email when an alert escalates from URGENT to CRITICAL inside the cooldown window. `alert_active` remains 1 while drops continue within the window, following FR-4's at-most-one rule.
