@@ -110,6 +110,7 @@ def _handle_process_signal(signum, frame):
         signal_name = f"signal {signum}"
     logger.critical("BACKEND RECEIVED %s (%s); dumping stacks before exit", signal_name, signum)
     _log_thread_stacks(signal_name)
+    _terminate_active_processes()
     database = sys.modules.get("shared.database")
     if database and hasattr(database, "backup_database"):
         database.backup_database()
@@ -231,6 +232,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        _terminate_active_processes()
         await shutdown_auth()
         from shared.database import shutdown_database
         await asyncio.to_thread(shutdown_database)
@@ -438,6 +440,68 @@ def reconcile_interrupted_teardowns() -> int:
 # Track active subprocess PIDs for cancellation
 active_processes: dict[str, int] = {}  # instance_id → PID
 
+
+def _is_process_group_alive(pgid: int, pid: int) -> bool:
+    try:
+        wpid, _ = os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError as e:
+        if getattr(e, "errno", None) == 1:
+            return True
+        return False
+
+
+def _kill_process_group(pid: int, grace_seconds: float = 1.0) -> None:
+    """Terminate a process and its entire process group on POSIX, or process tree on Windows."""
+    if sys.platform == "win32":
+        try:
+            os.system(f"taskkill /F /T /PID {pid}")
+        except Exception as e:
+            logger.warning("Failed to taskkill PID %d: %s", pid, e)
+        return
+
+    try:
+        pgid = os.getpgid(pid)
+    except (ProcessLookupError, OSError):
+        return
+
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        return
+
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline:
+        time.sleep(0.05)
+        if not _is_process_group_alive(pgid, pid):
+            return
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, OSError):
+        pass
+
+
+def _terminate_active_processes() -> None:
+    """Terminate all active deployment subprocesses and their process groups on shutdown."""
+    pids = list(active_processes.values())
+    active_processes.clear()
+    for pid in pids:
+        try:
+            _kill_process_group(pid, grace_seconds=0.5)
+            logger.info("Terminated active subprocess PID %d on shutdown", pid)
+        except Exception as e:
+            logger.warning("Failed to terminate subprocess PID %d on shutdown: %s", pid, e)
+
+
+atexit.register(_terminate_active_processes)
 # Track active teardown scans for incremental UI updates
 scan_jobs: dict[str, dict] = {}
 
@@ -3161,17 +3225,11 @@ async def cancel(instance_id: str):
         # Kill the subprocess if it's still running
         pid = active_processes.pop(instance_id, None)
         if pid:
-            import signal
             try:
-                import os
-                if sys.platform == "win32":
-                    os.system(f"taskkill /F /T /PID {pid}")
-                else:
-                    os.kill(pid, signal.SIGTERM)
+                _kill_process_group(pid, grace_seconds=1.0)
                 logger.info("Killed subprocess PID %d for %s", pid, instance_id)
             except Exception as e:
                 logger.warning("Failed to kill PID %d: %s", pid, e)
-
     return {"message": "Cancelled"}
 
 
