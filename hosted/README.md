@@ -46,17 +46,32 @@ Copy `hosted/profiles/example.psd1` to `hosted/profiles/<name>.psd1` and configu
 ```
 
 Parameter precedence:
-1. Explicit command-line parameter (e.g. `-ResourceGroup rg-custom`)
-2. Live gateway configuration (on redeploy, existing `HLS_ALLOWED_USERS` and `HLS_ALLOWED_TENANTS` are preserved when parameters are unbound)
-3. Deployment profile (`-DeploymentProfile <name>`)
-4. Fork default
+1. Explicit command-line parameters outrank all other sources.
+   - `-AllowedUsers` explicitly sets or replaces allowed users. Pass `''` to clear all allowed users.
+   - `-AllowedTenants` explicitly sets or replaces allowed tenants. Pass `''` to clear all allowed tenants.
+   - `-AllowedDomains` resolves domains to tenant IDs. The script adds resolved tenant IDs to the allowed tenants.
+2. Live gateway configuration is authoritative on redeploy when environment variables exist.
+   - The script preserves live `HLS_ALLOWED_USERS` and `HLS_ALLOWED_TENANTS` values when you do not pass those parameters.
+   - The script preserves empty live allowlists.
+   - The script does not apply profile `AllowedDomains` on redeploy unless you pass `-AllowedDomains` on the command line.
+3. Deployment profiles apply on a fresh deployment (when no gateway exists yet).
+   - The script uses profile `AllowedUsers`, `AllowedTenants`, and `AllowedDomains` when parameters are not bound.
+4. Fork default applies when you do not specify allowlists.
+   - Fork deployments receive no default allowlist. A fresh deployment without allowlist entries refuses to deploy.
 
+### Revoking access
+
+To revoke access so it sticks across future redeployments:
+- To revoke all tenant access: run with `-AllowedTenants ''` (or update `HLS_ALLOWED_TENANTS=""` via Azure CLI).
+- To revoke all user access: run with `-AllowedUsers ''` (or update `HLS_ALLOWED_USERS=""` via Azure CLI).
+
+The live gateway configuration is authoritative. Future profile redeployments keep the empty allowlist. They do not re-add profile domains or users.
 ### WardFlow cardiology dependency
 
 The core HLS accelerator (Phases 1–7 medallion lakehouse, FHIR synthetic ingestion, Rayfin imaging, and Databricks) is open source. The optional cardiology persona app (`caldova-cardio`) resides in a separate private repository.
 
-- **Forks without WardFlow**: Pass `-WardflowCommit none` or leave `-WardflowPath` unset. The deployment builds an empty bundle `hls-wardflow-bundle:none`. The base accelerator and all other add-ons work normally; if cardiology is selected, it fails fast in the add-on execution step.
-- **Operators with WardFlow**: Check out WardFlow locally, point `-WardflowPath` to it, and pass `-PublishWardflowBundle`. The script packages `caldova-cardio` and `rayfin-wardflow-persona-app`, publishing `hls-wardflow-bundle:<commit>` to ACR and setting the GitHub `WARDFLOW_REF` variable for CI releases.
+- **Forks without WardFlow**: Pass `-WardflowCommit none` or leave `-WardflowPath` unset. The deployment builds an empty bundle `hls-wardflow-bundle:none`. The base accelerator and all other add-ons work normally; if cardiology is selected, it fails fast in the add-on execution step. The script defaults `WardflowCommit` to `none` only when neither `WardflowPath` nor `WardflowCommit` is set. If `WardflowPath` is set but the directory is missing or not a git checkout, the script halts with an error.
+- **Operators with WardFlow**: Check out WardFlow locally, point `-WardflowPath` to it, and pass `-PublishWardflowBundle`. The script packages `caldova-cardio` and `rayfin-wardflow-persona-app`, publishing `hls-wardflow-bundle:<commit>` to ACR and setting the GitHub `WARDFLOW_REF` variable for CI releases. Both target paths must exist at the target commit. The script updates `WARDFLOW_REF` only on an explicit `-PublishWardflowBundle`. It never overwrites an existing 40-character commit SHA with `none`.
 
 ### Initial bootstrap command
 
@@ -99,6 +114,8 @@ Re-running the script with `-SkipImages` preserves existing live settings while 
 # Add another domain to the allowed tenants without touching images or clearing existing tenants
 ./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile jbatl -SkipImages -AllowedDomains 'contoso.com'
 ```
+
+When you omit `-ImageTag`, `-SkipImages` reuses the live gateway image and live sandbox image from Container Apps. It does not rebuild or change images. If you supply an explicit `-ImageTag`, that image tag must already exist in the container registry.
 
 ### Direct CLI update
 
