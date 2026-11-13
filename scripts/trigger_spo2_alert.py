@@ -4,6 +4,14 @@
 Provides deterministic SpO2 drop injection for patient Marcus Vance (TCGA-G6-A8L6),
 enforcing a single-address recipient allowlist from HLS_ALERT_EMAIL with a 10-minute
 deduplication window, and reports an end-to-end stopwatch breakdown.
+
+Environment Variables:
+  EVENTHUB_NAMESPACE: Azure Event Hubs namespace for live telemetry emission
+  EVENTHUB_NAME: Event Hub entity name (default: telemetry-stream)
+  RESOURCE_GROUP: Azure resource group containing the Event Hub namespace
+  EVENTHOUSE_QUERY_URI: Eventhouse KQL cluster query URI (MasimoEventhouse)
+  HLS_ALERT_EMAIL: Allowlisted recipient email address (single address)
+  FABRIC_WORKSPACE_NAME: Target Microsoft Fabric workspace name
 """
 from __future__ import annotations
 
@@ -258,7 +266,14 @@ def run_trigger(
     eventhouse_query_uri: Optional[str] = None,
     eventhub_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Execute SpO2 alert trigger, dedupe check, and stopwatch measurement."""
+    """Execute SpO2 alert trigger, dedupe check, and stopwatch measurement.
+
+    Parameters:
+      eventhub_namespace: Target Azure Event Hubs namespace (defaults to EVENTHUB_NAMESPACE env var).
+      resource_group: Azure resource group (defaults to RESOURCE_GROUP env var).
+      eventhouse_query_uri: Eventhouse KQL cluster query URI (defaults to EVENTHOUSE_QUERY_URI env var).
+      eventhub_name: Event Hub entity name (defaults to EVENTHUB_NAME env var or 'telemetry-stream').
+    """
     if cleanup:
         if HISTORY_FILE.is_file():
             try:
@@ -514,7 +529,7 @@ def main() -> int:
     parser.add_argument("--cleanup", action="store_true", help="Reset alert history and synthetic records")
     parser.add_argument("--json", action="store_true", help="Output JSON only")
     parser.add_argument("--workspace-name", "--workspace", dest="workspace_name", default=os.environ.get("FABRIC_WORKSPACE_NAME"), help="Fabric workspace name")
-    parser.add_argument("--eventhub-namespace", default=os.environ.get("EVENTHUB_NAMESPACE"), help="Event Hub namespace (required in --live)")
+    parser.add_argument("--eventhub-namespace", default=os.environ.get("EVENTHUB_NAMESPACE"), help="Event Hub namespace via EVENTHUB_NAMESPACE env var (required in --live)")
     parser.add_argument("--resource-group", default=os.environ.get("RESOURCE_GROUP"), help="Azure resource group (required in --live)")
     parser.add_argument("--eventhouse-query-uri", default=os.environ.get("EVENTHOUSE_QUERY_URI"), help="Eventhouse KQL cluster query URI (required in --live)")
     parser.add_argument("--eventhub-name", default=os.environ.get("EVENTHUB_NAME", "telemetry-stream"), help="Event Hub entity name (default: telemetry-stream)")

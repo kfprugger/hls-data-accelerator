@@ -64,15 +64,17 @@
 ### E-4 [S] 10-minute alert deduplication suppression (covers FR-3, FR-4)
 - **Type**: CLI
 - **Steps**:
-  1. Execute unit test verifying deduplication window behavior:
+  1. Execute unit tests verifying deduplication window and stateful rule definition:
      ```bash
      /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_ten_minute_deduplication
+     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_stateful_alert_rule_definition
      ```
-  2. In the test, simulate a drop at $T = 0$, followed by a second drop for `MASIMO-RADIUS7-0101` at $T = 180\text{ s}$ (3 minutes).
-- **Expected**: Test passes, confirming:
+  2. In `test_ten_minute_deduplication`, simulate a drop at $T = 0$, followed by a second drop for `MASIMO-RADIUS7-0101` at $T = 180\text{ s}$ (3 minutes).
+  3. In `test_stateful_alert_rule_definition`, verify the Activator definition uses Method 2 stateful alerting with `Device` object grouping, `alert_active` attribute, and `NumberBecomes BecomesGreaterThan 0`.
+- **Expected**: Tests pass, confirming:
   - First alert generates status `DISPATCHED` with email queued.
   - Second alert generates status `SUPPRESSED_DEDUPE` with zero new email actions queued.
-
+  - The Activator rule fires only on transitions (`alert_active` BecomesGreaterThan 0), preventing duplicate dispatches while `alert_active = 1`.
 ### E-5 [S] Active attack check: Malicious email header injection & payload forgery (covers FR-2, NFR-2)
 - **Type**: CLI
 - **Steps**:
@@ -161,8 +163,13 @@ print("PASSED: All injection attempts blocked")
 - **Steps**:
   1. `AZURE_CONFIG_DIR=$HOME/.azure-isolated/JBATL HLS_BIND_INTERFACE=en0 HLS_ALERT_EMAIL=joey@jbatl.dev <python> scripts/deploy_clinical_activator.py --live --workspace med-1103a`, run twice.
   2. Read the Reflex definition back with `POST /v1/workspaces/f306e105-78fd-4b16-bfbe-2b556d493cb7/items/<id>/getDefinition` and decode it.
-- **Expected**: Both runs exit 0; the second run reports no change or an update, never a second item. Exactly one Reflex named `ClinicalAlertActivator` exists. The decoded definition has `kqlSource-v1` with `executionIntervalInSeconds` = 60, no `isStopped`, and an email action whose only recipient is `joey@jbatl.dev`. Evidence: the raw decoded JSON (secrets, if any, removed).
-
+- **Expected**: Both runs exit 0; the second run reports no change or an update, never a second item. Exactly one Reflex named `ClinicalAlertActivator` exists. The decoded definition contains:
+  - `Device` object entity keyed by `device_id`.
+  - `alert_active` attribute entity selecting from `fn_ClinicalAlerts` state query.
+  - `AttributeTrigger` rule with `ScalarDetectStep` condition `NumberBecomes BecomesGreaterThan 0` and `OccurrenceOption` `EachTime`.
+  - `kqlSource-v1` with `executionIntervalInSeconds = 60` and no `isStopped`.
+  - Email action whose only recipient is `joey@jbatl.dev`.
+  Evidence: the raw decoded JSON (secrets, if any, removed).
 ### E-12 [U] Live: a real SpO2 drop produces a real alert email, with a measured stopwatch (covers FR-1, FR-5, NFR-1)
 - **Type**: CLI
 - **Steps**:
@@ -175,9 +182,9 @@ print("PASSED: All injection attempts blocked")
 - **Type**: CLI
 - **Steps**:
   1. Within 10 minutes of E-12, run the trigger again.
-  2. Wait 3 minutes and read the mailbox the same way.
-- **Expected**: The second telemetry row exists in `TelemetryRaw`, `fn_ClinicalAlerts` returns no new alert row for the device, and no second Activator email arrives. Evidence: raw KQL output and the Graph message list.
-
+  2. Query `MasimoEventhouse` for the new telemetry row and evaluate the stateful query.
+  3. Wait 3 minutes and read the mailbox the same way.
+- **Expected**: The second telemetry row exists in `TelemetryRaw`. In the stateful query, `alert_active` remains 1 for `MASIMO-RADIUS7-0101`. Because `alert_active` does not transition across 0, no second Activator email arrives. Evidence: raw KQL output and the Graph message list.
 ## Regression checks
 
 ### R-1 [R] Existing WardFlow and Patient 360 flows remain operational
@@ -199,8 +206,8 @@ print("PASSED: All injection attempts blocked")
 |---|---|
 | FR-1 (SpO2 drop injection) | E-1, E-9 |
 | FR-2 (Recipient allowlist) | E-3, E-5 |
-| FR-3 (Activator rule & LRO) | E-4 |
-| FR-4 (10-minute dedupe) | E-4 |
+| FR-3 (Activator rule & LRO) | E-4, E-11 |
+| FR-4 (10-minute dedupe) | E-4, E-13 |
 | FR-5 (Stopwatch measurement) | E-7 |
 | FR-6 (Rayfin UI card) | E-2, E-8 |
 | FR-7 (Rayfin UDF parity) | E-2 |

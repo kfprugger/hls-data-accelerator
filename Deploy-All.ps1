@@ -110,8 +110,9 @@ param (
 
     # ── Phase 4 (Activator) ──
     [string]$AlertEmail = "",               # Email for clinical alert notifications (e.g. joey@brakeat.com)
+    [ValidateSet("WARNING", "URGENT", "CRITICAL")]
     [string]$AlertTierThreshold = "URGENT", # Minimum tier to send email: WARNING, URGENT, or CRITICAL
-    [int]$AlertCooldownMinutes = 15,         # Suppress duplicate alerts per device within this window
+    [int]$AlertCooldownMinutes = 10,         # Suppress duplicate alerts per device within this window (minutes; default: 10 per Ticket 004 FR-4)
     [string]$PayerOpsEmail = "",    # Email for payer operations alerts; falls back to -AlertEmail only when empty
     [int]$ClaimEventRatePerMinute = 60,
 
@@ -3297,7 +3298,7 @@ if (($Phase4 -or ($Phase2 -and -not $Phase3)) -and -not $SkipOntology) {
                 $py = if ($script:deploymentPython) { $script:deploymentPython } else { "python3" }
                 $activatorScript = Join-Path $ScriptDir "scripts/deploy_clinical_activator.py"
                 $env:HLS_ALERT_EMAIL = $AlertEmail
-                & $py $activatorScript --workspace $FabricWorkspaceName --email $AlertEmail --live
+                & $py $activatorScript --workspace $FabricWorkspaceName --email $AlertEmail --cooldown-minutes $AlertCooldownMinutes --min-tier $AlertTierThreshold --live
                 if ($LASTEXITCODE -ne 0) {
                     throw "deploy_clinical_activator.py failed with exit code $LASTEXITCODE"
                 }
