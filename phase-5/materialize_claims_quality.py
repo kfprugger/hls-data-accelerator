@@ -68,6 +68,8 @@ HCC_CANONICAL_NAMES = {
     "HCC38": "Diabetes with Chronic Complications",
 }
 
+# CMS-HCC V28 model: condition_code -> HCC mapping (common Synthea conditions)
+# Format: (code, code_system, hcc_code, hcc_name, coefficient, hierarchy_group)
 HCC_MAPPINGS = [
     ("73211009",  "SNOMED", "HCC37", "Diabetes with Acute Complications", 0.302, "Diabetes"),
     ("44054006",  "SNOMED", "HCC38", "Diabetes with Chronic Complications", 0.302, "Diabetes"),
@@ -1168,47 +1170,6 @@ def run_pipeline() -> None:
         condition_df = read_silver("Condition")
         patient_df = read_silver("Patient")
 
-        # CMS-HCC V28 model: condition_code → HCC mapping (common Synthea conditions)
-        # Format: (code, code_system, hcc_code, hcc_name, coefficient, hierarchy_group)
-        HCC_MAPPINGS = [
-            ("73211009",  "SNOMED", "HCC37", "Diabetes with Acute Complications", 0.302, "Diabetes"),
-            ("44054006",  "SNOMED", "HCC38", "Diabetes with Chronic Complications", 0.302, "Diabetes"),
-            ("15777000",  "SNOMED", "HCC19", "Diabetes without Complication", 0.104, "Diabetes"),
-            ("E11.65",    "ICD10",  "HCC38", "Diabetes with Chronic Complications", 0.302, "Diabetes"),
-            ("E11.9",     "ICD10",  "HCC19", "Diabetes without Complication", 0.104, "Diabetes"),
-            ("42343007",  "SNOMED", "HCC85", "Congestive Heart Failure", 0.323, "Heart_Failure"),
-            ("84114007",  "SNOMED", "HCC85", "Heart Failure", 0.323, "Heart_Failure"),
-            ("I50.9",     "ICD10",  "HCC85", "Congestive Heart Failure", 0.323, "Heart_Failure"),
-            ("13645005",  "SNOMED", "HCC111", "COPD", 0.328, "COPD"),
-            ("J44.1",     "ICD10",  "HCC111", "COPD", 0.328, "COPD"),
-            ("46177005",  "SNOMED", "HCC326", "CKD Stage 5", 0.191, "CKD"),
-            ("431855005", "SNOMED", "HCC327", "CKD Stage 4", 0.191, "CKD"),
-            ("433144002", "SNOMED", "HCC329", "CKD Stage 3", 0.069, "CKD"),
-            ("N18.5",     "ICD10",  "HCC326", "CKD Stage 5", 0.191, "CKD"),
-            ("N18.4",     "ICD10",  "HCC327", "CKD Stage 4", 0.191, "CKD"),
-            ("230690007", "SNOMED", "HCC100", "Ischemic Stroke", 0.230, "Stroke"),
-            ("I63.9",     "ICD10",  "HCC100", "Ischemic Stroke", 0.230, "Stroke"),
-            ("49436004",  "SNOMED", "HCC96",  "Specified Heart Arrhythmias", 0.279, "Arrhythmia"),
-            ("I48.91",    "ICD10",  "HCC96",  "Atrial Fibrillation", 0.279, "Arrhythmia"),
-            ("363406005", "SNOMED", "HCC12",  "Breast Cancer", 0.146, "Cancer_Breast"),
-            ("93761005",  "SNOMED", "HCC11",  "Colorectal Cancer", 0.296, "Cancer_GI"),
-            ("254637007", "SNOMED", "HCC9",   "Lung Cancer", 0.963, "Cancer_Lung"),
-            ("C50.919",   "ICD10",  "HCC12",  "Breast Cancer", 0.146, "Cancer_Breast"),
-            ("C18.9",     "ICD10",  "HCC11",  "Colorectal Cancer", 0.296, "Cancer_GI"),
-            ("69896004",  "SNOMED", "HCC40",  "Rheumatoid Arthritis", 0.301, "Autoimmune"),
-            ("M06.9",     "ICD10",  "HCC40",  "Rheumatoid Arthritis", 0.301, "Autoimmune"),
-            ("36923009",  "SNOMED", "HCC155", "Major Depression", 0.309, "Psych"),
-            ("F32.9",     "ICD10",  "HCC155", "Major Depressive Disorder", 0.309, "Psych"),
-            ("195967001", "SNOMED", "HCC112", "Asthma", 0.223, "Asthma"),
-            ("J45.50",    "ICD10",  "HCC112", "Severe Persistent Asthma", 0.223, "Asthma"),
-            ("162864005", "SNOMED", "HCC48",  "Morbid Obesity", 0.250, "Obesity"),
-            ("E66.01",    "ICD10",  "HCC48",  "Morbid Obesity", 0.250, "Obesity"),
-            ("26929004",  "SNOMED", "HCC51",  "Alzheimer Disease", 0.191, "Dementia"),
-            ("G30.9",     "ICD10",  "HCC51",  "Alzheimer Disease", 0.191, "Dementia"),
-            ("84757009",  "SNOMED", "HCC79",  "Epilepsy", 0.150, "Neuro"),
-            ("G40.909",   "ICD10",  "HCC79",  "Epilepsy", 0.150, "Neuro"),
-        ]
-
         # Demographic RAF base coefficients (CMS-HCC V28, Community, Non-Dual)
         DEMOGRAPHIC_COEFFICIENTS = {
             ("male", 0, 34): 0.089, ("male", 35, 44): 0.137, ("male", 45, 54): 0.173,
@@ -1225,7 +1186,6 @@ def run_pipeline() -> None:
 
         BENCHMARK_PMPM = 1000.0  # Assumed county benchmark for revenue calc
 
-        # Build dim_hcc reference table
         # Build dim_hcc reference table (keyed by hcc_code with canonical name per code)
         hcc_ref = build_dim_hcc_rows(HCC_MAPPINGS, HCC_CANONICAL_NAMES)
         dim_hcc_schema = StructType([
