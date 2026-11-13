@@ -2,8 +2,9 @@
 """Deploy or update Fabric Data Activator Reflex item for Clinical Alerts.
 
 Creates or updates ClinicalAlertActivator Reflex item in Fabric workspace using kqlSource-v1
-querying fn_ClinicalAlerts(10) with runSettings.executionIntervalInSeconds = 60 and an email
-action targeting HLS_ALERT_EMAIL.
+querying fn_ClinicalAlerts with Microsoft Learn Method 2 stateful alerting (Device object grouping,
+alert_active transition BecomesGreaterThan 0), runSettings.executionIntervalInSeconds = 60, and
+an email action targeting HLS_ALERT_EMAIL with a configurable cooldown window (default 10 minutes).
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ if os.environ.get("HLS_BIND_INTERFACE") and sys.platform == "darwin":
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FABRIC_API_BASE = "https://api.fabric.microsoft.com/v1"
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
-SKILL_HEADER = "fabric-activator-kqlsource-and-lro-gotchas"
+SKILL_HEADER = "activator-cli"
 LRO_TIMEOUT_SECONDS = 300
 
 
@@ -106,27 +107,55 @@ def build_reflex_entities(
     workspace_id: str,
     execution_interval_seconds: int = 60,
     include_rule: bool = True,
+    cooldown_minutes: int = 10,
 ) -> Tuple[List[Dict[str, Any]], str]:
-    """Build Reflex entities adhering to kqlSource-v1 and EventTrigger v1.2.4 constraints.
+    """Build Reflex entities adhering to kqlSource-v1 and AttributeTrigger v1.2.4 constraints.
 
     Crucial: runSettings contains ONLY executionIntervalInSeconds, never isStopped!
+    Stateful alerting (Method 2):
+      - kqlSource returns one row per device with alert_active (1 = alert, 0 = normal/recovered)
+      - Activator groups by Device (device_id)
+      - AttributeTrigger fires when alert_active BecomesGreaterThan 0 (EachTime)
     """
     container_id = str(uuid.uuid4())
     kql_source_id = str(uuid.uuid4())
     event_view_id = str(uuid.uuid4())
     object_view_id = str(uuid.uuid4())
     attr_device_id = str(uuid.uuid4())
+    attr_device_id_val = str(uuid.uuid4())
+    attr_alert_active = str(uuid.uuid4())
     attr_alert_tier = str(uuid.uuid4())
     attr_spo2_id = str(uuid.uuid4())
     attr_pr_id = str(uuid.uuid4())
     attr_patient_id = str(uuid.uuid4())
     attr_message_id = str(uuid.uuid4())
+    attr_alert_time_id = str(uuid.uuid4())
 
-    kql_query = "fn_ClinicalAlerts(10) | where alert_tier in ('CRITICAL', 'URGENT') | project device_id, alert_tier, spo2, pr, patient_name, message, alert_time"
+    roster_lookback = max(60, cooldown_minutes)
+    kql_query = (
+        f"let roster = TelemetryRaw\n"
+        f"    | where todatetime(timestamp) > ago({roster_lookback}m)\n"
+        f"    | distinct device_id;\n"
+        f"let alerts = fn_ClinicalAlerts({cooldown_minutes})\n"
+        f"    | where alert_tier in ('CRITICAL', 'URGENT')\n"
+        f"    | summarize arg_max(alert_time, *) by device_id;\n"
+        f"roster\n"
+        f"| join kind=leftouter alerts on device_id\n"
+        f"| extend alert_active = iff(isnotempty(alert_tier), 1, 0)\n"
+        f"| project\n"
+        f"    device_id,\n"
+        f"    alert_active,\n"
+        f"    alert_tier = coalesce(alert_tier, 'NORMAL'),\n"
+        f"    spo2 = coalesce(spo2, 0.0),\n"
+        f"    pr = coalesce(pr, 0),\n"
+        f"    patient_name = coalesce(patient_name, ''),\n"
+        f"    message = coalesce(message, 'Normal'),\n"
+        f"    alert_time = coalesce(alert_time, now())"
+    )
 
     src_evt_inst = {
         "templateId": "SourceEvent",
-        "templateVersion": "1.1",
+        "templateVersion": "1.2.4",
         "steps": [
             {
                 "name": "SourceEventStep",
@@ -144,7 +173,7 @@ def build_reflex_entities(
 
     id_part_inst = {
         "templateId": "IdentityPartAttribute",
-        "templateVersion": "1.1",
+        "templateVersion": "1.2.4",
         "steps": [
             {
                 "name": "IdPartStep",
@@ -163,7 +192,7 @@ def build_reflex_entities(
     def basic_attr_inst(ev_id: str, field_name: str, data_type: str) -> Dict[str, Any]:
         return {
             "templateId": "BasicEventAttribute",
-            "templateVersion": "1.1",
+            "templateVersion": "1.2.4",
             "steps": [
                 {
                     "name": "EventSelectStep",
@@ -214,67 +243,136 @@ def build_reflex_entities(
         {"uniqueIdentifier": event_view_id, "payload": {"name": "Clinical alert events", "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Event", "instance": json.dumps(src_evt_inst)}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": object_view_id, "payload": {"name": "Device", "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Object"}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_device_id, "payload": {"name": "device_id", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(id_part_inst)}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_device_id_val, "payload": {"name": "device_id_val", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "device_id", "Text"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_alert_active, "payload": {"name": "alert_active", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "alert_active", "Number"))}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_alert_tier, "payload": {"name": "alert_tier", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "alert_tier", "Text"))}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_spo2_id, "payload": {"name": "spo2", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "spo2", "Number"))}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_pr_id, "payload": {"name": "pr", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "pr", "Number"))}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_patient_id, "payload": {"name": "patient_name", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "patient_name", "Text"))}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_message_id, "payload": {"name": "message", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "message", "Text"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_alert_time_id, "payload": {"name": "alert_time", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(event_view_id, "alert_time", "Text"))}}, "type": "timeSeriesView-v1"},
     ]
 
     if include_rule:
-        def fr(f: str) -> Dict[str, Any]:
-            return {"arguments": [{"name": "fieldName", "type": "string", "value": f}], "kind": "EventFieldReference", "type": "complex"}
-
-        def nr(f: str) -> Dict[str, Any]:
+        def ar(entity_id: str) -> Dict[str, Any]:
             return {
-                "arguments": [
-                    {"name": "name", "type": "string", "value": f},
-                    {"arguments": [{"name": "fieldName", "type": "string", "value": f}], "kind": "EventFieldReference", "name": "reference", "type": "complexReference"},
-                ],
+                "kind": "AttributeReference",
+                "type": "complex",
+                "arguments": [{"name": "entityId", "type": "string", "value": entity_id}],
+            }
+
+        def anr(name: str, entity_id: str) -> Dict[str, Any]:
+            return {
                 "kind": "NameReferencePair",
                 "type": "complex",
+                "arguments": [
+                    {"name": "name", "type": "string", "value": name},
+                    {
+                        "kind": "AttributeReference",
+                        "name": "reference",
+                        "type": "complexReference",
+                        "arguments": [{"name": "entityId", "type": "string", "value": entity_id}],
+                    },
+                ],
             }
 
         rule_inst = {
-            "templateId": "EventTrigger",
+            "templateId": "AttributeTrigger",
             "templateVersion": "1.2.4",
             "steps": [
                 {
                     "id": str(uuid.uuid4()),
-                    "name": "FieldsDefaultsStep",
+                    "name": "ScalarSelectStep",
                     "rows": [
                         {
+                            "name": "AttributeSelector",
+                            "kind": "Attribute",
                             "arguments": [
                                 {
-                                    "arguments": [{"name": "entityId", "type": "string", "value": event_view_id}],
-                                    "kind": "EventReference",
-                                    "name": "event",
+                                    "kind": "AttributeReference",
+                                    "name": "attribute",
                                     "type": "complex",
+                                    "arguments": [{"name": "entityId", "type": "string", "value": attr_alert_active}],
                                 }
                             ],
-                            "kind": "Event",
-                            "name": "EventSelector",
                         }
                     ],
                 },
-                {"id": str(uuid.uuid4()), "name": "EventDetectStep", "rows": [{"arguments": [], "kind": "OnEveryValue", "name": "OnEveryValue"}]},
+                {
+                    "id": str(uuid.uuid4()),
+                    "name": "ScalarDetectStep",
+                    "rows": [
+                        {
+                            "name": "NumberBecomes",
+                            "kind": "NumberBecomes",
+                            "arguments": [
+                                {"name": "op", "type": "string", "value": "BecomesGreaterThan"},
+                                {"name": "value", "type": "number", "value": 0},
+                            ],
+                        },
+                        {
+                            "name": "OccurrenceOption",
+                            "kind": "EachTime",
+                            "arguments": [],
+                        },
+                    ],
+                },
                 {
                     "id": str(uuid.uuid4()),
                     "name": "ActStep",
                     "rows": [
                         {
+                            "name": "EmailBinding",
+                            "kind": "EmailMessage",
                             "arguments": [
                                 {"name": "messageLocale", "type": "string", "value": "en-us"},
                                 {"name": "sentTo", "type": "array", "values": [{"type": "string", "value": alert_email}]},
                                 {"name": "copyTo", "type": "array", "values": []},
                                 {"name": "bCCTo", "type": "array", "values": []},
-                                {"name": "subject", "type": "array", "values": [{"name": "string", "type": "string", "value": "CLINICAL ALERT - SpO2 low on "}, fr("device_id")]},
-                                {"name": "headline", "type": "array", "values": [fr("alert_tier"), {"name": "string", "type": "string", "value": " ALERT: "}, fr("patient_name"), {"name": "string", "type": "string", "value": " - SpO2 "}, fr("spo2")]},
-                                {"name": "optionalMessage", "type": "array", "values": [{"name": "string", "type": "string", "value": "SpO2: "}, fr("spo2"), {"name": "string", "type": "string", "value": "% | PR: "}, fr("pr"), {"name": "string", "type": "string", "value": " bpm | "}, fr("message")]},
-                                {"name": "additionalInformation", "type": "array", "values": [nr("device_id"), nr("alert_tier"), nr("spo2"), nr("pr"), nr("patient_name"), nr("message")]},
+                                {
+                                    "name": "subject",
+                                    "type": "array",
+                                    "values": [
+                                        {"name": "string", "type": "string", "value": "CLINICAL ALERT - SpO2 low on "},
+                                        ar(attr_device_id_val),
+                                    ],
+                                },
+                                {
+                                    "name": "headline",
+                                    "type": "array",
+                                    "values": [
+                                        ar(attr_alert_tier),
+                                        {"name": "string", "type": "string", "value": " ALERT: "},
+                                        ar(attr_patient_id),
+                                        {"name": "string", "type": "string", "value": " - SpO2 "},
+                                        ar(attr_spo2_id),
+                                    ],
+                                },
+                                {
+                                    "name": "optionalMessage",
+                                    "type": "array",
+                                    "values": [
+                                        {"name": "string", "type": "string", "value": "SpO2: "},
+                                        ar(attr_spo2_id),
+                                        {"name": "string", "type": "string", "value": "% | PR: "},
+                                        ar(attr_pr_id),
+                                        {"name": "string", "type": "string", "value": " bpm | "},
+                                        ar(attr_message_id),
+                                    ],
+                                },
+                                {
+                                    "name": "additionalInformation",
+                                    "type": "array",
+                                    "values": [
+                                        anr("device_id", attr_device_id_val),
+                                        anr("alert_tier", attr_alert_tier),
+                                        anr("spo2", attr_spo2_id),
+                                        anr("pr", attr_pr_id),
+                                        anr("patient_name", attr_patient_id),
+                                        anr("message", attr_message_id),
+                                    ],
+                                },
                             ],
-                            "kind": "EmailMessage",
-                            "name": "EmailBinding",
                         }
                     ],
                 },
@@ -285,11 +383,13 @@ def build_reflex_entities(
             "uniqueIdentifier": str(uuid.uuid4()),
             "payload": {
                 "name": "Clinical alert events alert",
+                "description": "Created by: skills-for-fabric",
+                "parentObject": {"targetUniqueIdentifier": object_view_id},
                 "parentContainer": {"targetUniqueIdentifier": container_id},
                 "definition": {
                     "type": "Rule",
                     "instance": json.dumps(rule_inst),
-                    "settings": {"shouldRun": True, "shouldApplyRuleOnUpdate": True},
+                    "settings": {"shouldRun": True, "shouldApplyRuleOnUpdate": False},
                 },
             },
             "type": "timeSeriesView-v1",
@@ -299,6 +399,7 @@ def build_reflex_entities(
     json_str = json.dumps(entities)
     b64_str = base64.b64encode(json_str.encode("utf-8")).decode("ascii")
     return entities, b64_str
+
 
 
 RETRYABLE_STATUS = (429, 500, 502, 503, 504)
@@ -412,6 +513,7 @@ def deploy_activator(
     email: Optional[str] = None,
     dry_run: bool = True,
     cleanup: bool = False,
+    cooldown_minutes: int = 10,
 ) -> Dict[str, Any]:
     """Idempotently deploy or update ClinicalAlertActivator Reflex item."""
     # FR-2: Allowlist check before any network call
@@ -423,18 +525,20 @@ def deploy_activator(
         # Build planned entities and verify schema
         dummy_ws = "00000000-0000-0000-0000-000000000002"
         dummy_kql = "00000000-0000-0000-0000-000000000001"
-        entities, b64_payload = build_reflex_entities(recipient, dummy_kql, dummy_ws, execution_interval_seconds=60, include_rule=True)
+        entities, b64_payload = build_reflex_entities(
+            recipient, dummy_kql, dummy_ws, execution_interval_seconds=60, include_rule=True, cooldown_minutes=cooldown_minutes
+        )
         return {
             "status": "PLAN_READY",
             "mode": "DRY RUN (no live network writes)",
             "reflex_name": reflex_name,
             "recipient": recipient,
             "execution_interval_seconds": 60,
-            "source": "fn_ClinicalAlerts(10)",
+            "cooldown_minutes": cooldown_minutes,
+            "source": f"fn_ClinicalAlerts({cooldown_minutes})",
             "entity_count": len(entities),
             "payload_bytes": len(b64_payload),
         }
-
     # Live deployment
     token = get_fabric_token()
     headers = {
@@ -484,10 +588,12 @@ def deploy_activator(
 
     # Step 1: Create Reflex with data pipeline if not existing
     if not reflex_id:
-        _, no_rule_b64 = build_reflex_entities(recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=False)
+        _, no_rule_b64 = build_reflex_entities(
+            recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=False, cooldown_minutes=cooldown_minutes
+        )
         create_payload = {
             "displayName": reflex_name,
-            "description": f"Clinical alert activator: emails {recipient} on CRITICAL/URGENT alerts from fn_ClinicalAlerts(10).",
+            "description": f"Clinical alert activator: emails {recipient} on CRITICAL/URGENT alerts from fn_ClinicalAlerts({cooldown_minutes}) with {cooldown_minutes}-minute cooldown.",
             "type": "Reflex",
             "definition": {"parts": [{"path": "ReflexEntities.json", "payload": no_rule_b64, "payloadType": "InlineBase64"}]},
         }
@@ -530,7 +636,9 @@ def deploy_activator(
 
     # Step 2: Update definition to add EventTrigger rule
     time.sleep(2)
-    _, full_b64 = build_reflex_entities(recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=True)
+    _, full_b64 = build_reflex_entities(
+        recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=True, cooldown_minutes=cooldown_minutes
+    )
     update_payload = {"definition": {"parts": [{"path": "ReflexEntities.json", "payload": full_b64, "payloadType": "InlineBase64"}]}}
     upd_resp = fabric_request(
         "POST",
@@ -554,6 +662,7 @@ def deploy_activator(
         "kql_db_id": kql_db_id,
         "recipient": recipient,
         "execution_interval_seconds": 60,
+        "cooldown_minutes": cooldown_minutes,
     }
 
 
@@ -564,6 +673,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", default=False, help="Dry run mode (validates without deployment)")
     parser.add_argument("--live", action="store_true", help="Live deployment against Fabric workspace")
     parser.add_argument("--cleanup", action="store_true", help="Delete ClinicalAlertActivator Reflex item")
+    parser.add_argument("--cooldown-minutes", type=int, default=10, help="Alert suppression cooldown window in minutes (default: 10)")
     parser.add_argument("--json", action="store_true", help="Output JSON only")
     args = parser.parse_args()
 
@@ -575,8 +685,8 @@ def main():
         email=args.email,
         dry_run=dry_run,
         cleanup=args.cleanup,
+        cooldown_minutes=args.cooldown_minutes,
     )
-
     if args.json:
         print(json.dumps(res, indent=2))
         return
@@ -591,6 +701,7 @@ def main():
     print(f"Recipient: {res.get('recipient')}")
     print(f"Execution Interval: {res.get('execution_interval_seconds')}s")
     print(f"Mode: {res.get('mode', 'LIVE')}")
+    print(f"Cooldown Minutes: {res.get('cooldown_minutes')}m")
 
 
 if __name__ == "__main__":
