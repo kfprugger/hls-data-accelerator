@@ -4,7 +4,8 @@
 Creates or updates ClinicalAlertActivator Reflex item in Fabric workspace using kqlSource-v1
 querying fn_ClinicalAlerts with Microsoft Learn Method 2 stateful alerting (Device object grouping,
 alert_active transition BecomesGreaterThan 0), runSettings.executionIntervalInSeconds = 60, and
-an email action targeting HLS_ALERT_EMAIL with a configurable cooldown window (default 10 minutes).
+an email action targeting HLS_ALERT_EMAIL with a configurable cooldown window (default 10 minutes)
+and a configurable lowest alert tier (default URGENT, which emails CRITICAL and URGENT alerts).
 """
 from __future__ import annotations
 
@@ -42,6 +43,15 @@ FABRIC_API_BASE = "https://api.fabric.microsoft.com/v1"
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 SKILL_HEADER = "activator-cli"
 LRO_TIMEOUT_SECONDS = 300
+ALERT_TIERS = ("CRITICAL", "URGENT", "WARNING")  # most severe first
+
+
+def tiers_at_or_above(min_tier: str) -> Tuple[str, ...]:
+    """Return the alert tiers at or above min_tier, most severe first."""
+    tier = (min_tier or "").strip().upper()
+    if tier not in ALERT_TIERS:
+        raise ValueError(f"min_tier must be one of {', '.join(ALERT_TIERS)}; got {min_tier!r}")
+    return ALERT_TIERS[: ALERT_TIERS.index(tier) + 1]
 
 
 def validate_recipient_allowlist(email_arg: Optional[str] = None) -> str:
@@ -108,6 +118,7 @@ def build_reflex_entities(
     execution_interval_seconds: int = 60,
     include_rule: bool = True,
     cooldown_minutes: int = 10,
+    min_tier: str = "URGENT",
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Build Reflex entities adhering to kqlSource-v1 and AttributeTrigger v1.2.4 constraints.
 
@@ -132,12 +143,13 @@ def build_reflex_entities(
     attr_alert_time_id = str(uuid.uuid4())
 
     roster_lookback = max(60, cooldown_minutes)
+    tier_filter = ", ".join(f"'{tier}'" for tier in tiers_at_or_above(min_tier))
     kql_query = (
         f"let roster = TelemetryRaw\n"
         f"    | where todatetime(timestamp) > ago({roster_lookback}m)\n"
         f"    | distinct device_id;\n"
         f"let alerts = fn_ClinicalAlerts({cooldown_minutes})\n"
-        f"    | where alert_tier in ('CRITICAL', 'URGENT')\n"
+        f"    | where alert_tier in ({tier_filter})\n"
         f"    | summarize arg_max(alert_time, *) by device_id;\n"
         f"roster\n"
         f"| join kind=leftouter alerts on device_id\n"
@@ -514,10 +526,12 @@ def deploy_activator(
     dry_run: bool = True,
     cleanup: bool = False,
     cooldown_minutes: int = 10,
+    min_tier: str = "URGENT",
 ) -> Dict[str, Any]:
     """Idempotently deploy or update ClinicalAlertActivator Reflex item."""
     # FR-2: Allowlist check before any network call
     recipient = validate_recipient_allowlist(email)
+    alert_tiers = tiers_at_or_above(min_tier)
 
     reflex_name = "ClinicalAlertActivator"
 
@@ -526,7 +540,8 @@ def deploy_activator(
         dummy_ws = "00000000-0000-0000-0000-000000000002"
         dummy_kql = "00000000-0000-0000-0000-000000000001"
         entities, b64_payload = build_reflex_entities(
-            recipient, dummy_kql, dummy_ws, execution_interval_seconds=60, include_rule=True, cooldown_minutes=cooldown_minutes
+            recipient, dummy_kql, dummy_ws, execution_interval_seconds=60, include_rule=True,
+            cooldown_minutes=cooldown_minutes, min_tier=min_tier,
         )
         return {
             "status": "PLAN_READY",
@@ -535,6 +550,7 @@ def deploy_activator(
             "recipient": recipient,
             "execution_interval_seconds": 60,
             "cooldown_minutes": cooldown_minutes,
+            "alert_tiers": list(alert_tiers),
             "source": f"fn_ClinicalAlerts({cooldown_minutes})",
             "entity_count": len(entities),
             "payload_bytes": len(b64_payload),
@@ -589,11 +605,12 @@ def deploy_activator(
     # Step 1: Create Reflex with data pipeline if not existing
     if not reflex_id:
         _, no_rule_b64 = build_reflex_entities(
-            recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=False, cooldown_minutes=cooldown_minutes
+            recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=False,
+            cooldown_minutes=cooldown_minutes, min_tier=min_tier,
         )
         create_payload = {
             "displayName": reflex_name,
-            "description": f"Clinical alert activator: emails {recipient} on CRITICAL/URGENT alerts from fn_ClinicalAlerts({cooldown_minutes}) with {cooldown_minutes}-minute cooldown.",
+            "description": f"Clinical alert activator: emails {recipient} on {'/'.join(alert_tiers)} alerts from fn_ClinicalAlerts({cooldown_minutes}) with {cooldown_minutes}-minute cooldown.",
             "type": "Reflex",
             "definition": {"parts": [{"path": "ReflexEntities.json", "payload": no_rule_b64, "payloadType": "InlineBase64"}]},
         }
@@ -637,7 +654,8 @@ def deploy_activator(
     # Step 2: Update definition to add EventTrigger rule
     time.sleep(2)
     _, full_b64 = build_reflex_entities(
-        recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=True, cooldown_minutes=cooldown_minutes
+        recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=True,
+        cooldown_minutes=cooldown_minutes, min_tier=min_tier,
     )
     update_payload = {"definition": {"parts": [{"path": "ReflexEntities.json", "payload": full_b64, "payloadType": "InlineBase64"}]}}
     upd_resp = fabric_request(
@@ -663,6 +681,7 @@ def deploy_activator(
         "recipient": recipient,
         "execution_interval_seconds": 60,
         "cooldown_minutes": cooldown_minutes,
+        "alert_tiers": list(alert_tiers),
     }
 
 
@@ -674,6 +693,13 @@ def main():
     parser.add_argument("--live", action="store_true", help="Live deployment against Fabric workspace")
     parser.add_argument("--cleanup", action="store_true", help="Delete ClinicalAlertActivator Reflex item")
     parser.add_argument("--cooldown-minutes", type=int, default=10, help="Alert suppression cooldown window in minutes (default: 10)")
+    parser.add_argument(
+        "--min-tier",
+        type=str.upper,
+        choices=ALERT_TIERS,
+        default="URGENT",
+        help="Lowest alert tier that sends email: WARNING, URGENT or CRITICAL (default: URGENT)",
+    )
     parser.add_argument("--json", action="store_true", help="Output JSON only")
     args = parser.parse_args()
 
@@ -686,6 +712,7 @@ def main():
         dry_run=dry_run,
         cleanup=args.cleanup,
         cooldown_minutes=args.cooldown_minutes,
+        min_tier=args.min_tier,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -702,6 +729,7 @@ def main():
     print(f"Execution Interval: {res.get('execution_interval_seconds')}s")
     print(f"Mode: {res.get('mode', 'LIVE')}")
     print(f"Cooldown Minutes: {res.get('cooldown_minutes')}m")
+    print(f"Alert Tiers: {', '.join(res.get('alert_tiers', []))}")
 
 
 if __name__ == "__main__":

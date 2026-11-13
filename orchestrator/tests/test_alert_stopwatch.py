@@ -225,6 +225,26 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertIn("fn_ClinicalAlerts(90)", query_90)
         self.assertIn("ago(90m)", query_90)
 
+    def test_min_tier_selects_tiers_at_or_above_threshold(self):
+        """Deploy-All -AlertTierThreshold: the KQL source emails only tiers at or above the threshold."""
+        def tier_filter(min_tier: str) -> str:
+            entities, _ = activator_mod.build_reflex_entities(
+                alert_email="joey@jbatl.dev", kql_db_id="kql-1", workspace_id="ws-1", min_tier=min_tier,
+            )
+            query = next(e for e in entities if e.get("type") == "kqlSource-v1")["payload"]["query"]["queryString"]
+            return next(line.strip() for line in query.splitlines() if "where alert_tier in" in line)
+
+        self.assertEqual("| where alert_tier in ('CRITICAL', 'URGENT', 'WARNING')", tier_filter("WARNING"))
+        self.assertEqual("| where alert_tier in ('CRITICAL', 'URGENT')", tier_filter("urgent"))
+        self.assertEqual("| where alert_tier in ('CRITICAL')", tier_filter("CRITICAL"))
+        with self.assertRaises(ValueError):
+            tier_filter("INFO")
+
+        # An invalid tier is rejected before any token or network call.
+        with patch("scripts.deploy_clinical_activator.get_fabric_token", side_effect=AssertionError("Network called!")):
+            with self.assertRaises(ValueError):
+                activator_mod.deploy_activator(dry_run=False, min_tier="INFO")
+
     def test_deploy_activator_early_exit_guards_before_network(self):
         """FR-2: deploy_activator validates recipient allowlist before acquiring token or network calls."""
         # Should exit with code 2 if HLS_ALERT_EMAIL is unset
