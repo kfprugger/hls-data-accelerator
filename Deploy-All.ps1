@@ -112,6 +112,7 @@ param (
     [string]$AlertEmail = "",               # Email for clinical alert notifications (e.g. joey@brakeat.com)
     [ValidateSet("WARNING", "URGENT", "CRITICAL")]
     [string]$AlertTierThreshold = "URGENT", # Minimum tier to send email: WARNING, URGENT, or CRITICAL
+    [ValidateRange(1, 1440)]
     [int]$AlertCooldownMinutes = 10,         # Suppress duplicate alerts per device within this window (minutes; default: 10 per Ticket 004 FR-4)
     [string]$PayerOpsEmail = "",    # Email for payer operations alerts; falls back to -AlertEmail only when empty
     [int]$ClaimEventRatePerMinute = 60,

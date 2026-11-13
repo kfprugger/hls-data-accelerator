@@ -133,7 +133,7 @@ az containerapp update \
 
 ## Architecture
 
-- `hls-gateway` is the only external Container App. Entra organizations sign-in identifies a user; tenant-and-user pairs or allowed tenant GUIDs authorize access. The gateway proxies UI, API and streaming logs to that user's internal sandbox without buffering SSE.
+- `hls-gateway` is the only external Container App. Entra organizations sign-in identifies a user; tenant-and-user pairs or allowed tenant GUIDs authorize access. The gateway proxies UI, API and streaming logs to that user's internal sandbox without buffering SSE. The gateway discovers the container registry directly from `HLS_SANDBOX_IMAGE` rather than requiring a separate registry URL environment variable.
 - A sandbox is `hls-sbx-<12 hex characters of SHA256(tid:oid)>`, with internal ingress on 7071, 2 vCPU / 4 GiB and exactly one replica. Maximum five concurrent sandboxes. After two hours without activity and with no active runs, the gateway deletes the sandbox container app. A new sandbox restores its state from Azure Files.
 - The storage account has an SMB share and registry table, both named `sandboxes`. The environment storage mount is `sandboxes`; each sandbox mounts its own user-key subdirectory at `/data` and mounts the entire shared Azure Files share at `/data-share`. The volume sets `uid=10001,gid=10001,dir_mode=0750,file_mode=0640,nobrl,mfsymlinks,cache=strict` so the non-root runtime owns its files.
 - **Security model note and cross-sandbox data isolation**: Every sandbox mounts the whole `sandboxes` share at `/data-share` (only its own subdirectory at `/data`). Cross-user isolation of history files relies on application code (peer SQLite databases are opened read-only; import occurs only for a verified matching target tenant and subscription), while Azure credentials are sealed with a per-sandbox key (`.encrypted-azure-auth.bin` encrypted via AES-256-GCM with a 256-bit key derived from `HLS_GATEWAY_KEY` and the user's `tid:oid`). This shared storage volume visibility is a known architectural limit.
@@ -145,7 +145,7 @@ az containerapp update \
 `.github/workflows/hosted-orchestrator.yml` runs on pushes to `main` or manual dispatch on `main`. Actions use GitHub OIDC through `azure/login@v2`; no long-lived Azure deployment password is stored. The federated credential trusts `refs/heads/main`.
 
 1. Check out HLS and verify repository variable `WARDFLOW_REF` (or manual `wardflow_commit` input) is a 40-hex commit SHA or `none`.
-2. Invoke `Deploy-HostedOrchestrator.ps1 -SkipInfra -WardflowCommit <sha>` with a unique `<HLS SHA>-<run ID>-<attempt>` image tag. ACR builds `hls-gateway:<tag>` and `hls-orchestrator-sandbox:<tag>` and rolls out the gateway plus its desired sandbox image.
+2. Invoke `Deploy-HostedOrchestrator.ps1 -SkipInfra -WardflowCommit <sha>` with a unique `<HLS SHA>-<run ID>-<attempt>` image tag. ACR builds `hls-gateway:<tag>` and `hls-orchestrator-sandbox:<tag>` (using `node:22-bookworm-slim` in the UI build stage) and rolls out the gateway plus its desired sandbox image.
 3. Existing sandboxes update only when their active run count is zero; active deployments retain their original runtime until safe to update.
 
 ## Local static checks
@@ -166,7 +166,7 @@ python -m pytest hosted -q
 
 ## Platform acceptance checks
 
-Run the following checks after platform bootstrap and before starting production workloads:
+Run the following checks after platform bootstrap and before starting deployment workloads:
 
 1. **Allowed and denied identities:** Sign in with an approved tenant/email pair, an approved tenant/object-ID pair, and a denied identity. Confirm a matching email in a different tenant receives 403 and no sandbox. Confirm the 403 page directs the user to ask the deployer's operator and displays their tenant ID and object ID.
 2. **Sandbox mount and history:** Create a new sandbox with a previously unused user key; prove kubelet creates its share subdirectory and UID/GID 10001 can write `/data`. Save form/deployment history, wait for its snapshot, delete/recreate the sandbox, and verify history is restored without SQLite locks on SMB. Azure authentication must not survive restart/recreation.
