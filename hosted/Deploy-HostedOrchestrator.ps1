@@ -1,29 +1,83 @@
 #Requires -Version 7.2
 [CmdletBinding()]
 param(
-    [string]$SubscriptionId = '0525a464-e087-4084-a24e-a90396a83c15',
-    [string]$TenantId = 'c77e97fc-1859-4575-8c8b-53d74bc35a63',
+    [string]$SubscriptionId = '',
+    [string]$TenantId = '',
     [string]$ResourceGroup = 'rg-hls-deployer',
     [string]$Location = 'westus2',
-    [string]$WardflowPath = '~/git/.worktrees/wardflow-jb-dev',
+    [string]$WardflowPath = '',
     [string]$WardflowCommit = '',
     [switch]$PublishWardflowBundle,
     [string]$ImageTag = '',
     [switch]$SkipInfra,
     [switch]$SkipImages,
     [switch]$BootstrapEntra,
-    [string]$CustomDomain = 'hls.jbatl.dev',
+    [string]$CustomDomain = '',
+    [string]$DnsZone = '',
     [string]$ClientId = $env:HLS_CLIENT_ID,
-    [string]$AllowedUsers = '8d038e6a-9b7d-4cb8-bbcf-e84dff156478:joey@brakekat.com,c77e97fc-1859-4575-8c8b-53d74bc35a63:joey@jbatl.dev,72f988bf-86f1-41af-91ab-2d7cd011db47:jbrakefield@microsoft.com',
-    [string]$AllowedTenants = ''
+    [string]$AllowedUsers = '',
+    [string]$AllowedTenants = '',
+    [string[]]$AllowedDomains = @(),
+    [string]$DeploymentProfile = '',
+    [string]$GitHubRepo = '',
+    [string]$Registry = '',
+    [string]$Vault = '',
+    [string]$Storage = ''
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repoRoot = Split-Path $PSScriptRoot -Parent
-$githubRepo = 'kfprugger/hls-data-accelerator'
-$registry = 'acrhlsdeployer'
-$vault = 'kv-hls-deployer'
+
+Import-Module (Join-Path $PSScriptRoot 'HostedDeployHelper.psm1') -Force
+
+$profileData = @{}
+if ($DeploymentProfile) {
+    $profileData = Import-DeploymentProfile -ProfileName $DeploymentProfile -ProfilesDir (Join-Path $PSScriptRoot 'profiles')
+}
+
+if (-not $PSBoundParameters.ContainsKey('SubscriptionId') -and $profileData.ContainsKey('SubscriptionId')) { $SubscriptionId = $profileData['SubscriptionId'] }
+if (-not $PSBoundParameters.ContainsKey('TenantId') -and $profileData.ContainsKey('TenantId')) { $TenantId = $profileData['TenantId'] }
+if (-not $PSBoundParameters.ContainsKey('ResourceGroup') -and $profileData.ContainsKey('ResourceGroup')) { $ResourceGroup = $profileData['ResourceGroup'] }
+if (-not $PSBoundParameters.ContainsKey('Location') -and $profileData.ContainsKey('Location')) { $Location = $profileData['Location'] }
+if (-not $PSBoundParameters.ContainsKey('WardflowPath') -and $profileData.ContainsKey('WardflowPath')) { $WardflowPath = $profileData['WardflowPath'] }
+if (-not $PSBoundParameters.ContainsKey('WardflowCommit') -and $profileData.ContainsKey('WardflowCommit')) { $WardflowCommit = $profileData['WardflowCommit'] }
+if (-not $PSBoundParameters.ContainsKey('CustomDomain') -and $profileData.ContainsKey('CustomDomain')) { $CustomDomain = $profileData['CustomDomain'] }
+if (-not $PSBoundParameters.ContainsKey('DnsZone') -and $profileData.ContainsKey('DnsZone')) { $DnsZone = $profileData['DnsZone'] }
+if (-not $PSBoundParameters.ContainsKey('ClientId') -and $profileData.ContainsKey('ClientId')) { $ClientId = $profileData['ClientId'] }
+if (-not $PSBoundParameters.ContainsKey('AllowedUsers') -and $profileData.ContainsKey('AllowedUsers')) { $AllowedUsers = $profileData['AllowedUsers'] }
+if (-not $PSBoundParameters.ContainsKey('AllowedTenants') -and $profileData.ContainsKey('AllowedTenants')) { $AllowedTenants = $profileData['AllowedTenants'] }
+if (-not $PSBoundParameters.ContainsKey('AllowedDomains') -and $profileData.ContainsKey('AllowedDomains')) { $AllowedDomains = @($profileData['AllowedDomains']) }
+if (-not $PSBoundParameters.ContainsKey('GitHubRepo') -and $profileData.ContainsKey('GitHubRepo')) { $GitHubRepo = $profileData['GitHubRepo'] }
+if (-not $PSBoundParameters.ContainsKey('Registry') -and $profileData.ContainsKey('Registry')) { $Registry = $profileData['Registry'] }
+if (-not $PSBoundParameters.ContainsKey('Vault') -and $profileData.ContainsKey('Vault')) { $Vault = $profileData['Vault'] }
+if (-not $PSBoundParameters.ContainsKey('Storage') -and $profileData.ContainsKey('Storage')) { $Storage = $profileData['Storage'] }
+
+if (-not $SubscriptionId) { throw 'SubscriptionId is required (pass -SubscriptionId or specify in -DeploymentProfile).' }
+if (-not $TenantId) { throw 'TenantId is required (pass -TenantId or specify in -DeploymentProfile).' }
+
+if (-not $GitHubRepo) {
+    try {
+        $originUrl = (& git -C $repoRoot config --get remote.origin.url 2>$null)
+        if ($originUrl -and $originUrl -match 'github\.com[:/](?<owner>[^/]+)/(?<repo>[^/]+?)(?:\.git)?$') {
+            $GitHubRepo = "$($Matches['owner'])/$($Matches['repo'])"
+        }
+    } catch { Write-Verbose "Cannot derive GitHubRepo from origin: $($_.Exception.Message)" }
+}
+
+if ($CustomDomain -and $DnsZone) {
+    Test-CustomDomainDnsZone -CustomDomain $CustomDomain -DnsZone $DnsZone
+}
+
+$deterministic = Get-DeterministicResourceNames -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+if (-not $Registry) { $Registry = $deterministic.Registry }
+if (-not $Vault) { $Vault = $deterministic.Vault }
+if (-not $Storage) { $Storage = $deterministic.Storage }
+
+$registry = $Registry
+$vault = $Vault
+$storage = $Storage
+$githubRepo = $GitHubRepo
 $groupId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
 $registryId = "$groupId/providers/Microsoft.ContainerRegistry/registries/$registry"
 $vaultId = "$groupId/providers/Microsoft.KeyVault/vaults/$vault"
@@ -79,11 +133,12 @@ function Invoke-Graph([string]$Method, [string]$Path, [object]$Body = $null) {
 }
 function Assert-BootstrapPermissions {
     if ($account.user.type -ne 'user') { throw '-BootstrapEntra requires a signed-in user, not a service principal.' }
-    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'Bootstrap requires gh authenticated as kfprugger with repository admin access.' }
+    if (-not $githubRepo) { throw 'GitHubRepo owner/name is required for bootstrap.' }
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw "Bootstrap requires gh authenticated with repository admin access on $githubRepo." }
     $login = & gh api user --jq .login
-    if ($LASTEXITCODE -ne 0 -or $login -ne 'kfprugger') { throw 'Bootstrap requires gh authenticated as kfprugger. No resources have been created.' }
+    if ($LASTEXITCODE -ne 0 -or -not $login) { throw 'Bootstrap requires gh to be authenticated. No resources have been created.' }
     $admin = & gh api "repos/$githubRepo" --jq .permissions.admin
-    if ($LASTEXITCODE -ne 0 -or $admin -ne 'true') { throw "Bootstrap requires kfprugger to have admin permission on $githubRepo. No resources have been created." }
+    if ($LASTEXITCODE -ne 0 -or $admin -ne 'true') { throw "Bootstrap requires current gh user ($login) to have admin permission on $githubRepo. No resources have been created." }
 
     $canCreateApps = $false
     try {
@@ -170,6 +225,9 @@ function Deploy-Infrastructure([bool]$Gateway, [string]$Domain = '', [bool]$Cert
         allowedUsers = @{ value = $AllowedUsers }; allowedTenants = @{ value = $AllowedTenants }
         deployGateway = @{ value = $Gateway }; customDomain = @{ value = $Domain }
         enableManagedCertificate = @{ value = $Certificate }
+        registryName = @{ value = $registry }
+        storageAccountName = @{ value = $storage }
+        keyVaultName = @{ value = $vault }
     }
     $parameterFile = Join-Path ([IO.Path]::GetTempPath()) "hls-parameters-$([Guid]::NewGuid().ToString('N')).json"
     try {
@@ -262,24 +320,61 @@ function Initialize-GitHub {
     Write-Host "GitHub federation configured: $subject"
 }
 function Publish-WardflowBundle([string]$Commit) {
+    if (-not $Commit) { throw 'WardflowCommit is required to publish a bundle.' }
     $stage = Join-Path ([IO.Path]::GetTempPath()) "hls-wardflow-$([Guid]::NewGuid().ToString('N'))"
     try {
         $null = New-Item -ItemType Directory -Path $stage
-        $archive = Join-Path $stage 'wardflow.tar'
-        Invoke-Native git @('-C', $WardflowPath, 'archive', '--format=tar', "--output=$archive", $Commit, 'caldova-cardio')
         $context = Join-Path $stage 'context'
         $null = New-Item -ItemType Directory -Path $context
-        Invoke-Native tar @('-xf', $archive, '-C', $context)
-        Set-Content -LiteralPath (Join-Path $context '.pinned-commit') -Value $Commit -NoNewline
+
+        if ($Commit -eq 'none') {
+            Write-Host "Publishing empty WardFlow bundle (none)."
+            Set-Content -LiteralPath (Join-Path $context '.pinned-commit') -Value 'none' -NoNewline
+        } else {
+            if (-not $WardflowPath) { throw "WardflowPath must be the wardflow checkout to publish bundle $Commit." }
+            $resolvedWardflowPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WardflowPath)
+            if (-not (Test-Path -LiteralPath $resolvedWardflowPath)) {
+                throw "WardFlow checkout path not found: $WardflowPath"
+            }
+            # Inspect commit tree for available paths
+            $treeItems = @(Invoke-Native git @('-C', $resolvedWardflowPath, 'ls-tree', '--name-only', $Commit))
+            $targets = @('caldova-cardio', 'rayfin-wardflow-persona-app')
+            $toArchive = @()
+            foreach ($target in $targets) {
+                if ($treeItems -contains $target) {
+                    $toArchive += $target
+                } else {
+                    Write-Warning "WardFlow commit $Commit lacks path '$target'; skipping."
+                }
+            }
+            if ($toArchive.Count -gt 0) {
+                $archive = Join-Path $stage 'wardflow.tar'
+                Invoke-Native git (@('-C', $resolvedWardflowPath, 'archive', '--format=tar', "--output=$archive", $Commit) + $toArchive)
+                Invoke-Native tar @('-xf', $archive, '-C', $context)
+            } else {
+                Write-Warning "WardFlow commit $Commit contains neither caldova-cardio nor rayfin-wardflow-persona-app."
+            }
+            Set-Content -LiteralPath (Join-Path $context '.pinned-commit') -Value $Commit -NoNewline
+        }
+
+        Set-Content -LiteralPath (Join-Path $context '.dockerignore') -Value "Dockerfile`n.dockerignore"
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'sandbox/wardflow-bundle.Dockerfile') -Destination (Join-Path $context 'Dockerfile')
         Write-Host "Publishing WardFlow bundle $Commit (committed source only)."
         Invoke-AcrBuild $context "hls-wardflow-bundle:$Commit" 'Dockerfile'
     } finally { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force } }
-    if ((Get-Command gh -ErrorAction SilentlyContinue) -and ((& gh api user --jq .login 2>$null) -eq 'kfprugger')) {
+
+    $canSetVar = $false
+    if ($githubRepo -and (Get-Command gh -ErrorAction SilentlyContinue)) {
+        $admin = & gh api "repos/$githubRepo" --jq .permissions.admin 2>$null
+        if ($LASTEXITCODE -eq 0 -and $admin -eq 'true') {
+            $canSetVar = $true
+        }
+    }
+    if ($canSetVar) {
         Invoke-Native gh @('variable', 'set', 'WARDFLOW_REF', '--repo', $githubRepo, '--body', $Commit)
         Write-Host "GitHub variable WARDFLOW_REF set to $Commit; CI releases now use this bundle."
     } else {
-        Write-Warning "Set GitHub variable WARDFLOW_REF to $Commit so CI releases use this bundle."
+        Write-Warning "Set GitHub variable WARDFLOW_REF to $Commit on $githubRepo so CI releases use this bundle."
     }
 }
 
@@ -291,21 +386,46 @@ if ($account.id -ne $SubscriptionId -or $account.tenantId -ne $TenantId) {
     throw "Wrong Azure context. Run: az login --use-device-code --tenant $TenantId ; az account set --subscription $SubscriptionId"
 }
 if ($BootstrapEntra) { Assert-BootstrapPermissions }
+
+# Validate and resolve AllowedDomains before any Azure writes
+$resolvedTenants = @()
+if ($AllowedDomains -and $AllowedDomains.Count -gt 0) {
+    foreach ($d in $AllowedDomains) {
+        $tid = Resolve-AllowedDomain -Domain $d
+        Write-Host "Resolved domain $d -> tenant $tid"
+        if ($tid -and -not $resolvedTenants.Contains($tid)) {
+            $resolvedTenants += $tid
+        }
+    }
+}
+
 if (-not $ImageTag) {
     $ImageTag = & git -C $repoRoot rev-parse --short HEAD
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the HLS source commit.' }
 }
 if ($ImageTag -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$') { throw 'ImageTag is not a valid OCI tag.' }
-$gatewayImage = "$registry.azurecr.io/hls-gateway:$ImageTag"
-$sandboxImage = "$registry.azurecr.io/hls-orchestrator-sandbox:$ImageTag"
-if ($WardflowCommit -and $WardflowCommit -notmatch '^[0-9a-f]{40}$') { throw 'WardflowCommit must be a full 40-character commit SHA.' }
-if ($PublishWardflowBundle -or (-not $WardflowCommit -and ($BootstrapEntra -or -not $SkipImages))) {
-    $WardflowPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WardflowPath)
-    if (-not $WardflowCommit) { $WardflowCommit = & git -C $WardflowPath rev-parse HEAD }
-    if ($LASTEXITCODE -ne 0 -or -not $WardflowCommit) { throw "WardflowPath must be the wardflow checkout, or pass -WardflowCommit: $WardflowPath" }
+
+if ($WardflowCommit -and $WardflowCommit -ne 'none' -and $WardflowCommit -notmatch '^[0-9a-f]{40}$') {
+    throw 'WardflowCommit must be a full 40-character commit SHA or "none".'
 }
+if ($PublishWardflowBundle -or (-not $WardflowCommit -and ($BootstrapEntra -or -not $SkipImages))) {
+    $resolvedWardflowPath = if ($WardflowPath) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WardflowPath) } else { '' }
+    if (-not $WardflowCommit) {
+        if ($resolvedWardflowPath -and (Test-Path -LiteralPath $resolvedWardflowPath)) {
+            $rev = & git -C $resolvedWardflowPath rev-parse HEAD 2>$null
+            if ($LASTEXITCODE -eq 0 -and $rev -match '^[0-9a-f]{40}$') {
+                $WardflowCommit = $rev.Trim()
+            }
+        }
+    }
+    if (-not $WardflowCommit) {
+        $WardflowCommit = 'none'
+        Write-Warning 'No usable WardflowPath or WardflowCommit specified; defaulting WardflowCommit to "none" (cardiology add-on disabled).'
+    }
+}
+if (-not $WardflowCommit) { $WardflowCommit = 'none' }
 $wardflowCommit = $WardflowCommit
-$wardflowBundleImage = "$registry.azurecr.io/hls-wardflow-bundle:$wardflowCommit"
+
 $exists = Invoke-AzJson @('group', 'exists', '--name', $ResourceGroup)
 $existingApp = $null
 if ($exists) { $existingApp = @(Invoke-AzJson @('containerapp', 'list', '--resource-group', $ResourceGroup)) | Where-Object name -eq 'hls-gateway' }
@@ -314,10 +434,53 @@ if ($existingApp) {
     if (-not $ClientId) { $ClientId = ($currentEnv | Where-Object name -eq 'HLS_CLIENT_ID').value }
     if (-not $PSBoundParameters.ContainsKey('AllowedUsers')) {
         $savedUsers = @($currentEnv | Where-Object name -eq 'HLS_ALLOWED_USERS')
-        if ($savedUsers.Count) { $AllowedUsers = [string]$savedUsers[0].value }
+        if ($savedUsers.Count -and $savedUsers[0].value) { $AllowedUsers = [string]$savedUsers[0].value }
     }
-    if (-not $PSBoundParameters.ContainsKey('AllowedTenants')) { $AllowedTenants = ($currentEnv | Where-Object name -eq 'HLS_ALLOWED_TENANTS').value }
+    if (-not $PSBoundParameters.ContainsKey('AllowedTenants')) {
+        $savedTenants = ($currentEnv | Where-Object name -eq 'HLS_ALLOWED_TENANTS').value
+        if ($savedTenants) { $AllowedTenants = [string]$savedTenants }
+    }
+    if ($SkipInfra -and -not $PSBoundParameters.ContainsKey('Registry') -and (-not $profileData -or -not $profileData.ContainsKey('Registry'))) {
+        $existingImage = $existingApp.properties.template.containers[0].image
+        $imageHost = $existingImage.Split('/')[0]
+        $Registry = if ($imageHost.EndsWith('.azurecr.io', [StringComparison]::OrdinalIgnoreCase)) {
+            $imageHost.Substring(0, $imageHost.Length - 11)
+        } else {
+            $imageHost
+        }
+        $registry = $Registry
+        $registryId = "$groupId/providers/Microsoft.ContainerRegistry/registries/$registry"
+    }
 }
+
+# Union resolved domains into allowed tenants
+$tenantsList = [System.Collections.Generic.List[string]]::new()
+if ($AllowedTenants) {
+    foreach ($t in ($AllowedTenants -split ',')) {
+        $clean = $t.Trim().ToLowerInvariant()
+        if ($clean -and -not $tenantsList.Contains($clean)) {
+            $tenantsList.Add($clean)
+        }
+    }
+}
+foreach ($t in $resolvedTenants) {
+    if (-not $tenantsList.Contains($t)) {
+        $tenantsList.Add($t)
+    }
+}
+$AllowedTenants = ($tenantsList -join ',')
+
+# On a fresh deployment refuse to continue if users and tenants are both empty
+if (-not $existingApp) {
+    if ([string]::IsNullOrWhiteSpace($AllowedUsers) -and [string]::IsNullOrWhiteSpace($AllowedTenants)) {
+        throw 'Fresh deployment requires at least one allowed user, tenant, or domain. Refusing to deploy an orchestrator with empty allowlists.'
+    }
+}
+
+$gatewayImage = "$registry.azurecr.io/hls-gateway:$ImageTag"
+$sandboxImage = "$registry.azurecr.io/hls-orchestrator-sandbox:$ImageTag"
+$wardflowBundleImage = "$registry.azurecr.io/hls-wardflow-bundle:$wardflowCommit"
+
 if ($SkipInfra -and -not $existingApp) { throw '-SkipInfra requires an already bootstrapped hls-gateway.' }
 if (-not $SkipInfra) {
     $null = Invoke-AzJson @('group', 'create', '--name', $ResourceGroup, '--location', $Location)
@@ -328,7 +491,7 @@ if (-not $SkipInfra) {
 if ($BootstrapEntra) {
     $armClaims = Get-JwtClaims (Get-PinnedToken 'https://management.azure.com/')
     Ensure-Role $armClaims.oid 'Key Vault Secrets Officer' $vaultId 'User'
-    $redirects = @("https://$defaultFqdn/auth/callback", 'https://hls.jbatl.dev/auth/callback')
+    $redirects = @("https://$defaultFqdn/auth/callback")
     if ($CustomDomain) { $redirects += "https://$CustomDomain/auth/callback" }
     $portal = Ensure-Application 'hls-deployer-portal' @{
         signInAudience = 'AzureADMultipleOrgs'
@@ -371,7 +534,12 @@ if (-not $SkipImages) {
     $bundleTags = @()
     try { $bundleTags = @(Invoke-AzJson @('acr', 'repository', 'show-tags', '--name', $registry, '--repository', 'hls-wardflow-bundle')) } catch { $bundleTags = @() }
     if ($bundleTags -notcontains $wardflowCommit) {
-        throw "WardFlow bundle $wardflowCommit is not in $registry. Publish it from a machine with the wardflow checkout: ./hosted/Deploy-HostedOrchestrator.ps1 -PublishWardflowBundle -SkipInfra"
+        if ($wardflowCommit -eq 'none') {
+            Write-Host "WardFlow bundle 'none' missing in $registry; building empty bundle."
+            Publish-WardflowBundle 'none'
+        } else {
+            throw "WardFlow bundle $wardflowCommit is not in $registry. Publish it from a machine with the wardflow checkout: ./hosted/Deploy-HostedOrchestrator.ps1 -PublishWardflowBundle -SkipInfra"
+        }
     }
     $stage = Join-Path ([IO.Path]::GetTempPath()) "hls-build-$([Guid]::NewGuid().ToString('N'))"
     try {
@@ -417,9 +585,10 @@ if ($SkipInfra) {
     $outputs = Deploy-Infrastructure $true $boundDomain $boundCertificate
     Wait-GatewayHealth $outputs.gatewayFqdn.value 10 -CheckRevision
     if ($CustomDomain -and $env:CLOUDFLARE_API_TOKEN) {
-        if (-not $CustomDomain.EndsWith('.jbatl.dev', [StringComparison]::OrdinalIgnoreCase)) { throw 'Automatic DNS is restricted to subdomains of zone jbatl.dev.' }
-        $zones = Invoke-RestMethod -Uri 'https://api.cloudflare.com/client/v4/zones?name=jbatl.dev' -Headers @{ Authorization = "Bearer $env:CLOUDFLARE_API_TOKEN" }
-        if (-not $zones.success -or @($zones.result).Count -ne 1) { throw 'Cloudflare token must have Zone:Read and DNS:Edit access to jbatl.dev.' }
+        if (-not $DnsZone) { throw 'DnsZone is required for automatic Cloudflare DNS configuration.' }
+        Test-CustomDomainDnsZone -CustomDomain $CustomDomain -DnsZone $DnsZone
+        $zones = Invoke-RestMethod -Uri "https://api.cloudflare.com/client/v4/zones?name=$([Uri]::EscapeDataString($DnsZone))" -Headers @{ Authorization = "Bearer $env:CLOUDFLARE_API_TOKEN" }
+        if (-not $zones.success -or @($zones.result).Count -ne 1) { throw "Cloudflare token must have Zone:Read and DNS:Edit access to $DnsZone." }
         $zoneId = $zones.result[0].id
         Set-CloudflareRecord $zoneId 'CNAME' $CustomDomain $outputs.gatewayFqdn.value
         Set-CloudflareRecord $zoneId 'TXT' "asuid.$CustomDomain" $outputs.customDomainVerificationId.value

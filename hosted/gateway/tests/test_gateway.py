@@ -351,7 +351,7 @@ def test_denied_same_email_other_tenant_shows_identity_and_no_session(settings):
         response = sign_in(client)
         assert response.status_code == 403
         assert USER.email in response.text and OTHER_TENANT in response.text and USER.oid in response.text
-        assert "tenant ID and object ID" in response.text
+        assert "approve your organization or account" in response.text
         assert client.get("/gateway/status").status_code == 401
     asyncio.run(manager.http.aclose())
 
