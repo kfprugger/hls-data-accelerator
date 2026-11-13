@@ -867,6 +867,7 @@ export function DeployWizard() {
 
         if (!config.skip_data_agents) {
             minutes += getStageDuration("phase_4_agents", 1);
+            minutes += getStageDuration("phase_2_agents", 0);
         }
 
         if (!config.skip_activator) {

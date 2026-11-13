@@ -27,7 +27,7 @@ export const isCanonicalStageKey = (key: string): key is CanonicalStageKey =>
 export const STAGE_KEY_PATTERNS: Array<{ stageKey: string; patterns: RegExp[] }> = [
   { stageKey: "phase_1_workspace", patterns: [/fabric\s*workspace/i, /phase\s*1a/i] },
   { stageKey: "phase_1_base_infra", patterns: [/base\s*azure\s*infrastructure/i, /azure\s*infrastructure/i, /shared\s*hds\s*infrastructure/i, /emulator\s*infra/i, /phase\s*1b/i] },
-  { stageKey: "phase_1_fhir", patterns: [/synthetic\s*fhir\s*demo\s*enrichment/i, /fhir\s*infrastructure\s*scaffold/i, /fhir\s*service/i, /synthea/i, /phase\s*1c/i, /phase\s*1:\s*fhir/i] },
+  { stageKey: "phase_1_fhir", patterns: [/fhir\s*infrastructure\s*scaffold/i, /fhir\s*service/i, /synthea/i, /phase\s*1c/i] },
   { stageKey: "phase_1_dicom", patterns: [/dicom\s*loader/i, /imagingstudy/i, /phase\s*1d/i] },
   { stageKey: "phase_2_rti_ingest", patterns: [/fabric\s*rti\s*ingest/i, /phase\s*2a/i, /phase\s*2:\s*fabric\s*rti(?!\s*enrichment)/i, /eventhouse/i, /eventstream/i] },
   { stageKey: "phase_3_hds_source", patterns: [/hds\s*source/i, /phase\s*2b/i] },
@@ -40,7 +40,7 @@ export const STAGE_KEY_PATTERNS: Array<{ stageKey: string; patterns: RegExp[] }>
   { stageKey: "phase_5_alerts", patterns: [/data\s*activator/i, /reflex/i, /clinicalalert(?:activator)?/i, /phase\s*5/i] },
   { stageKey: "phase_6_quality", patterns: [/cms\s*quality/i, /quality\s*measures/i, /population\s*health/i, /scorecard/i, /\bpdc\b/i, /phase\s*6/i] },
   { stageKey: "phase_7_payer_ops", patterns: [/payer\s*rti/i, /claim\s*stream/i, /claim-stream/i, /payer\s*ops/i, /healthcareops(?:agent)?/i, /graph\s*agent/i, /phase\s*7/i] },
-  { stageKey: "addon_databricks", patterns: [/add-on:\s*databricks/i, /\bdatabricks\b/i] },
+  { stageKey: "addon_databricks", patterns: [/^add-on:\s*databricks$/i, /^databricks$/i] },
   { stageKey: "addon_cardiology", patterns: [/add-on:\s*cardiology/i, /\bcardiology\b/i] },
   { stageKey: "addon_rayfin", patterns: [/add-on:\s*rayfin/i, /\brayfin(_apps)?\b/i] },
 ];
@@ -72,7 +72,7 @@ export interface StageEtaEntry {
 
 export interface CalculateEtaParams {
   isRunning: boolean;
-  activePhases: Array<{ phase: string; status?: string }>;
+  activePhases: Array<{ id?: string; phase: string; status?: string }>;
   stageEtas: Record<string, StageEtaEntry | undefined>;
   elapsedMinutes?: number;
   getStageKey?: (phase: string) => string | null;
@@ -111,7 +111,7 @@ export function calculateEta({
     if (p.status === "succeeded" || p.status === "skipped") {
       continue;
     }
-    const stageKey = getStageKey(p.phase);
+    const stageKey = p.id && isCanonicalStageKey(p.id) ? p.id : getStageKey(p.phase);
     const entry = stageKey ? stageEtas[stageKey] : undefined;
     let stageDurationMinutes: number;
 
@@ -121,6 +121,14 @@ export function calculateEta({
       hasLearnedStage = true;
     } else {
       stageDurationMinutes = getStepWeightFallback(p.phase);
+    }
+    if (stageKey === "phase_4_agents") {
+      const p2Entry = stageEtas["phase_2_agents"];
+      if (p2Entry && typeof p2Entry.median_minutes === "number" && (p2Entry.sample_count ?? 0) >= 3 && !isNaN(p2Entry.median_minutes)) {
+        stageDurationMinutes += Math.max(0.5, p2Entry.median_minutes);
+        learnedRunsList.push(p2Entry.sample_count ?? 0);
+        hasLearnedStage = true;
+      }
     }
 
     if (p.status === "running") {

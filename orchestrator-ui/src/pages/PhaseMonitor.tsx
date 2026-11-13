@@ -1078,18 +1078,20 @@ export function PhaseMonitor() {
             return { ...template, ...resolved, phase: template.phase, status: statusForCurrentPhase };
         });
 
+    const addonPhases = phases.filter((p) => /^add-on:/i.test(p.phase));
+    const allMonitorPhases = [...displayPhases, ...addonPhases];
     const elapsedMinutes = elapsedSeconds / 60;
-    const completedBeforeActions = displayPhases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
+    const completedBeforeActions = allMonitorPhases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
     const { etaMinutes, etaLearnedRuns } = useMemo(() => {
         return calculateEta({
             isRunning,
-            activePhases: displayPhases,
+            activePhases: allMonitorPhases,
             stageEtas,
             elapsedMinutes,
             getStageKey: getStageKeyForPhase,
             getStepWeightFallback: getStepWeight,
         });
-    }, [isRunning, displayPhases, stageEtas, elapsedMinutes]);
+    }, [isRunning, allMonitorPhases, stageEtas, elapsedMinutes]);
     const copyDiagnostics = () => {
         const diagnostics = {
             instanceId,
@@ -1098,7 +1100,7 @@ export function PhaseMonitor() {
             elapsed: elapsedFormatted,
             etaMinutes,
             completedPhases: completedBeforeActions,
-            totalPhases: phases.length,
+            totalPhases: allMonitorPhases.length,
             logCounts,
             resources: status?.customStatus?.resources ?? status?.output?.resources ?? {},
         };

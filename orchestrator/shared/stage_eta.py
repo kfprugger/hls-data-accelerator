@@ -48,7 +48,7 @@ CANONICAL_STAGE_KEYS = [
 STAGE_KEY_PATTERNS = [
     ("phase_1_workspace", [r"fabric\s*workspace", r"phase\s*1a"]),
     ("phase_1_base_infra", [r"base\s*azure\s*infrastructure", r"azure\s*infrastructure", r"shared\s*hds\s*infrastructure", r"emulator\s*infra", r"phase\s*1b"]),
-    ("phase_1_fhir", [r"synthetic\s*fhir\s*demo\s*enrichment", r"fhir\s*infrastructure\s*scaffold", r"fhir\s*service", r"synthea", r"phase\s*1c", r"phase\s*1:\s*fhir"]),
+    ("phase_1_fhir", [r"fhir\s*infrastructure\s*scaffold", r"fhir\s*service", r"synthea", r"phase\s*1c"]),
     ("phase_1_dicom", [r"dicom\s*loader", r"imagingstudy", r"phase\s*1d"]),
     ("phase_2_rti_ingest", [r"fabric\s*rti\s*ingest", r"phase\s*2a", r"phase\s*2:\s*fabric\s*rti(?!\s*enrichment)", r"eventhouse", r"eventstream"]),
     ("phase_3_hds_source", [r"hds\s*source", r"phase\s*2b"]),
@@ -61,21 +61,11 @@ STAGE_KEY_PATTERNS = [
     ("phase_5_alerts", [r"data\s*activator", r"reflex", r"clinicalalert(?:activator)?", r"phase\s*5"]),
     ("phase_6_quality", [r"cms\s*quality", r"quality\s*measures", r"population\s*health", r"scorecard", r"\bpdc\b", r"phase\s*6"]),
     ("phase_7_payer_ops", [r"payer\s*rti", r"claim\s*stream", r"claim-stream", r"payer\s*ops", r"healthcareops(?:agent)?", r"graph\s*agent", r"phase\s*7"]),
-    ("addon_databricks", [r"add-on:\s*databricks", r"\bdatabricks\b"]),
+    ("addon_databricks", [r"^add-on:\s*databricks$", r"^databricks$"]),
     ("addon_cardiology", [r"add-on:\s*cardiology", r"\bcardiology\b"]),
     ("addon_rayfin", [r"add-on:\s*rayfin", r"\brayfin(_apps)?\b"]),
 ]
 
-
-def get_stage_mapping() -> dict[str, Any]:
-    """Return canonical stage keys and regex pattern rules used for normalization."""
-    return {
-        "canonical_keys": CANONICAL_STAGE_KEYS,
-        "patterns": [
-            {"stage_key": stage_key, "patterns": patterns}
-            for stage_key, patterns in STAGE_KEY_PATTERNS
-        ],
-    }
 
 _SAMPLES_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()

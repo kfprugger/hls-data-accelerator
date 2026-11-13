@@ -11,16 +11,26 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from activities import addons
 
+_record_sample_patch = None
+_temp_data_dir = None
+
+def setUpModule():
+    global _record_sample_patch, _temp_data_dir
+    import tempfile
+    _temp_data_dir = tempfile.TemporaryDirectory()
+    os.environ["HLS_DATA_DIR"] = _temp_data_dir.name
+    _record_sample_patch = patch("shared.stage_eta.record_stage_sample")
+    _record_sample_patch.start()
+
+def tearDownModule():
+    global _record_sample_patch, _temp_data_dir
+    if _record_sample_patch:
+        _record_sample_patch.stop()
+    if _temp_data_dir:
+        _temp_data_dir.cleanup()
+
 
 class AddonContractTests(unittest.TestCase):
-    def setUp(self):
-        super().setUp()
-        self._record_sample_patch = patch("shared.stage_eta.record_stage_sample")
-        self.mock_record_sample = self._record_sample_patch.start()
-
-    def tearDown(self):
-        self._record_sample_patch.stop()
-        super().tearDown()
 
     def config(self, **options):
         return {"expected_tenant_id": "11111111-1111-1111-1111-111111111111",
@@ -271,20 +281,6 @@ class FreshDatabricksExportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runner.phase.get("warnings", []), [])
         self.assertEqual(runner.deployment["customStatus"].get("addons", {}).get("databricks", {}).get("warnings", []), [])
         runner.substep.assert_called_once_with("Check Databricks alert recipient", "succeeded")
-
-    async def test_alert_recipient_clears_prior_warnings_on_success(self):
-        """R-3: A resolved recipient clears prior warnings in deployment customStatus."""
-        runner = object.__new__(addons.AddonRunner)
-        alert_warn = "alerts@example.com is not a Databricks workspace user; Databricks clinical alert stays PAUSED without email."
-        runner.deployment = {"customStatus": {"addons": {"databricks": {"warnings": [alert_warn]}}}}
-        runner.phase = {"phase": "Add-on: Databricks", "subSteps": []}
-        runner.log = Mock()
-        runner.substep = Mock()
-        runner.persist = Mock()
-        runner.command = AsyncMock(return_value='[{"userName": "joey@example.com"}]')
-        res = await runner.databricks_alert_recipient({}, Path("unused"), "joey@example.com")
-        self.assertEqual(res, "joey@example.com")
-        self.assertEqual(runner.deployment["customStatus"]["addons"]["databricks"].get("warnings", []), [])
 
     async def test_rayfin_skips_optional_wardflow_persona_app_on_error(self):
         """R-2: rayfin catches WARDFLOW_ROOT RuntimeError, logs warning, and deploys 3 repo apps."""
