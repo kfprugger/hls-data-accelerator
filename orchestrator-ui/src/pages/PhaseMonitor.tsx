@@ -2,7 +2,7 @@ import { Alert, Box, Button, Card, CardHeader, Checkbox, Chip, Dialog, DialogAct
 import { Tabs, Tab } from '@mui/material';
 import { ArrowBack, ArrowDownward, Close, ContentCopy, ContentPaste, Description, ErrorOutlined, OpenInNew, Pause, PlayArrow, Replay, Shield, TableChart, WarningAmber } from "@mui/icons-material";
 import { makeStyles } from "@griffel/react";
-import { useEffect, useState, useCallback, useRef } from "react";
+import { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import * as XLSX from "xlsx";
 
@@ -30,6 +30,9 @@ import {
   type CloudStateResult,
   type ValidationResult,
   type PhaseSubStep,
+  getStageEtas,
+  type StageEta,
+  type StageEtasResponse,
 } from "../api";
 import {
   isMockInstance,
@@ -430,6 +433,76 @@ const ALL_PHASES: PhaseInfo[] = [
   { id: "phase_7_payer_ops", phase: "7. Payer RTI & Ops: Claim stream, scoring, activator, and agents", status: "pending", milestone: 7 },
 ];
 
+const STEP_WEIGHTS: Array<{
+    patterns: string[];
+    weight: number;
+}> = [
+    // Milestone 1 — Foundation: infra and patient-linked source data.
+    { patterns: ["Fabric Workspace"], weight: 1 },
+    { patterns: ["Base Azure Infrastructure", "Azure Infrastructure", "Shared HDS Infrastructure"], weight: 10 },
+    { patterns: ["FHIR Service", "Synthea"], weight: 15 },
+    { patterns: ["DICOM Loader", "ImagingStudy"], weight: 8 },
+    // Milestone 2 — Active telemetry: Event Hub/Eventstream/Eventhouse/KQL.
+    { patterns: ["Fabric RTI Ingest", "Fabric RTI Phase 1", "Phase 1: Fabric RTI", "Eventhouse", "Eventstream"], weight: 7 },
+    { patterns: ["Fabric RTI Enrichment", "RTI Phase 2", "Phase 2: Fabric RTI", "Enrichment"], weight: 5 },
+    // Milestone 3 — HDS bridge and row gates.
+    { patterns: ["HDS Deployment", "HDS Detection", "HDS Guidance", "Healthcare Data Solutions"], weight: 1 },
+    { patterns: ["DICOM Shortcut", "HDS Pipeline", "Pipeline Triggers", "Row Gates"], weight: 10 },
+    // Milestone 4+ — optional enrichments, semantic layer, and UX.
+    { patterns: ["Imaging", "Cohorting", "DICOM Viewer", "Direct Lake"], weight: 10 },
+    { patterns: ["Ontology", "DeviceAssociation"], weight: 4 },
+    { patterns: ["Data Agent", "Conversational"], weight: 3 },
+    { patterns: ["Activator", "Reflex"], weight: 3 },
+    { patterns: ["Quality", "Claims", "CMS", "Scorecard", "PDC"], weight: 12 },
+    { patterns: ["Payer", "claim-stream", "HealthcareOpsAgent", "Graph Agent"], weight: 8 },
+    { patterns: ["Databricks"], weight: 15 },
+    { patterns: ["Cardiology"], weight: 15 },
+    { patterns: ["Rayfin"], weight: 20 },
+];
+
+function getStepWeight(phaseName: string): number {
+    for (const sw of STEP_WEIGHTS) {
+        if (sw.patterns.some((pat) => phaseName.toUpperCase().includes(pat.toUpperCase()))) {
+            return sw.weight;
+        }
+    }
+    const phaseMatch = phaseName.match(/PHASE\s*(\d+)/i);
+    if (phaseMatch) {
+        const n = Number(phaseMatch[1]);
+        if (n === 1)
+            return 8;
+        if (n === 2)
+            return 6;
+        if (n === 3)
+            return 5;
+        if (n === 4)
+            return 5;
+    }
+    return 1;
+}
+
+function getStageKeyForPhase(phaseName: string): string | null {
+    const s = phaseName.toUpperCase();
+    if (s.includes("WORKSPACE")) return "phase_1_workspace";
+    if (s.includes("BASE AZURE") || s.includes("AZURE INFRASTRUCTURE") || s.includes("SHARED HDS INFRASTRUCTURE") || s.includes("EMULATOR INFRA")) return "phase_1_base_infra";
+    if (s.includes("FHIR") || s.includes("SYNTHEA")) return "phase_1_fhir";
+    if (s.includes("DICOM LOADER") || s.includes("IMAGINGSTUDY")) return "phase_1_dicom";
+    if (s.includes("RTI INGEST") || s.includes("PHASE 2A") || s.includes("EVENTHOUSE") || s.includes("EVENTSTREAM")) return "phase_2_rti_ingest";
+    if (s.includes("HDS SOURCE") || s.includes("PHASE 2B")) return "phase_3_hds_source";
+    if (s.includes("RTI ENRICHMENT") || s.includes("PHASE 2C") || s.includes("ENRICHMENT")) return "phase_2_rti_enrichment";
+    if (s.includes("HDS PIPELINE") || s.includes("DICOM SHORTCUT") || s.includes("ROW GATES")) return "phase_3_hds_pipelines";
+    if (s.includes("COHORTING") || s.includes("DICOM VIEWER") || s.includes("IMAGING")) return "phase_4_imaging";
+    if (s.includes("DATA AGENT") || s.includes("PATIENT 360") || s.includes("CONVERSATIONAL")) return "phase_4_agents";
+    if (s.includes("ONTOLOGY") || s.includes("DEVICEASSOCIATION")) return "phase_4_ontology";
+    if (s.includes("ACTIVATOR") || s.includes("REFLEX") || s.includes("CLINICALALERT")) return "phase_5_alerts";
+    if (s.includes("QUALITY") || s.includes("CMS") || s.includes("SCORECARD") || s.includes("PDC")) return "phase_6_quality";
+    if (s.includes("PAYER") || s.includes("CLAIM-STREAM") || s.includes("OPS") || s.includes("HEALTHCAREOPS") || s.includes("GRAPH AGENT")) return "phase_7_payer_ops";
+    if (s.includes("DATABRICKS")) return "addon_databricks";
+    if (s.includes("CARDIOLOGY")) return "addon_cardiology";
+    if (s.includes("RAYFIN")) return "addon_rayfin";
+    return null;
+}
+
 export function PhaseMonitor() {
     const styles = useStyles();
     const reducedMotion = useReducedMotion();
@@ -450,6 +523,15 @@ export function PhaseMonitor() {
     const [frozenElapsed, setFrozenElapsed] = useState<number | null>(null);
     const [tick, setTick] = useState(0);
     const [operatorMode, setOperatorMode] = useState(false);
+    const [stageEtas, setStageEtas] = useState<Record<string, StageEta>>({});
+    useEffect(() => {
+        getStageEtas().then((res: StageEtasResponse) => {
+            const stages = (res.stages || res) as Record<string, StageEta>;
+            setStageEtas(stages || {});
+        }).catch(() => {
+            setStageEtas({});
+        });
+    }, []);
     const [drilldownType, setDrilldownType] = useState<"error" | "warn" | null>(null);
     const [drilldownSearch, setDrilldownSearch] = useState("");
     const [copiedLogId, setCopiedLogId] = useState<string | null>(null);
@@ -846,9 +928,49 @@ export function PhaseMonitor() {
     const completedBeforeActions = phases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
     const completedOrPartial = completedBeforeActions + (phases.some((p) => p.status === "running") ? 0.35 : 0);
     const remainingPhases = Math.max(phases.length - completedOrPartial, 0);
-    const etaMinutes = isRunning && elapsedMinutes > 0 && completedOrPartial > 0
+    const fallbackEtaMinutes = isRunning && elapsedMinutes > 0 && completedOrPartial > 0
         ? Math.min(180, Math.max(1, Math.round((remainingPhases / completedOrPartial) * elapsedMinutes)))
         : 0;
+
+    const { etaMinutes, etaLearnedRuns } = useMemo(() => {
+        if (!isRunning) {
+            return { etaMinutes: 0, etaLearnedRuns: 0 };
+        }
+        let totalRemaining = 0;
+        const learnedRunsList: number[] = [];
+        let hasLearnedStage = false;
+
+        for (const p of phases) {
+            if (p.status === "succeeded" || p.status === "skipped") {
+                continue;
+            }
+            const stageKey = getStageKeyForPhase(p.phase);
+            const entry = stageKey ? stageEtas[stageKey] : undefined;
+            let stageDurationMinutes: number;
+
+            if (entry && typeof entry.median_minutes === "number" && entry.sample_count >= 3 && !isNaN(entry.median_minutes)) {
+                stageDurationMinutes = Math.max(0.5, entry.median_minutes);
+                learnedRunsList.push(entry.sample_count);
+                hasLearnedStage = true;
+            } else {
+                stageDurationMinutes = getStepWeight(p.phase);
+            }
+
+            if (p.status === "running") {
+                totalRemaining += Math.max(0.2, stageDurationMinutes * 0.65);
+            } else {
+                totalRemaining += stageDurationMinutes;
+            }
+        }
+
+        if (hasLearnedStage && totalRemaining > 0) {
+            const calculatedEta = Math.min(180, Math.max(1, Math.round(totalRemaining)));
+            const maxRuns = learnedRunsList.length > 0 ? Math.max(...learnedRunsList) : 0;
+            return { etaMinutes: calculatedEta, etaLearnedRuns: maxRuns };
+        }
+
+        return { etaMinutes: fallbackEtaMinutes, etaLearnedRuns: 0 };
+    }, [isRunning, phases, stageEtas, fallbackEtaMinutes]);
     const copyDiagnostics = () => {
         const diagnostics = {
             instanceId,
@@ -929,52 +1051,6 @@ export function PhaseMonitor() {
         }
     }, [status, notificationsEnabled, notificationPermissionGranted, instanceId, elapsedFormatted, completedCount, phases.length]);
     // ── Weighted progress based on typical step durations (minutes) ──
-    // Each step gets a weight proportional to how long it typically takes.
-    // This gives accurate progress bar fill instead of equal step weighting.
-    const STEP_WEIGHTS: Array<{
-        patterns: string[];
-        weight: number;
-    }> = [
-        // Milestone 1 — Foundation: infra and patient-linked source data.
-        { patterns: ["Fabric Workspace"], weight: 1 },
-        { patterns: ["Base Azure Infrastructure", "Azure Infrastructure", "Shared HDS Infrastructure"], weight: 10 },
-        { patterns: ["FHIR Service", "Synthea"], weight: 15 },
-        { patterns: ["DICOM Loader", "ImagingStudy"], weight: 8 },
-        // Milestone 2 — Active telemetry: Event Hub/Eventstream/Eventhouse/KQL.
-        { patterns: ["Fabric RTI Ingest", "Fabric RTI Phase 1", "Phase 1: Fabric RTI", "Eventhouse", "Eventstream"], weight: 7 },
-        { patterns: ["Fabric RTI Enrichment", "RTI Phase 2", "Phase 2: Fabric RTI", "Enrichment"], weight: 5 },
-        // Milestone 3 — HDS bridge and row gates.
-        { patterns: ["HDS Deployment", "HDS Detection", "HDS Guidance", "Healthcare Data Solutions"], weight: 1 },
-        { patterns: ["DICOM Shortcut", "HDS Pipeline", "Pipeline Triggers", "Row Gates"], weight: 10 },
-        // Milestone 4+ — optional enrichments, semantic layer, and UX.
-        { patterns: ["Imaging", "Cohorting", "DICOM Viewer", "Direct Lake"], weight: 10 },
-        { patterns: ["Ontology", "DeviceAssociation"], weight: 4 },
-        { patterns: ["Data Agent", "Conversational"], weight: 3 },
-        { patterns: ["Activator", "Reflex"], weight: 3 },
-        { patterns: ["Quality", "Claims", "CMS", "Scorecard", "PDC"], weight: 12 },
-        { patterns: ["Payer", "claim-stream", "HealthcareOpsAgent", "Graph Agent"], weight: 8 },
-    ];
-    function getStepWeight(phaseName: string): number {
-        for (const sw of STEP_WEIGHTS) {
-            if (sw.patterns.some((pat) => phaseName.toUpperCase().includes(pat.toUpperCase()))) {
-                return sw.weight;
-            }
-        }
-        // Legacy Durable Functions phases may still emit only a broad phase number.
-        const phaseMatch = phaseName.match(/PHASE\s*(\d+)/i);
-        if (phaseMatch) {
-            const n = Number(phaseMatch[1]);
-            if (n === 1)
-                return 8;
-            if (n === 2)
-                return 6;
-            if (n === 3)
-                return 5;
-            if (n === 4)
-                return 5;
-        }
-        return 1; // Unknown step gets minimal weight
-    }
     // Compute weighted progress
     let weightedCompleted = 0;
     let weightedRunning = 0;
@@ -1522,7 +1598,7 @@ export function PhaseMonitor() {
             {isRunning && currentPhase ? ` · ${currentPhase}` : ""}
           </Typography>
           <Typography style={{ color: "var(--m3-colorNeutralForeground3)" }} component="span" variant="caption">
-            {isComplete && !isCancelled && !isFailed ? `Completed in ${elapsedFormatted || "0m 0s"}` : (elapsedFormatted || "0m 0s")}{isRunning && etaMinutes > 0 ? ` · ETA ~${etaMinutes}m` : ""}
+            {isComplete && !isCancelled && !isFailed ? `Completed in ${elapsedFormatted || "0m 0s"}` : (elapsedFormatted || "0m 0s")}{isRunning && etaMinutes > 0 ? ` · ETA ~${etaMinutes}m${etaLearnedRuns >= 3 ? ` (learned from ${etaLearnedRuns} runs)` : ""}` : ""}
           </Typography>
         </div>
 
@@ -1909,7 +1985,7 @@ export function PhaseMonitor() {
     }}>Operator diagnostics</Typography>}/>
         <div className={styles.configGrid}>
           <span className={styles.configItem}><Chip component="span" size="small" variant="filled" color="default" label={<>Elapsed</>}/> {elapsedFormatted || "0m 0s"}</span>
-          <span className={styles.configItem}><Chip component="span" size="small" variant="filled" color="primary" label={<>ETA</>}/> {isRunning && etaMinutes > 0 ? `~${etaMinutes}m` : "—"}</span>
+          <span className={styles.configItem}><Chip component="span" size="small" variant="filled" color="primary" label={<>ETA</>}/> {isRunning && etaMinutes > 0 ? `~${etaMinutes}m` : "—"}{etaLearnedRuns >= 3 ? <Typography component="span" variant="caption" sx={{ ml: 0.5, color: "var(--m3-colorNeutralForeground3)" }}>(learned from {etaLearnedRuns} runs)</Typography> : null}</span>
           <span className={styles.configItem}><Chip component="span" size="small" variant="filled" color="default" label={<>Logs</>}/> {(backendLogs ?? []).length}</span>
           <span className={styles.clickableConfigItem} onClick={() => {
             setDrilldownType("error");
