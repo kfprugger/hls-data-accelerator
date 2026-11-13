@@ -53,6 +53,11 @@ if (-not $PSBoundParameters.ContainsKey('Registry') -and $profileData.ContainsKe
 if (-not $PSBoundParameters.ContainsKey('Vault') -and $profileData.ContainsKey('Vault')) { $Vault = $profileData['Vault'] }
 if (-not $PSBoundParameters.ContainsKey('Storage') -and $profileData.ContainsKey('Storage')) { $Storage = $profileData['Storage'] }
 
+$hasExplicitRegistry = $PSBoundParameters.ContainsKey('Registry') -or ($profileData -and $profileData.ContainsKey('Registry'))
+$hasExplicitVault = $PSBoundParameters.ContainsKey('Vault') -or ($profileData -and $profileData.ContainsKey('Vault'))
+$hasExplicitStorage = $PSBoundParameters.ContainsKey('Storage') -or ($profileData -and $profileData.ContainsKey('Storage'))
+$hasExplicitCustomDomain = $PSBoundParameters.ContainsKey('CustomDomain') -or ($profileData -and $profileData.ContainsKey('CustomDomain'))
+
 if (-not $SubscriptionId) { throw 'SubscriptionId is required (pass -SubscriptionId or specify in -DeploymentProfile).' }
 if (-not $TenantId) { throw 'TenantId is required (pass -TenantId or specify in -DeploymentProfile).' }
 
@@ -69,24 +74,19 @@ if ($CustomDomain -and $DnsZone) {
     Test-CustomDomainDnsZone -CustomDomain $CustomDomain -DnsZone $DnsZone
 }
 
-$deterministic = Get-DeterministicResourceNames -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
-if (-not $Registry) { $Registry = $deterministic.Registry }
-if (-not $Vault) { $Vault = $deterministic.Vault }
-if (-not $Storage) { $Storage = $deterministic.Storage }
-
 $registry = $Registry
 $vault = $Vault
 $storage = $Storage
 $githubRepo = $GitHubRepo
 $groupId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
-$registryId = "$groupId/providers/Microsoft.ContainerRegistry/registries/$registry"
-$vaultId = "$groupId/providers/Microsoft.KeyVault/vaults/$vault"
+$registryId = ''
+$vaultId = ''
 $template = Join-Path $PSScriptRoot 'infra/main.bicep'
 
 function Invoke-AzJson([string[]]$Arguments) {
-    $result = & az @Arguments --subscription $SubscriptionId --only-show-errors --output json
-    if ($LASTEXITCODE -ne 0) { throw "Azure CLI failed: $($Arguments[0..([Math]::Min(2, $Arguments.Count - 1))] -join ' ')" }
-    if ($result) { return ($result -join "`n" | ConvertFrom-Json -AsHashtable) }
+    $result = & az @Arguments --subscription $SubscriptionId --only-show-errors --output json 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Azure CLI failed: $(@($Arguments[0..([Math]::Min(2, $Arguments.Count - 1))]) -join ' ')" }
+    if ($result) { return ($result -join "`n" | ConvertFrom-Json) }
 }
 function Invoke-Native([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
@@ -297,7 +297,8 @@ function Initialize-GitHub {
     $rawRepo = & gh api "repos/$githubRepo"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read GitHub immutable repository and owner IDs.' }
     $repo = $rawRepo | ConvertFrom-Json -AsHashtable
-    $prefix = "repo:$githubRepo"
+    $canonicalRepo = if ($repo.full_name) { $repo.full_name } else { $githubRepo }
+    $prefix = "repo:$canonicalRepo"
     if ($customization['use_immutable_subject']) { $prefix = "repo:$($repo.owner.login)@$($repo.owner.id)/$($repo.name)@$($repo.id)" }
     if ($customization['sub_claim_prefix']) { $prefix = $customization['sub_claim_prefix'].TrimEnd(':') }
     $subject = "${prefix}:ref:refs/heads/main"
@@ -305,7 +306,7 @@ function Initialize-GitHub {
     $principal = Ensure-ServicePrincipal $app.appId
     $credential = @{
         name = 'github-main'; issuer = 'https://token.actions.githubusercontent.com'; subject = $subject
-        audiences = @('api://AzureADTokenExchange'); description = "$githubRepo main branch releases"
+        audiences = @('api://AzureADTokenExchange'); description = "$canonicalRepo main branch releases"
     }
     $credentials = @((Invoke-Graph GET "applications/$($app.id)/federatedIdentityCredentials").value)
     $existing = @($credentials | Where-Object name -eq 'github-main')
@@ -314,12 +315,12 @@ function Initialize-GitHub {
     Ensure-Role $principal.id 'AcrPush' $registryId
     Ensure-Role $principal.id 'Contributor' $groupId
     foreach ($secret in @{ AZURE_CLIENT_ID = $app.appId; AZURE_TENANT_ID = $TenantId; AZURE_SUBSCRIPTION_ID = $SubscriptionId }.GetEnumerator()) {
-        $secret.Value | & gh secret set $secret.Key --repo $githubRepo
+        $secret.Value | & gh secret set $secret.Key --repo $canonicalRepo
         if ($LASTEXITCODE -ne 0) { throw "Could not set GitHub secret $($secret.Key)." }
     }
     Write-Host "GitHub federation configured: $subject"
 }
-function Publish-WardflowBundle([string]$Commit) {
+function Publish-WardflowBundle([string]$Commit, [switch]$SetGitHubVariable) {
     if (-not $Commit) { throw 'WardflowCommit is required to publish a bundle.' }
     $stage = Join-Path ([IO.Path]::GetTempPath()) "hls-wardflow-$([Guid]::NewGuid().ToString('N'))"
     try {
@@ -336,24 +337,17 @@ function Publish-WardflowBundle([string]$Commit) {
             if (-not (Test-Path -LiteralPath $resolvedWardflowPath)) {
                 throw "WardFlow checkout path not found: $WardflowPath"
             }
-            # Inspect commit tree for available paths
+            # Inspect commit tree for available paths (H-5)
             $treeItems = @(Invoke-Native git @('-C', $resolvedWardflowPath, 'ls-tree', '--name-only', $Commit))
             $targets = @('caldova-cardio', 'rayfin-wardflow-persona-app')
-            $toArchive = @()
             foreach ($target in $targets) {
-                if ($treeItems -contains $target) {
-                    $toArchive += $target
-                } else {
-                    Write-Warning "WardFlow commit $Commit lacks path '$target'; skipping."
+                if ($treeItems -notcontains $target) {
+                    throw "WardFlow commit $Commit lacks required path '$target'."
                 }
             }
-            if ($toArchive.Count -gt 0) {
-                $archive = Join-Path $stage 'wardflow.tar'
-                Invoke-Native git (@('-C', $resolvedWardflowPath, 'archive', '--format=tar', "--output=$archive", $Commit) + $toArchive)
-                Invoke-Native tar @('-xf', $archive, '-C', $context)
-            } else {
-                Write-Warning "WardFlow commit $Commit contains neither caldova-cardio nor rayfin-wardflow-persona-app."
-            }
+            $archive = Join-Path $stage 'wardflow.tar'
+            Invoke-Native git (@('-C', $resolvedWardflowPath, 'archive', '--format=tar', "--output=$archive", $Commit) + $targets)
+            Invoke-Native tar @('-xf', $archive, '-C', $context)
             Set-Content -LiteralPath (Join-Path $context '.pinned-commit') -Value $Commit -NoNewline
         }
 
@@ -363,18 +357,30 @@ function Publish-WardflowBundle([string]$Commit) {
         Invoke-AcrBuild $context "hls-wardflow-bundle:$Commit" 'Dockerfile'
     } finally { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force } }
 
-    $canSetVar = $false
-    if ($githubRepo -and (Get-Command gh -ErrorAction SilentlyContinue)) {
-        $admin = & gh api "repos/$githubRepo" --jq .permissions.admin 2>$null
-        if ($LASTEXITCODE -eq 0 -and $admin -eq 'true') {
-            $canSetVar = $true
+    if ($SetGitHubVariable) {
+        $canSetVar = $false
+        if ($githubRepo -and (Get-Command gh -ErrorAction SilentlyContinue)) {
+            $admin = & gh api "repos/$githubRepo" --jq .permissions.admin 2>$null
+            if ($LASTEXITCODE -eq 0 -and $admin -eq 'true') {
+                $canSetVar = $true
+            }
         }
-    }
-    if ($canSetVar) {
-        Invoke-Native gh @('variable', 'set', 'WARDFLOW_REF', '--repo', $githubRepo, '--body', $Commit)
-        Write-Host "GitHub variable WARDFLOW_REF set to $Commit; CI releases now use this bundle."
-    } else {
-        Write-Warning "Set GitHub variable WARDFLOW_REF to $Commit on $githubRepo so CI releases use this bundle."
+        if ($canSetVar) {
+            $shouldSet = $true
+            if ($Commit -eq 'none') {
+                $existingRef = (& gh variable get WARDFLOW_REF --repo $githubRepo 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $existingRef -and $existingRef.Trim() -match '^[0-9a-f]{40}$') {
+                    $shouldSet = $false
+                    Write-Host "Existing GitHub variable WARDFLOW_REF is a commit SHA ($($existingRef.Trim())); preserving it and not replacing with 'none'."
+                }
+            }
+            if ($shouldSet) {
+                Invoke-Native gh @('variable', 'set', 'WARDFLOW_REF', '--repo', $githubRepo, '--body', $Commit)
+                Write-Host "GitHub variable WARDFLOW_REF set to $Commit; CI releases now use this bundle."
+            }
+        } else {
+            Write-Warning "Set GitHub variable WARDFLOW_REF to $Commit on $githubRepo so CI releases use this bundle."
+        }
     }
 }
 
@@ -387,100 +393,244 @@ if ($account.id -ne $SubscriptionId -or $account.tenantId -ne $TenantId) {
 }
 if ($BootstrapEntra) { Assert-BootstrapPermissions }
 
-# Validate and resolve AllowedDomains before any Azure writes
-$resolvedTenants = @()
-if ($AllowedDomains -and $AllowedDomains.Count -gt 0) {
-    foreach ($d in $AllowedDomains) {
-        $tid = Resolve-AllowedDomain -Domain $d
-        Write-Host "Resolved domain $d -> tenant $tid"
-        if ($tid -and -not $resolvedTenants.Contains($tid)) {
-            $resolvedTenants += $tid
-        }
-    }
-}
-
-if (-not $ImageTag) {
-    $ImageTag = & git -C $repoRoot rev-parse --short HEAD
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the HLS source commit.' }
-}
-if ($ImageTag -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$') { throw 'ImageTag is not a valid OCI tag.' }
-
-if ($WardflowCommit -and $WardflowCommit -ne 'none' -and $WardflowCommit -notmatch '^[0-9a-f]{40}$') {
-    throw 'WardflowCommit must be a full 40-character commit SHA or "none".'
-}
-if ($PublishWardflowBundle -or (-not $WardflowCommit -and ($BootstrapEntra -or -not $SkipImages))) {
-    $resolvedWardflowPath = if ($WardflowPath) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WardflowPath) } else { '' }
-    if (-not $WardflowCommit) {
-        if ($resolvedWardflowPath -and (Test-Path -LiteralPath $resolvedWardflowPath)) {
-            $rev = & git -C $resolvedWardflowPath rev-parse HEAD 2>$null
-            if ($LASTEXITCODE -eq 0 -and $rev -match '^[0-9a-f]{40}$') {
-                $WardflowCommit = $rev.Trim()
-            }
-        }
-    }
-    if (-not $WardflowCommit) {
-        $WardflowCommit = 'none'
-        Write-Warning 'No usable WardflowPath or WardflowCommit specified; defaulting WardflowCommit to "none" (cardiology add-on disabled).'
-    }
-}
-if (-not $WardflowCommit) { $WardflowCommit = 'none' }
-$wardflowCommit = $WardflowCommit
-
 $exists = Invoke-AzJson @('group', 'exists', '--name', $ResourceGroup)
 $existingApp = $null
-if ($exists) { $existingApp = @(Invoke-AzJson @('containerapp', 'list', '--resource-group', $ResourceGroup)) | Where-Object name -eq 'hls-gateway' }
+if ($exists) {
+    $apps = Invoke-AzJson @('containerapp', 'list', '--resource-group', $ResourceGroup)
+    [object[]]$appList = if ($apps -is [System.Collections.IDictionary]) { ,$apps } else { $apps }
+    foreach ($app in $appList) {
+        if ($app -and $app.PSObject.Properties['name'] -and $app.name -eq 'hls-gateway') {
+            $existingApp = $app
+            break
+        }
+    }
+}
 if ($existingApp) {
     $currentEnv = $existingApp.properties.template.containers[0].env
     if (-not $ClientId) { $ClientId = ($currentEnv | Where-Object name -eq 'HLS_CLIENT_ID').value }
+
+    # H-3: The live gateway allowlist is authoritative when its env var exists, even if empty.
+    # Apply profile AllowedDomains/AllowedUsers only on a fresh deploy (no gateway yet) or
+    # when the operator passes -AllowedDomains/-AllowedUsers/-AllowedTenants explicitly.
+    $savedUsers = @($currentEnv | Where-Object name -eq 'HLS_ALLOWED_USERS')
+    $savedTenants = @($currentEnv | Where-Object name -eq 'HLS_ALLOWED_TENANTS')
+
     if (-not $PSBoundParameters.ContainsKey('AllowedUsers')) {
-        $savedUsers = @($currentEnv | Where-Object name -eq 'HLS_ALLOWED_USERS')
-        if ($savedUsers.Count -and $savedUsers[0].value) { $AllowedUsers = [string]$savedUsers[0].value }
+        if ($savedUsers.Count -gt 0) {
+            $AllowedUsers = if ($savedUsers[0].value) { [string]$savedUsers[0].value } else { '' }
+        } elseif ($profileData.ContainsKey('AllowedUsers')) {
+            $AllowedUsers = $profileData['AllowedUsers']
+        }
     }
     if (-not $PSBoundParameters.ContainsKey('AllowedTenants')) {
-        $savedTenants = ($currentEnv | Where-Object name -eq 'HLS_ALLOWED_TENANTS').value
-        if ($savedTenants) { $AllowedTenants = [string]$savedTenants }
+        if ($savedTenants.Count -gt 0) {
+            $AllowedTenants = if ($savedTenants[0].value) { [string]$savedTenants[0].value } else { '' }
+        } elseif ($profileData.ContainsKey('AllowedTenants')) {
+            $AllowedTenants = $profileData['AllowedTenants']
+        }
     }
-    if ($SkipInfra -and -not $PSBoundParameters.ContainsKey('Registry') -and (-not $profileData -or -not $profileData.ContainsKey('Registry'))) {
-        $existingImage = $existingApp.properties.template.containers[0].image
-        $imageHost = $existingImage.Split('/')[0]
-        $Registry = if ($imageHost.EndsWith('.azurecr.io', [StringComparison]::OrdinalIgnoreCase)) {
-            $imageHost.Substring(0, $imageHost.Length - 11)
+    if (-not $PSBoundParameters.ContainsKey('AllowedDomains')) {
+        $AllowedDomains = @()
+    }
+
+    # H-4: When a gateway already exists and registry, key vault or storage names were not given
+    # (param or profile), read them from the live deployment.
+    if (-not $hasExplicitRegistry) {
+        $server = ''
+        if ($existingApp.properties.configuration.PSObject.Properties['registries'] -and $existingApp.properties.configuration.registries.Count -gt 0) {
+            $server = $existingApp.properties.configuration.registries[0].server
+        }
+        if ($server -and $server.EndsWith('.azurecr.io', [StringComparison]::OrdinalIgnoreCase)) {
+            $Registry = $server.Substring(0, $server.Length - 11)
         } else {
-            $imageHost
+            $existingImage = $existingApp.properties.template.containers[0].image
+            $imageHost = $existingImage.Split('/')[0]
+            if ($imageHost.EndsWith('.azurecr.io', [StringComparison]::OrdinalIgnoreCase)) {
+                $Registry = $imageHost.Substring(0, $imageHost.Length - 11)
+            }
         }
-        $registry = $Registry
-        $registryId = "$groupId/providers/Microsoft.ContainerRegistry/registries/$registry"
+    }
+    if (-not $hasExplicitVault) {
+        if ($existingApp.properties.configuration.PSObject.Properties['secrets']) {
+            foreach ($sec in $existingApp.properties.configuration.secrets) {
+                if ($sec.keyVaultUrl -and $sec.keyVaultUrl -match '^https://(?<vaultName>[^.]+)\.vault\.azure\.net') {
+                    $Vault = $Matches['vaultName']
+                    break
+                }
+            }
+        }
+    }
+    if (-not $hasExplicitStorage) {
+        $savedStorage = ($currentEnv | Where-Object name -eq 'HLS_STORAGE_ACCOUNT')
+        if ($savedStorage -and $savedStorage.value) {
+            $Storage = [string]$savedStorage.value
+        }
+    }
+    # Keep an existing custom-domain binding (read it from live when not given)
+    if (-not $hasExplicitCustomDomain) {
+        if ($existingApp.properties.configuration.ingress.PSObject.Properties['customDomains']) {
+            $existingDomains = @($existingApp.properties.configuration.ingress.customDomains)
+            if ($existingDomains.Count -gt 0 -and $existingDomains[0].name) {
+                $CustomDomain = [string]$existingDomains[0].name
+            }
+        }
+    }
+} else {
+    if (-not $PSBoundParameters.ContainsKey('AllowedUsers') -and $profileData.ContainsKey('AllowedUsers')) {
+        $AllowedUsers = $profileData['AllowedUsers']
+    }
+    if (-not $PSBoundParameters.ContainsKey('AllowedTenants') -and $profileData.ContainsKey('AllowedTenants')) {
+        $AllowedTenants = $profileData['AllowedTenants']
+    }
+    if (-not $PSBoundParameters.ContainsKey('AllowedDomains') -and $profileData.ContainsKey('AllowedDomains')) {
+        $AllowedDomains = @($profileData['AllowedDomains'])
     }
 }
 
-# Union resolved domains into allowed tenants
-$tenantsList = [System.Collections.Generic.List[string]]::new()
-if ($AllowedTenants) {
-    foreach ($t in ($AllowedTenants -split ',')) {
-        $clean = $t.Trim().ToLowerInvariant()
-        if ($clean -and -not $tenantsList.Contains($clean)) {
-            $tenantsList.Add($clean)
+$deterministic = Get-DeterministicResourceNames -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+$computedRegistryUsed = $false
+$computedVaultUsed = $false
+$computedStorageUsed = $false
+
+if (-not $Registry) { $Registry = $deterministic.Registry; $computedRegistryUsed = $true }
+if (-not $Vault) { $Vault = $deterministic.Vault; $computedVaultUsed = $true }
+if (-not $Storage) { $Storage = $deterministic.Storage; $computedStorageUsed = $true }
+
+$registry = $Registry
+$vault = $Vault
+$storage = $Storage
+$groupId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
+$registryId = "$groupId/providers/Microsoft.ContainerRegistry/registries/$registry"
+$vaultId = "$groupId/providers/Microsoft.KeyVault/vaults/$vault"
+
+if ($CustomDomain -and $DnsZone) {
+    Test-CustomDomainDnsZone -CustomDomain $CustomDomain -DnsZone $DnsZone
+}
+
+if ($exists) {
+    $rawReg = Invoke-AzJson @('acr', 'list', '--resource-group', $ResourceGroup)
+    $existingRegNames = @()
+    if ($rawReg) {
+        foreach ($r in @($rawReg)) { if ($r -and $r.PSObject.Properties['name']) { $existingRegNames += [string]$r.name } }
+    }
+    $rawVaults = Invoke-AzJson @('keyvault', 'list', '--resource-group', $ResourceGroup)
+    $existingVaultNames = @()
+    if ($rawVaults) {
+        foreach ($v in @($rawVaults)) { if ($v -and $v.PSObject.Properties['name']) { $existingVaultNames += [string]$v.name } }
+    }
+    $rawStorage = Invoke-AzJson @('storage', 'account', 'list', '--resource-group', $ResourceGroup)
+    $existingStorageNames = @()
+    if ($rawStorage) {
+        foreach ($s in @($rawStorage)) { if ($s -and $s.PSObject.Properties['name']) { $existingStorageNames += [string]$s.name } }
+    }
+    if ($existingApp) {
+        if ($computedRegistryUsed -and ($existingRegNames -notcontains $Registry)) {
+            throw "Gateway exists in '$ResourceGroup', but container registry could not be resolved from live deployment and computed name '$Registry' does not exist in the resource group."
+        }
+        if ($computedVaultUsed -and ($existingVaultNames -notcontains $Vault)) {
+            throw "Gateway exists in '$ResourceGroup', but key vault could not be resolved from live deployment and computed name '$Vault' does not exist in the resource group."
+        }
+        if ($computedStorageUsed -and ($existingStorageNames -notcontains $Storage)) {
+            throw "Gateway exists in '$ResourceGroup', but storage account could not be resolved from live deployment and computed name '$Storage' does not exist in the resource group."
+        }
+    }
+
+    if ($existingRegNames.Count -gt 0 -and ($existingRegNames -notcontains $Registry)) {
+        throw "Found existing container registry '$($existingRegNames -join ',')' in '$ResourceGroup' differing from target '$Registry'. Refusing to create a second registry beside the live one."
+    }
+    if ($existingVaultNames.Count -gt 0 -and ($existingVaultNames -notcontains $Vault)) {
+        throw "Found existing key vault '$($existingVaultNames -join ',')' in '$ResourceGroup' differing from target '$Vault'. Refusing to create a second key vault beside the live one."
+    }
+    if ($existingStorageNames.Count -gt 0 -and ($existingStorageNames -notcontains $Storage)) {
+        throw "Found existing storage account '$($existingStorageNames -join ',')' in '$ResourceGroup' differing from target '$Storage'. Refusing to create a second storage account beside the live one."
+    }
+}
+
+# Validate and resolve AllowedDomains before any Azure writes (H-9)
+if ($AllowedDomains -and $AllowedDomains.Count -gt 0) {
+    $AllowedTenants = Resolve-AllowedDomains -Domains $AllowedDomains -CurrentAllowedTenants $AllowedTenants
+} else {
+    # Even if no domains, clean and deduplicate AllowedTenants (H-8)
+    $cleanTenants = [System.Collections.Generic.List[string]]::new()
+    if ($AllowedTenants) {
+        foreach ($t in ($AllowedTenants -split ',')) {
+            $clean = $t.Trim().ToLowerInvariant()
+            if ($clean -and -not $cleanTenants.Contains($clean)) {
+                $cleanTenants.Add($clean)
+            }
+        }
+    }
+    $AllowedTenants = ($cleanTenants -join ',')
+}
+
+# Clean and strip empty entries from AllowedUsers (H-8)
+$cleanUsers = [System.Collections.Generic.List[string]]::new()
+if ($AllowedUsers) {
+    foreach ($u in ($AllowedUsers -split ',')) {
+        $clean = $u.Trim()
+        if ($clean -and -not $cleanUsers.Contains($clean)) {
+            $cleanUsers.Add($clean)
         }
     }
 }
-foreach ($t in $resolvedTenants) {
-    if (-not $tenantsList.Contains($t)) {
-        $tenantsList.Add($t)
-    }
-}
-$AllowedTenants = ($tenantsList -join ',')
+$AllowedUsers = ($cleanUsers -join ',')
 
-# On a fresh deployment refuse to continue if users and tenants are both empty
+# On a fresh deployment refuse to continue if users and tenants are both empty (H-8)
 if (-not $existingApp) {
     if ([string]::IsNullOrWhiteSpace($AllowedUsers) -and [string]::IsNullOrWhiteSpace($AllowedTenants)) {
         throw 'Fresh deployment requires at least one allowed user, tenant, or domain. Refusing to deploy an orchestrator with empty allowlists.'
     }
 }
 
-$gatewayImage = "$registry.azurecr.io/hls-gateway:$ImageTag"
-$sandboxImage = "$registry.azurecr.io/hls-orchestrator-sandbox:$ImageTag"
-$wardflowBundleImage = "$registry.azurecr.io/hls-wardflow-bundle:$wardflowCommit"
+# Image resolution (H-2)
+$gatewayImage = $null
+$sandboxImage = $null
 
+if ($SkipImages -and $existingApp -and -not $PSBoundParameters.ContainsKey('ImageTag')) {
+    $gatewayImage = [string]$existingApp.properties.template.containers[0].image
+    $sandboxEnv = @($currentEnv | Where-Object name -eq 'HLS_SANDBOX_IMAGE')
+    if ($sandboxEnv.Count -gt 0 -and $sandboxEnv[0].value) {
+        $sandboxImage = [string]$sandboxEnv[0].value
+    } else {
+        $sandboxImage = "$registry.azurecr.io/hls-orchestrator-sandbox:latest"
+    }
+    if ($gatewayImage -match ':([^:]+)$') {
+        $ImageTag = $Matches[1]
+    }
+} else {
+    if (-not $ImageTag) {
+        $ImageTag = & git -C $repoRoot rev-parse --short HEAD
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the HLS source commit.' }
+    }
+    if ($ImageTag -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$') { throw 'ImageTag is not a valid OCI tag.' }
+    $gatewayImage = "$registry.azurecr.io/hls-gateway:$ImageTag"
+    $sandboxImage = "$registry.azurecr.io/hls-orchestrator-sandbox:$ImageTag"
+}
+
+# WardFlow resolution (H-1)
+if ($WardflowCommit -and $WardflowCommit -ne 'none' -and $WardflowCommit -notmatch '^[0-9a-f]{40}$') {
+    throw 'WardflowCommit must be a full 40-character commit SHA or "none".'
+}
+
+if ($WardflowPath) {
+    $resolvedWardflowPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WardflowPath)
+    if (-not (Test-Path -LiteralPath $resolvedWardflowPath)) {
+        throw "WardflowPath '$WardflowPath' was specified but the path does not exist."
+    }
+    $rev = (& git -C $resolvedWardflowPath rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $rev -notmatch '^[0-9a-f]{40}$') {
+        throw "WardflowPath '$WardflowPath' is not a git checkout."
+    }
+    if (-not $WardflowCommit) {
+        $WardflowCommit = $rev.Trim()
+    }
+}
+
+if (-not $WardflowCommit) {
+    $WardflowCommit = 'none'
+}
+$wardflowCommit = $WardflowCommit
+$wardflowBundleImage = "$registry.azurecr.io/hls-wardflow-bundle:$wardflowCommit"
 if ($SkipInfra -and -not $existingApp) { throw '-SkipInfra requires an already bootstrapped hls-gateway.' }
 if (-not $SkipInfra) {
     $null = Invoke-AzJson @('group', 'create', '--name', $ResourceGroup, '--location', $Location)
@@ -529,7 +679,7 @@ if ($BootstrapEntra) {
 }
 if (-not $ClientId) { throw 'No portal client ID. First run with -BootstrapEntra, or provide -ClientId and provision both gateway secrets in Key Vault.' }
 
-if ($PublishWardflowBundle) { Publish-WardflowBundle $wardflowCommit }
+if ($PublishWardflowBundle) { Publish-WardflowBundle $wardflowCommit -SetGitHubVariable }
 if (-not $SkipImages) {
     $bundleTags = @()
     try { $bundleTags = @(Invoke-AzJson @('acr', 'repository', 'show-tags', '--name', $registry, '--repository', 'hls-wardflow-bundle')) } catch { $bundleTags = @() }
@@ -578,8 +728,8 @@ if ($SkipInfra) {
 } else {
     $boundDomain = ''
     $boundCertificate = $false
-    if ($existingApp -and $CustomDomain) {
-        $binding = @($existingApp.properties.configuration.ingress['customDomains'] | Where-Object { $_.name -eq $CustomDomain -and $_.bindingType -eq 'SniEnabled' })
+    if ($existingApp -and $CustomDomain -and $existingApp.properties.configuration.ingress.PSObject.Properties['customDomains']) {
+        $binding = @($existingApp.properties.configuration.ingress.customDomains | Where-Object { $_.name -eq $CustomDomain -and $_.bindingType -eq 'SniEnabled' })
         if ($binding.Count) { $boundDomain = $CustomDomain; $boundCertificate = $true }
     }
     $outputs = Deploy-Infrastructure $true $boundDomain $boundCertificate
