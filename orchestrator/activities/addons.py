@@ -47,6 +47,50 @@ def selected(config: dict) -> list[str]:
     return [name for name, flag in ADDON_FLAGS.items() if config.get(flag)]
 
 
+def resolve_wardflow_root(
+    env: dict[str, str] | None = None,
+    repo_root: Path | None = None,
+    home: Path | None = None,
+) -> Path | None:
+    """Resolve the WardFlow repository root.
+
+    Order:
+    (a) WARDFLOW_ROOT env var when set (if set but missing on disk, raises RuntimeError
+        naming the variable and path);
+    (b) a sibling checkout ``../wardflow`` next to the HLS repo root;
+    (c) the legacy developer path ``~/git/.worktrees/wardflow-jb-dev``.
+    Returns None when nothing exists.
+    """
+    environ = os.environ if env is None else env
+    root = ROOT if repo_root is None else repo_root
+    home_dir = Path.home() if home is None else home
+
+    if "WARDFLOW_ROOT" in environ:
+        raw = environ["WARDFLOW_ROOT"]
+        raw_str = "" if raw is None else str(raw).strip()
+        if not raw_str:
+            raise RuntimeError("WARDFLOW_ROOT environment variable is set to an empty path")
+        target = Path(raw_str).expanduser()
+        if not target.exists():
+            raise RuntimeError(
+                f"WARDFLOW_ROOT environment variable is set to '{raw_str}', but that path does not exist on disk"
+            )
+        return target
+
+    sibling = root.parent / "wardflow"
+    if sibling.is_dir():
+        return sibling
+    if root.parent.name == ".worktrees":
+        parent_sibling = root.parent.parent / "wardflow"
+        if parent_sibling.is_dir():
+            return parent_sibling
+
+    legacy = home_dir / "git/.worktrees/wardflow-jb-dev"
+    if legacy.is_dir():
+        return legacy
+
+    return None
+
 def rayfin_log_dir(env: dict) -> Path:
     """Return the Rayfin CLI diagnostic log directory that ``env`` selects."""
     config_dir = env.get("RAYFIN_CONFIG_DIR") or str(Path(env.get("HOME") or Path.home()) / ".rayfin")
@@ -874,11 +918,13 @@ class AddonRunner:
                     root,
                     env,
                 )
+        dbx_warnings = ((self.deployment.get("customStatus") or {}).get("addons") or {}).get("databricks", {}).get("warnings") or []
         return {
             "workspaceUrl": variables["DATABRICKS_HOST"],
             "fhirExportUrl": variables["FHIR_EXPORT_URL"],
             **({"onelakeExternalLocationUrl": onelake_url} if onelake_url else {}),
             **({"orphanWorkspaces": list(dict.fromkeys(orphan_workspaces))} if orphan_workspaces else {}),
+            **({"warnings": list(dbx_warnings)} if dbx_warnings else {}),
         }
 
     async def ensure_onelake_databricks_storage(self, cfg, access_connector_id):
@@ -941,8 +987,31 @@ class AddonRunner:
                                               ["databricks", "users", "list", "--filter", f'userName eq "{escaped}"', "-o", "json"],
                                               root, env, capture=True) or "[]")
         if found:
+            if getattr(self, "phase", None) is not None and hasattr(self, "substep") and callable(self.substep):
+                self.substep("Check Databricks alert recipient", "succeeded")
             return email
-        self.log(f"{email} is not a Databricks workspace user, so the Databricks clinical alert is deployed paused with no recipient.", "warning")
+        msg = (
+            f"{email} is not a Databricks workspace user (address must be a workspace user); "
+            "Databricks clinical alert stays PAUSED without email."
+        )
+        if hasattr(self, "log") and callable(self.log):
+            self.log(msg, "warn")
+        if getattr(self, "phase", None) is not None:
+            self.phase.setdefault("warnings", []).append(msg)
+            if hasattr(self, "substep") and callable(self.substep):
+                self.substep("Check Databricks alert recipient", "warning", msg)
+        elif hasattr(self, "substep") and callable(self.substep):
+            try:
+                self.substep("Check Databricks alert recipient", "warning", msg)
+            except Exception:
+                pass
+        if hasattr(self, "deployment") and isinstance(self.deployment, dict):
+            self.deployment.setdefault("customStatus", {}).setdefault("addons", {}).setdefault("databricks", {}).setdefault("warnings", []).append(msg)
+            if hasattr(self, "persist") and callable(self.persist):
+                try:
+                    self.persist()
+                except Exception:
+                    pass
         return ""
 
     async def ensure_admin_group(self, env, root, object_id, name):
@@ -1086,17 +1155,22 @@ class AddonRunner:
         existing_res = dict(((self.deployment.get("customStatus") or {}).get("addons") or {}).get("rayfin", {}).get("resources") or {})
         rayfin_apps = ("rayfin-health-command-center", "rayfin-clinical-triage-app", "rayfin-imaging", "rayfin-wardflow-persona-app")
         result.update({k: v for k, v in existing_res.items() if k in rayfin_apps and v})
-        wardflow_root = Path(os.environ.get("WARDFLOW_ROOT", str(Path.home() / "git/.worktrees/wardflow-jb-dev")))
+        wardflow_root = resolve_wardflow_root()
         for app in rayfin_apps:
             if result.get(app):
                 self.log(f"{app}: reusing existing deployment {result[app]}", "info")
                 continue
-            app_source = ROOT / app if (ROOT / app).is_dir() else (wardflow_root / app)
-            if not app_source.is_dir():
+            if (ROOT / app).is_dir():
+                app_source = ROOT / app
+            elif wardflow_root is not None and (wardflow_root / app).is_dir():
+                app_source = wardflow_root / app
+            else:
                 if app == "rayfin-wardflow-persona-app":
-                    self.log(f"{app}: source not present at {app_source}; skipping optional WardFlow persona app", "info")
+                    missing = f"source not present at {wardflow_root / app}" if wardflow_root is not None else "WardFlow repository not found"
+                    self.log(f"{app}: {missing}; skipping optional WardFlow persona app", "warn")
                     continue
-                raise RuntimeError(f"{app}: source directory not found at {app_source}")
+                missing_source = (wardflow_root / app) if wardflow_root is not None else (ROOT / app)
+                raise RuntimeError(f"{app}: source directory not found at {missing_source}")
             root = self.working_copy(app_source, app)
             if app == "rayfin-imaging" and (ROOT / app / "pipeline").is_dir():
                 shutil.copytree(ROOT / app / "pipeline", root / "pipeline", dirs_exist_ok=True)
@@ -1416,10 +1490,18 @@ class AddonRunner:
                     self.log("rayfin-imaging: alert stopwatch skipped: no alert_email configured", "info")
     async def cardiology(self, fresh_export=False):
         cfg = self.config
-        wardflow = Path(os.environ.get("WARDFLOW_ROOT", str(Path.home() / "git/.worktrees/wardflow-jb-dev")))
+        wardflow = resolve_wardflow_root()
+        if wardflow is None:
+            raise RuntimeError(
+                "WARDFLOW_ROOT is not set and no WardFlow checkout was found (checked sibling '../wardflow' and "
+                "'~/git/.worktrees/wardflow-jb-dev'); cardiology add-on requires WARDFLOW_ROOT containing "
+                "caldova-cardio/hds-backend"
+            )
         backend = wardflow / "caldova-cardio/hds-backend"
         if not backend.is_dir():
-            raise RuntimeError("WARDFLOW_ROOT must contain the pinned jb-dev caldova-cardio/hds-backend")
+            raise RuntimeError(
+                f"WARDFLOW_ROOT ({wardflow}) must contain the pinned jb-dev caldova-cardio/hds-backend"
+            )
         await asyncio.to_thread(ensure_providers_registered, cfg, CARDIOLOGY_PROVIDERS, True, 300)
         await self.ensure_eventstream_running("MasimoTelemetryStream")
         gold, sql = await self.gold()
