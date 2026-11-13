@@ -24,8 +24,10 @@ _MISSING = object()
 class LocalServerHealthTests(unittest.TestCase):
     def setUp(self) -> None:
         self._orchestrator_dir = str(Path(__file__).resolve().parents[1])
+        self._inserted_path = False
         if self._orchestrator_dir not in sys.path:
             sys.path.insert(0, self._orchestrator_dir)
+            self._inserted_path = True
         self._saved_modules = {
             name: sys.modules.get(name, _MISSING)
             for name in ("local_server", "shared.database")
@@ -55,7 +57,7 @@ class LocalServerHealthTests(unittest.TestCase):
                     delattr(shared_pkg, "database")
             else:
                 setattr(shared_pkg, "database", self._saved_shared_database_attr)
-        if self._orchestrator_dir in sys.path:
+        if self._inserted_path and self._orchestrator_dir in sys.path:
             sys.path.remove(self._orchestrator_dir)
 
     def _fake_database_module(self) -> types.ModuleType:
@@ -809,6 +811,61 @@ class LocalServerHealthTests(unittest.TestCase):
                 self.assertTrue(blocking(recovered + ["[2026-11-10 01:10:35Z][ERROR]    Clinical pipeline Failed"]))
                 self.assertTrue(blocking(recovered + ["ERROR: (AuthorizationFailed) az role assignment create failed"]))
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX-only process group test")
+    def test_posix_cancel_terminates_process_group_including_grandchild(self) -> None:
+        import subprocess
+        import time
 
+        instance_id = "test-cancel-posix-group"
+        self.local_server.deployments[instance_id] = {
+            "runtimeStatus": "Running",
+            "customStatus": {"status": "running"},
+            "createdTime": "2026-11-13T00:00:00+00:00",
+        }
+        proc = subprocess.Popen(
+            ["sh", "-c", "sleep 60 & wait"],
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        pgid = proc.pid
+        self.local_server.active_processes[instance_id] = proc.pid
+        time.sleep(0.2)
+
+        ps_before = subprocess.run(
+            ["ps", "-o", "pid,command", "-g", str(pgid)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("sleep", ps_before.stdout)
+
+        asyncio.run(self.local_server.cancel(instance_id))
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            ps_check = subprocess.run(
+                ["ps", "-o", "pid,stat,command", "-g", str(pgid)],
+                capture_output=True,
+                text=True,
+            )
+            active_lines = [
+                line for line in ps_check.stdout.strip().splitlines()[1:]
+                if len(line.split()) > 1 and "Z" not in line.split()[1]
+            ]
+            if not active_lines:
+                break
+            time.sleep(0.05)
+
+        proc.poll()
+        ps_after = subprocess.run(
+            ["ps", "-o", "pid,command", "-g", str(pgid)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotIn("sleep", ps_after.stdout)
+        self.assertNotIn(str(proc.pid), ps_after.stdout)
+        self.assertEqual(
+            self.local_server.deployments[instance_id]["runtimeStatus"],
+            "Terminated",
+        )
 if __name__ == "__main__":
     unittest.main()
