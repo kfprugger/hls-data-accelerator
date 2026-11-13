@@ -165,27 +165,47 @@ foreach ($sw in $switchSets) {
     }
 }
 
-# 4. Eval harness arguments (AST validation)
-$evalAssignments = $daAst.FindAll({
+# 4. Eval harness arguments (AST validation): each flag must carry the intended variable
+$evalAssignments = @($daAst.FindAll({
     $n = $args[0]
     $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
     $n.Left -and
     $n.Left.Extent.Text.Trim() -eq '$evalArgs'
-}, $true)
+}, $true))
 
-if (-not $evalAssignments -or $evalAssignments.Count -eq 0) {
+if ($evalAssignments.Count -eq 0) {
     throw "Deploy-All.ps1 does not assign `$evalArgs in AST"
 }
 
-$evalArgsText = ($evalAssignments | ForEach-Object { $_.Extent.Text }) -join "`n"
-if ($evalArgsText -notmatch '--expected-device-associations') {
-    throw "Deploy-All.ps1 `$evalArgs AST does not contain --expected-device-associations"
+$evalFlagBindings = @{}
+foreach ($assignment in $evalAssignments) {
+    foreach ($literal in $assignment.FindAll({ $args[0] -is [System.Management.Automation.Language.ArrayLiteralAst] }, $true)) {
+        $elements = @($literal.Elements)
+        for ($i = 0; $i -lt $elements.Count - 1; $i++) {
+            $flag = $elements[$i]
+            if ($flag -isnot [System.Management.Automation.Language.StringConstantExpressionAst] -or -not $flag.Value.StartsWith('--')) { continue }
+            $value = $elements[$i + 1]
+            if ($value -is [System.Management.Automation.Language.ConvertExpressionAst]) { $value = $value.Child }
+            $evalFlagBindings[$flag.Value] = if ($value -is [System.Management.Automation.Language.VariableExpressionAst]) {
+                '$' + $value.VariablePath.UserPath
+            } else {
+                $value.Extent.Text
+            }
+        }
+    }
 }
-if ($evalArgsText -notmatch '--resource-group') {
-    throw "Deploy-All.ps1 `$evalArgs AST does not contain --resource-group"
+
+$expectedEvalBindings = [ordered]@{
+    '--workspace'                    = '$FabricWorkspaceName'
+    '--expected-device-associations' = '$expectedDeviceAssociations'
+    '--resource-group'               = '$ResourceGroupName'
+    '--subscription'                 = '$ExpectedSubscriptionId'
 }
-if ($evalArgsText -notmatch '--subscription') {
-    throw "Deploy-All.ps1 `$evalArgs AST does not contain --subscription"
+foreach ($flagName in $expectedEvalBindings.Keys) {
+    $bound = $evalFlagBindings[$flagName]
+    if ($bound -ne $expectedEvalBindings[$flagName]) {
+        throw "Deploy-All.ps1 `$evalArgs binds $flagName to '$bound', expected $($expectedEvalBindings[$flagName])"
+    }
 }
 
 # 5. Expected device associations count resolution logic (AST validation)
@@ -193,7 +213,7 @@ $expectedCountAssign = $daAst.Find({
     $n = $args[0]
     $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
     $n.Left -and
-    $n.Left.Extent.Text.Trim() -in @('$expectedDeviceAssociations', '$effectiveDeviceCount') -and
+    $n.Left.Extent.Text.Trim() -eq '$expectedDeviceAssociations' -and
     $n.Extent.StartLineNumber -lt 500
 }, $true)
 

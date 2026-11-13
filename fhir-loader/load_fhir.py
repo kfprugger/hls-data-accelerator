@@ -169,6 +169,7 @@ class FHIRClient:
         )
         response.raise_for_status()
         result = response.json()
+        return result.get('entry', [])
     
     def get_count(self, resource_type: str) -> int:
         """Get count of resources"""

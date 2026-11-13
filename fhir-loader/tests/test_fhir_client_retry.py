@@ -153,6 +153,34 @@ class FhirClientRetryTests(unittest.TestCase):
         with StubFhirHandler.lock:
             self.assertEqual(len(StubFhirHandler.received_requests), 1)
 
+    def test_search_returns_entries_and_feeds_location_cache(self):
+        """search() returns Bundle entries; fetch_existing_locations maps them for reuse."""
+        bundle = {
+            "resourceType": "Bundle",
+            "entry": [
+                {"resource": {
+                    "resourceType": "Location",
+                    "id": "existing-loc-1",
+                    "identifier": [{"system": "https://github.com/synthetichealth/synthea", "value": "loc-001"}],
+                }},
+                {"resource": {"resourceType": "Location", "identifier": [{"system": "s", "value": "no-id"}]}},
+            ],
+        }
+        with StubFhirHandler.lock:
+            StubFhirHandler.responses_queue = [(200, bundle), (200, bundle)]
+
+        self.assertEqual(self.client.search("Location"), bundle["entry"])
+        self.assertEqual(
+            load_fhir.fetch_existing_locations(self.client),
+            {"Location?identifier=https://github.com/synthetichealth/synthea|loc-001": "Location/existing-loc-1"},
+        )
+
+    def test_search_returns_empty_list_for_bundle_without_entries(self):
+        with StubFhirHandler.lock:
+            StubFhirHandler.responses_queue = [(200, {"resourceType": "Bundle", "total": 0})]
+
+        self.assertEqual(self.client.search("Location"), [])
+
     def test_main_readiness_loop_retries_on_http_403(self):
         """R-2: main() readiness loop retries on 403 instead of passing/breaking on attempt 0."""
         with StubFhirHandler.lock:
