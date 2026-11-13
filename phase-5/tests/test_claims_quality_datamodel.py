@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import MagicMock, patch
 
 PHASE5_DIR = Path(__file__).resolve().parents[1]
 TMDL_DIR = PHASE5_DIR / "cms-quality-report/Population Health & Quality Dashboard.SemanticModel/definition"
@@ -151,9 +153,187 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
 
         # Check Python materializer schema registration
         self.assertIn("dim_patient", self.mcq.TABLES)
-        self.assertIn("dim_patient", self.mcq.ALLOW_EMPTY_TABLES)
+        self.assertNotIn("dim_patient", self.mcq.ALLOW_EMPTY_TABLES)
         self.assertIn("dim_patient", self.mcq.EXPECTED_TABLE_SCHEMAS)
 
 
+    def _build_pipeline_mocks(self, saved_tables):
+        class ColumnMock:
+            def __getattr__(self, name): return lambda *a, **k: ColumnMock()
+            def __ge__(self, o): return ColumnMock()
+            def __le__(self, o): return ColumnMock()
+            def __gt__(self, o): return ColumnMock()
+            def __lt__(self, o): return ColumnMock()
+            def __eq__(self, o): return ColumnMock()
+            def __ne__(self, o): return ColumnMock()
+            def __and__(self, o): return ColumnMock()
+            def __rand__(self, o): return ColumnMock()
+            def __or__(self, o): return ColumnMock()
+            def __ror__(self, o): return ColumnMock()
+            def __invert__(self): return ColumnMock()
+            def __add__(self, o): return ColumnMock()
+            def __radd__(self, o): return ColumnMock()
+            def __sub__(self, o): return ColumnMock()
+            def __rsub__(self, o): return ColumnMock()
+            def __mul__(self, o): return ColumnMock()
+            def __rmul__(self, o): return ColumnMock()
+            def __truediv__(self, o): return ColumnMock()
+            def __rtruediv__(self, o): return ColumnMock()
+            def __getitem__(self, item): return ColumnMock()
+
+        class RowMock(dict):
+            def __init__(self, d=None, **kwargs):
+                super().__init__(d or {})
+                self.update(kwargs)
+            def __getattr__(self, key):
+                return self.get(key, 0.5)
+            def __getitem__(self, key):
+                if isinstance(key, int):
+                    return 0.5
+                return super().get(key, 0.5)
+
+        class WriterMock:
+            def __init__(self, parent_df):
+                self.parent_df = parent_df
+                self._mode = None
+                self._options = {}
+            def format(self, fmt): return self
+            def mode(self, m):
+                self._mode = m
+                return self
+            def option(self, k, v):
+                self._options[k] = v
+                return self
+            def saveAsTable(self, table_name):
+                saved_tables[table_name] = {
+                    "mode": self._mode,
+                    "options": dict(self._options),
+                    "rows": getattr(self.parent_df, "rows", None)
+                }
+
+        class DFMock:
+            columns = ["patient_id", "patient_ref", "claim_id", "icd_code"]
+            def __init__(self, rows=None):
+                if rows is not None and not isinstance(rows, list):
+                    self.rows = [RowMock({"readmitted_30d": 1, "patient_id": "pt-01", 0: 0.5})]
+                elif rows is not None:
+                    self.rows = rows
+                else:
+                    self.rows = [RowMock({"patient_id": "pt-01", "total_paid": 10.0}), RowMock({"patient_id": "pt-02", "total_paid": 20.0})]
+                self.write = WriterMock(self)
+            def select(self, *a, **k): return self
+            def filter(self, *a, **k): return self
+            def where(self, *a, **k): return self
+            def withColumn(self, *a, **k): return self
+            def join(self, *a, **k): return self
+            def crossJoin(self, *a, **k): return self
+            def groupBy(self, *a, **k): return self
+            def agg(self, *a, **k): return self
+            def distinct(self): return self
+            def dropDuplicates(self, *a, **k): return self
+            def drop(self, *a, **k): return self
+            def fillna(self, *a, **k): return self
+            def count(self): return len(self.rows) if self.rows is not None else 5
+            def collect(self): return self.rows or []
+            def __getitem__(self, item): return ColumnMock()
+            def alias(self, *a, **k): return self
+            def union(self, *a, **k): return self
+            def unionByName(self, *a, **k): return self
+            def orderBy(self, *a, **k): return self
+            def limit(self, *a, **k): return self
+            def approxQuantile(self, *a, **k): return [100.0]
+
+        mock_spark = MagicMock()
+        pyspark_sql = MagicMock()
+        pyspark_sql.SparkSession.builder.getOrCreate.return_value = mock_spark
+        mock_spark.read.format.return_value.load.side_effect = lambda *a, **k: DFMock()
+        mock_spark.read.format.return_value.table.side_effect = lambda *a, **k: DFMock()
+        mock_spark.createDataFrame.side_effect = lambda rows, schema=None: DFMock(rows)
+
+        mock_notebookutils = MagicMock()
+        mock_notebookutils.fabric.resolve_workspace_id.return_value = "ws-test-123"
+        mock_notebookutils.credentials.getToken.return_value = "token-123"
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "value": [
+                {"displayName": "healthcare1_msft_silver", "id": "silver-id"},
+                {"displayName": "healthcare1_reporting_gold", "id": "gold-id"}
+            ]
+        }
+
+        mock_y = MagicMock()
+        mock_y.mean.return_value = 0.1
+        mock_y.__len__.return_value = 10
+
+        class MockSeries:
+            def __eq__(self, other): return self
+            def sum(self): return 2
+            def mean(self): return 0.1
+            def __len__(self): return 10
+            values = mock_y
+            def apply(self, fn): return self
+            def clip(self, *a, **k): return self
+            def __add__(self, o): return self
+            def __radd__(self, o): return self
+            def __mul__(self, o): return self
+            def __rmul__(self, o): return self
+
+        class MockPandasDF(dict):
+            def __len__(self): return 12
+            def __getitem__(self, item):
+                return MockSeries()
+
+        DFMock.toPandas = lambda self: MockPandasDF()
+
+        class SparkFunctions:
+            def __getattr__(self, name): return lambda *a, **k: ColumnMock()
+
+        modules_patch = {
+            "pyspark": MagicMock(),
+            "pyspark.sql": pyspark_sql,
+            "pyspark.sql.types": MagicMock(),
+            "pyspark.sql.readwriter": MagicMock(),
+            "pyspark.sql.functions": SparkFunctions(),
+            "sklearn": MagicMock(),
+            "sklearn.linear_model": MagicMock(),
+            "sklearn.model_selection": MagicMock(),
+            "sklearn.metrics": MagicMock(),
+            "numpy": MagicMock(),
+            "notebookutils": mock_notebookutils,
+        }
+        return modules_patch, mock_resp
+
+    def test_run_pipeline_writes_dim_patient(self):
+        """R-1: run_pipeline writes dim_patient with overwrite + overwriteSchema from patient-level tables."""
+        saved_tables = {}
+        modules_patch, mock_resp = self._build_pipeline_mocks(saved_tables)
+
+        with patch.dict(sys.modules, modules_patch), patch("requests.get", return_value=mock_resp):
+            mod = _load_materialize_module()
+            mod.F = modules_patch["pyspark.sql.functions"]
+            with patch.object(mod, "build_dim_patient_rows", wraps=mod.build_dim_patient_rows) as spy_build:
+                mod.run_pipeline()
+                spy_build.assert_called_once()
+
+        dim_patient_save = saved_tables.get("healthcare1_reporting_gold.dim_patient")
+        self.assertIsNotNone(dim_patient_save, "dim_patient was not saved in run_pipeline()")
+        self.assertEqual(dim_patient_save["mode"], "overwrite")
+        self.assertEqual(dim_patient_save["options"].get("overwriteSchema"), "true")
+        self.assertEqual(dim_patient_save["rows"], [("pt-01",), ("pt-02",)])
+
+    def test_run_pipeline_fails_when_fact_tables_have_rows_and_dim_patient_empty(self):
+        """R-1: run_pipeline raises RuntimeError when fact tables have rows but dim_patient is empty."""
+        saved_tables = {}
+        modules_patch, mock_resp = self._build_pipeline_mocks(saved_tables)
+
+        with patch.dict(sys.modules, modules_patch), patch("requests.get", return_value=mock_resp):
+            mod = _load_materialize_module()
+            mod.F = modules_patch["pyspark.sql.functions"]
+            with patch.object(mod, "build_dim_patient_rows", return_value=[]):
+                with self.assertRaises(RuntimeError) as ctx:
+                    mod.run_pipeline()
+                self.assertIn("dim_patient is empty despite non-empty patient-level fact tables", str(ctx.exception))
 if __name__ == "__main__":
     unittest.main()

@@ -149,8 +149,7 @@ $normalizedTags["SecurityControl"] = "Ignore"
 $Tags = $normalizedTags
 $requestedSummaryTitle = if ($Phase7) { "PHASE 7 DEPLOYMENT SUMMARY" } elseif ($Phase5) { "PHASE 5 DEPLOYMENT SUMMARY" } elseif ($Phase4) { "PHASE 4 DEPLOYMENT SUMMARY" } elseif ($Phase3) { "PHASE 3 DEPLOYMENT SUMMARY" } elseif ($Phase2) { "PHASE 2 DEPLOYMENT SUMMARY" } else { "FULL DEPLOYMENT SUMMARY" }
 $requestedSummaryPhase = if ($Phase7) { "Phase7" } elseif ($Phase5) { "Phase5" } elseif ($Phase4) { "Phase4" } elseif ($Phase3) { "Phase3" } elseif ($Phase2) { "Phase2" } else { "Phase1+2+3+4+5+6+7" }
-$effectiveDeviceCount = if ($DeviceCount -gt 0) { $DeviceCount } elseif ($SeedTcgaCohort) { 115 } else { 100 }
-
+$expectedDeviceAssociations = if ($SeedTcgaCohort) { 115 } else { 100 }
 # Prevent interactive `az` extension-install prompts from hanging the orchestrator.
 # The orchestrator launches pwsh with -NonInteractive; any extension prompt would hang forever.
 # See #fix-2.
@@ -4210,7 +4209,7 @@ if ($RunEval -and -not $Teardown) {
                 $evalScript,
                 "--workspace", $FabricWorkspaceName,
                 "--json-out", $evalJson,
-                "--expected-device-associations", [string]$effectiveDeviceCount
+                "--expected-device-associations", [string]$expectedDeviceAssociations
             )
             if ($ResourceGroupName) {
                 $evalArgs += @("--resource-group", $ResourceGroupName)

@@ -165,25 +165,73 @@ foreach ($sw in $switchSets) {
     }
 }
 
-# 4. Eval harness arguments
-$daContent = [System.IO.File]::ReadAllText($deployAllPath)
-if ($daContent -notmatch '--expected-device-associations') {
-    throw "Deploy-All.ps1 does not pass --expected-device-associations to eval harness"
-}
-if ($daContent -notmatch '--resource-group') {
-    throw "Deploy-All.ps1 does not pass --resource-group to eval harness"
-}
-if ($daContent -notmatch '--subscription') {
-    throw "Deploy-All.ps1 does not pass --subscription to eval harness"
+# 4. Eval harness arguments (AST validation)
+$evalAssignments = $daAst.FindAll({
+    $n = $args[0]
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -and
+    $n.Left.Extent.Text.Trim() -eq '$evalArgs'
+}, $true)
+
+if (-not $evalAssignments -or $evalAssignments.Count -eq 0) {
+    throw "Deploy-All.ps1 does not assign `$evalArgs in AST"
 }
 
-# 5. Effective device count resolution logic
-function Resolve-EffectiveDeviceCount([int]$devCount, [bool]$tcga) {
-    if ($devCount -gt 0) { $devCount } elseif ($tcga) { 115 } else { 100 }
+$evalArgsText = ($evalAssignments | ForEach-Object { $_.Extent.Text }) -join "`n"
+if ($evalArgsText -notmatch '--expected-device-associations') {
+    throw "Deploy-All.ps1 `$evalArgs AST does not contain --expected-device-associations"
 }
-if ((Resolve-EffectiveDeviceCount 0 $false) -ne 100) { throw "Default device count must be 100" }
-if ((Resolve-EffectiveDeviceCount 0 $true) -ne 115) { throw "TCGA device count must be 115" }
-if ((Resolve-EffectiveDeviceCount 42 $false) -ne 42) { throw "Explicit device count must be 42" }
-if ((Resolve-EffectiveDeviceCount 42 $true) -ne 42) { throw "Explicit device count must take precedence over TCGA" }
+if ($evalArgsText -notmatch '--resource-group') {
+    throw "Deploy-All.ps1 `$evalArgs AST does not contain --resource-group"
+}
+if ($evalArgsText -notmatch '--subscription') {
+    throw "Deploy-All.ps1 `$evalArgs AST does not contain --subscription"
+}
 
+# 5. Expected device associations count resolution logic (AST validation)
+$expectedCountAssign = $daAst.Find({
+    $n = $args[0]
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -and
+    $n.Left.Extent.Text.Trim() -in @('$expectedDeviceAssociations', '$effectiveDeviceCount') -and
+    $n.Extent.StartLineNumber -lt 500
+}, $true)
+
+if (-not $expectedCountAssign) {
+    throw "Expected device associations assignment not found in Deploy-All.ps1 header AST"
+}
+
+$expectedCountExpr = $expectedCountAssign.Right.Extent.Text.Trim()
+$expectedCountSb = [ScriptBlock]::Create($expectedCountExpr)
+
+# Test the actual expression from Deploy-All.ps1 AST across scenarios
+$SeedTcgaCohort = $false
+$DeviceCount = 0
+$resDefault = $expectedCountSb.InvokeReturnAsIs()
+if ($resDefault -ne 100) {
+    throw "Default expected device associations count from AST must be 100, got $resDefault"
+}
+
+$SeedTcgaCohort = $true
+$DeviceCount = 0
+$resTcga = $expectedCountSb.InvokeReturnAsIs()
+if ($resTcga -ne 115) {
+    throw "TCGA expected device associations count from AST must be 115, got $resTcga"
+}
+
+# The expected device associations count must equal what the loader seeds (100 or 115),
+# and must NOT derive from the emulator-only -DeviceCount argument (R-3)
+$SeedTcgaCohort = $false
+$DeviceCount = 42
+$resWithDevCount = $expectedCountSb.InvokeReturnAsIs()
+if ($resWithDevCount -ne 100) {
+    throw "Expected device associations count from AST must remain 100 even with -DeviceCount set, got $resWithDevCount"
+}
+
+$SeedTcgaCohort = $true
+$DeviceCount = 42
+$resTcgaWithDevCount = $expectedCountSb.InvokeReturnAsIs()
+if ($resTcgaWithDevCount -ne 115) {
+    throw "TCGA expected device associations count from AST must remain 115 even with -DeviceCount set, got $resTcgaWithDevCount"
+}
 Write-Output "Deploy-All.ps1 AST, phase switches, and device-count argument tests passed."

@@ -4,6 +4,7 @@ import builtins
 import json
 import threading
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -28,6 +29,7 @@ def fake_open(path, *args, **kwargs):
 builtins.open = fake_open
 try:
     import requests
+    import load_fhir
     from load_fhir import FHIRClient
 finally:
     builtins.open = original_open
@@ -122,6 +124,57 @@ class FhirClientRetryTests(unittest.TestCase):
         with StubFhirHandler.lock:
             self.assertEqual(len(StubFhirHandler.received_requests), 1)
 
+
+    def test_get_count_raises_on_http_403(self):
+        """R-2: FHIRClient.get_count raises HTTPError on 403 response."""
+        with StubFhirHandler.lock:
+            StubFhirHandler.responses_queue = [
+                (403, {"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "forbidden"}]}),
+            ]
+
+        with self.assertRaises(requests.exceptions.HTTPError) as ctx:
+            self.client.get_count("Patient")
+
+        self.assertEqual(ctx.exception.response.status_code, 403)
+        with StubFhirHandler.lock:
+            self.assertEqual(len(StubFhirHandler.received_requests), 1)
+
+    def test_search_raises_on_http_403(self):
+        """R-2: FHIRClient.search raises HTTPError on 403 response."""
+        with StubFhirHandler.lock:
+            StubFhirHandler.responses_queue = [
+                (403, {"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "forbidden"}]}),
+            ]
+
+        with self.assertRaises(requests.exceptions.HTTPError) as ctx:
+            self.client.search("Location")
+
+        self.assertEqual(ctx.exception.response.status_code, 403)
+        with StubFhirHandler.lock:
+            self.assertEqual(len(StubFhirHandler.received_requests), 1)
+
+    def test_main_readiness_loop_retries_on_http_403(self):
+        """R-2: main() readiness loop retries on 403 instead of passing/breaking on attempt 0."""
+        with StubFhirHandler.lock:
+            StubFhirHandler.responses_queue = [
+                (403, {"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "forbidden"}]}),
+                (403, {"resourceType": "OperationOutcome", "issue": [{"severity": "error", "code": "forbidden"}]}),
+                (200, {"total": 42}),
+            ]
+
+        with patch.object(load_fhir, "FHIR_SERVICE_URL", self.base_url), \
+             patch.object(FHIRClient, "_get_token", return_value="fake-token"), \
+             patch("load_fhir.time.sleep") as mock_sleep, \
+             patch("load_fhir.load_canonical_manifest", side_effect=RuntimeError("stop_after_readiness")):
+            try:
+                load_fhir.main()
+            except RuntimeError as exc:
+                self.assertEqual(str(exc), "stop_after_readiness")
+
+            self.assertEqual(mock_sleep.call_count, 2)
+            mock_sleep.assert_called_with(10)
+            with StubFhirHandler.lock:
+                self.assertEqual(len(StubFhirHandler.received_requests), 3)
 
 if __name__ == "__main__":
     unittest.main()
