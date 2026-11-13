@@ -4,13 +4,14 @@ The hosted deployer runs the same FastAPI backend, React UI and deployment scrip
 
 ## Access
 
-The reference deployment at **https://hls.jbatl.dev** admits **Microsoft employees** (`microsoft.com` accounts authenticated in the Microsoft Entra tenant `72f988bf-86f1-41af-91ab-2d7cd011db47`) only for now, plus three specific operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, and `jbrakefield@microsoft.com`).
+Admission to any hosted deployment evaluates the gateway's boolean access rule (`hosted/gateway/policy.py:104-105`): a user is admitted iff `((tid, oid) in HLS_ALLOWED_USERS or (tid, email) in HLS_ALLOWED_USERS or tid in HLS_ALLOWED_TENANTS)`. Because `tid` is the user's home tenant, B2B guest accounts are not admitted by a tenant entry.
 
-Anyone who deploys their own orchestrator from this repository approves their own domains or users:
-- **Whole-tenant approval via `-AllowedDomains <domain>`**: Resolves each domain at deploy time through Microsoft OpenID discovery (`https://login.microsoftonline.com/<domain>/v2.0/.well-known/openid-configuration`) and admits all accounts authenticated within that Entra tenant. Consumer Microsoft-account tenants (`9188040d-6c67-4c5b-b112-36a304b66dad` and `f8cdef31-a31e-4b4a-93e4-5f571e91255a`) are refused by design. The gateway itself maintains only tenant GUID and user allowlists; it evaluates no runtime domain rules.
+The reference deployment at **https://hls.jbatl.dev** admits **Microsoft employees** (`microsoft.com` accounts authenticated in the Microsoft Entra tenant `72f988bf-86f1-41af-91ab-2d7cd011db47`) only for now, plus three specific operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, and `jbrakefield@microsoft.com` via `HLS_ALLOWED_USERS`).
+
+Anyone who deploys their own orchestrator from this repository approves their own domains, tenants, or users:
+- **Whole-tenant approval via `-AllowedDomains <domain>` or `-AllowedTenants <tenantId>`**: `-AllowedDomains` resolves each domain at deploy time through Microsoft OpenID discovery (`https://login.microsoftonline.com/<domain>/v2.0/.well-known/openid-configuration`) and admits all accounts authenticated within that Entra tenant. Consumer Microsoft-account tenants (`9188040d-6c67-4c5b-b112-36a304b66dad` and `f8cdef31-a31e-4b4a-93e4-5f571e91255a`) are refused by design. The gateway itself maintains only tenant GUID and user allowlists; it evaluates no runtime domain rules.
 - **Individual user approval via `-AllowedUsers <tenantId:email>` or `<tenantId:oid>`**: Grants access only to specific users within specific tenants. Matching is case-insensitive on email and strict on tenant ID.
 - **Fork default**: Forked deployments receive **no default allowlist**. A fresh deployment without an existing gateway refuses to deploy unless at least one allowed user, tenant, or domain is explicitly provided.
-
 ## Self-hosting your own orchestrator
 
 ### Prerequisites

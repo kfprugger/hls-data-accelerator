@@ -1,7 +1,7 @@
 # HLS Data Accelerator Component Specification
 
 Status: Draft · Date: 2026-11-13
-Repo roots: `/Users/joey/git/.worktrees/hls-spec-public`
+Repo roots: `.` (this repository)
 
 ## Problem
 
@@ -15,6 +15,12 @@ Existing reference architectures suffer from several critical shortcomings:
 
 This specification defines the complete, verified component architecture of the HLS Data Accelerator as unified by the November 2026 review. Success is measured by fail-closed preflight checks, zero swallowed pipeline errors, end-to-end API verification of rendered surfaces, robust multi-tenant hosted execution, and deterministic, ownership-pinned resource teardown.
 
+| Shortcoming / Failure Mode | Addressing Components | Verification Command / Check |
+|---|---|---|
+| **1. Scattered Control Planes** | Component 1 (`Deploy-All.ps1`), Component 2 (`Preflight-Check.ps1`), Component 10 (`orchestrator/local_server.py`), Component 11 (`orchestrator-ui/`), Component 12 (`hosted/`) | `pwsh -NoProfile -File ./setup-prereqs.ps1 -CheckOnly`<br>`PYTHONPATH=orchestrator python3 -m unittest discover -s orchestrator/tests -p "test_local_server_*.py"` |
+| **2. Fragile Data Seams** | Component 3 (`fhir-loader`, `synthea`), Component 4 (`dicom-loader`, `hds-source`), Component 5 (Fabric IQ Ontology v2 TMDL), Component 7 (CMS Quality Measures), Component 8 (Payer RTI) | `python3 -m unittest discover -s fhir-loader/tests`<br>`python3 -m unittest discover -s synthea/tests`<br>`python3 -m unittest discover -s dicom-loader/tests`<br>`python3 -m unittest phase-2/tests/test_seed_cma_sdoh.py`<br>`python3 -m unittest orchestrator/tests/test_ontology_v2.py`<br>`python3 -m unittest orchestrator/tests/test_cma_model.py` |
+| **3. Weak Operational Verification** | Component 6 (`eval/deployment_eval_harness.py`), Component 9 (`scripts/trigger_spo2_alert.py`), Component 15 (Milestone Tickets) | `python3 -m unittest eval/test_deployment_eval_harness.py`<br>`python3 -m unittest orchestrator/tests/test_alert_stopwatch.py`<br>`python3 -m unittest orchestrator/tests/test_data_agent_qa.py`<br>`python3 -m unittest azure-databricks/implementation/tests/test_onelake_interop_proof.py` |
+| **4. Coarse-Grained Teardown** | Component 14 (`Teardown-All.ps1`, `orchestrator/shared/full_teardown.py`) | `pwsh -NoProfile -File ./Teardown-All.ps1 -Plan`<br>`PYTHONPATH=orchestrator python3 -m unittest orchestrator/tests/test_full_teardown.py` |
 ---
 
 ## Goals / Non-goals
@@ -41,18 +47,17 @@ This specification defines the complete, verified component architecture of the 
 ### Journey 1: Full Automated Healthcare Estate Deployment
 - **Given** an authorized operator with Contributor and User Access Administrator roles on an Azure subscription, an active Microsoft Fabric F-SKU capacity (F2 or higher), and an Entra ID admin security group.
 - **When** the operator runs `pwsh -NoProfile -File ./Deploy-All.ps1 -FabricWorkspaceName 'med-prod' -Location 'westus2' -AdminSecurityGroup 'HlsAdmins' -RunEval`.
-- **Then** `Preflight-Check.ps1` validates local tools and cloud quotas; Phase 1 provisions Azure Health Data Services and starts HDS source compilation in parallel; Synthea bundles and re-tagged TCIA DICOM studies are ingested; Phase 2 provisions Azure Event Hubs, Masimo device telemetry emulators, Fabric Eventstreams, and KQL tables; Phase 3 builds multimodal imaging indexes; Phase 4 publishes Fabric IQ Ontology v2 TMDL items and binds Data Agents; Phase 5 deploys bedside Activator alert reflexes; Phase 6 materializes 23 CMS quality measure tables; Phase 7 launches payer claim streams and scoring; and `eval/deployment_eval_harness.py` proves all semantic models, agents, and event flows operational with exit code 0.
+- **Then** `Preflight-Check.ps1` validates local tools and cloud quotas; Phase 1 provisions Azure Health Data Services and starts HDS source compilation in parallel; Synthea bundles and re-tagged The Cancer Imaging Archive (TCIA) DICOM studies are ingested; Phase 2 provisions Azure Event Hubs, Masimo device telemetry emulators, Fabric Eventstreams, and KQL tables; Phase 3 builds multimodal imaging indexes; Phase 4 publishes Fabric IQ Ontology v2 TMDL items and binds Data Agents; Phase 5 deploys bedside Activator alert reflexes; Phase 6 materializes 23 Centers for Medicare & Medicaid Services (CMS) quality measure tables; Phase 7 launches payer claim streams and scoring; and `eval/deployment_eval_harness.py` proves all semantic models, agents, and event flows operational with exit code 0.
 
 ### Journey 2: Continuation and Phase Recovery
 - **Given** a previous deployment where Phase 1 and Phase 2 completed successfully, but downstream steps were halted due to an external network interruption.
 - **When** the operator restarts deployment using `-Phase2` or selects "Resume run" in the web UI.
-- **Then** the deployment engine inspects runtime deployment state JSON files and verifies live cloud prerequisites; skips already-succeeded Azure infrastructure and Synthea data generation; refreshes RTI enrichment; executes HDS pipelines; resumes Phase 3 through Phase 7 sequentially; and ensures bedside Activator alerts run only on designated continuation boundaries.
+- **Then** the deployment engine inspects runtime deployment state JSON files and verifies live cloud prerequisites. In the CLI, `-Phase2` executes Phase 2 (Fabric Real-Time Intelligence enrichment, DICOM shortcut, Healthcare Data Solutions pipelines, and Data Agents) and exits before Phase 3. Resuming downstream phases requires targeted phase switches (`-Phase3`, `-Phase4`, `-Phase5`, `-Phase7`) or the web UI continuation endpoints (`/api/deploy/{instance_id}/continue-failed`). Bedside Activator alerts run only during full deployments or standalone `-Phase4`.
 
 ### Journey 3: Hosted Sandbox Lifecycle and Authentication
 - **Given** an approved Microsoft employee navigating to `https://hls.jbatl.dev`.
 - **When** the user authenticates via Microsoft Entra ID OIDC through `hls-gateway`.
-- **Then** the gateway verifies the tenant allowlist (`72f988bf-86f1-41af-91ab-2d7cd011db47`); provisions an internal sandbox `hls-sbx-{user.key}` mounting `/data` and `/data-share`; the user clicks the green "Open Microsoft device sign-in" button to complete single device-code authentication; the sandbox delegates credentials to Az PowerShell and seals the token cache with AES-256-GCM; past run history matching the target subscription is imported from shared storage; and an idle reaper deletes the container after 120 minutes of inactivity while preserving persistent database snapshots.
-
+- **Then** the gateway evaluates the boolean admission rule: admitted iff `(tid, oid)` or `(tid, email)` is in `HLS_ALLOWED_USERS`, or home `tid` is in `HLS_ALLOWED_TENANTS`. Access admits Microsoft corporate accounts (tenant `72f988bf-86f1-41af-91ab-2d7cd011db47`) plus three operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, `jbrakefield@microsoft.com`). B2B guest accounts in the tenant are not admitted because `tid` is the home tenant. The gateway provisions an internal sandbox `hls-sbx-{user.key}` mounting `/data` and `/data-share`; the user clicks the green "Open Microsoft device sign-in" button to complete single device-code authentication; the sandbox delegates credentials to Az PowerShell and seals the token cache with AES-256-GCM; past run history matching the target tenant and subscription is imported read-only from shared storage; and an idle reaper deletes the container when gateway traffic is stale (> 120 minutes idle) and active runs equal zero, or when unreachable beyond the idle limit with unknown activity (unknown activity with recent reachability fails closed).
 ---
 
 ## Design
@@ -99,13 +104,13 @@ This specification defines the complete, verified component architecture of the 
   - Granular skips: `-SkipBaseInfra`, `-SkipFhir`, `-SkipDicom`, `-SkipFabric`, `-SkipSynthea`, `-SkipImaging`, `-SkipOntology`, `-SkipActivator`, `-SkipQualityMeasures`, `-SkipPhase7`, `-SkipPayerRti`, `-SkipPayerActivator`, `-SkipOpsAgent`, `-SkipDeviceAssoc`, `-SkipRtiPhase2`, `-SkipHdsPipelines`, `-SkipHdsSource`, `-SkipDataAgents`.
 - **Behavior Contract**:
   1. Validates all Azure CLI and Fabric prerequisites before mutating any resources via `Preflight-Check.ps1`.
-  2. Emits structured phase boundary events `@PHASE|<id>|<label>|<stepCount>@` consumed by UI and streaming logs.
+  2. Emits structured phase boundary events `@@PHASE|<id>|<label>|<stepCount>@@` consumed by UI and streaming logs.
   3. Launches HDS source deployment (`orchestrator/activities/deploy_hds_source.py`) in parallel with base Azure infrastructure to minimize deployment duration.
   4. Retries transient Fabric 403 `RequestDeniedByInboundPolicy` and 429 throttling errors with exponential backoff (`Test-P5FabricTransientError`).
   5. **Phase Switch Isolation**:
-     - Bedside Activator runs only during full platform deployments, `-Phase2`, or `-Phase4`. It is strictly skipped under `-Phase3`, `-Phase5`, and `-Phase7`.
+     - Bedside Activator (Phase 5 Step 9) runs only during full platform deployments or as the terminal step of standalone `-Phase4`. It does not run under `-Phase2`, `-Phase3`, `-Phase5`, or `-Phase7`.
      - `-Phase3` sets `$SkipPhase7 = $true`, preventing Phase 7 execution during imaging-only runs.
-     - `-Phase2` acts as a continuation boundary, resuming Phase 2 through Phase 7 sequentially.
+     - CLI switch `-Phase2` executes Phase 2 (Fabric RTI enrichment, DICOM shortcut, HDS pipelines, and Data Agents), then exits before Phase 3. It does not resume Phase 3 through Phase 7.
   6. **Evaluation Alignment**: Passes the effective device count (100, 115 with TCGA, or explicit `-DeviceCount`) to `eval/deployment_eval_harness.py` via `--expected-device-associations`.
   7. Supports clean, pinned teardown deleting created Azure resource groups and Fabric items (`-Teardown`).
 - **Verification Commands**:
@@ -129,7 +134,7 @@ This specification defines the complete, verified component architecture of the 
   - Toolchain lockfiles: `orchestrator/requirements.lock`, `utilities/repository-data-requirements.lock`.
 - **Behavior Contract**:
   1. Validates Azure CLI login, active tenant/subscription context, RBAC permissions, Entra group existence, Fabric capacity assignment, and required Fabric tenant switches.
-  2. Emits a deterministic JSON result `{passed, checks, failures, warnings}` to stdout; exits with code 0 on pass, code 1 on failure.
+  2. Emits a deterministic JSON result `{passed, checks, failures, warnings}` to stdout; exits with code 0 on pass, code 1 on failure. This JSON payload and exit code form the machine-readable contract consumed by the UI and local server (`run_preflight`). Note that `Deploy-All.ps1` preflight calls `exit 1` directly without emitting machine-readable JSON.
   3. **FabricDicomCohortingToolkit Auto-Clone Rule**: When Phase 3 imaging is required (`-not $SkipImaging -and ($Phase2 -or $Phase3 -or (-not $Phase4 -and -not $Phase5 -and -not $Phase7))`), `Preflight-Check.ps1` resolves the sibling path `../FabricDicomCohortingToolkit` and automatically clones `https://github.com/kfprugger/FabricDicomCohortingToolkit.git` if absent. If imaging is skipped, the toolkit repo is neither checked nor cloned.
   4. Pre-push hook: Configures `.githooks/pre-push` to run `utilities/check_repository_data.py`, blocking commits containing staged Parquet, Delta, or Synthea files.
 - **Verification Commands**:
@@ -151,9 +156,9 @@ This specification defines the complete, verified component architecture of the 
   - `FHIR_SERVICE_URL`, `RESOURCE_GROUP`, `PATIENT_COUNT` (default 100), `TCGA_COHORT_COUNT` (15), `--as-of`, `--no-capacity-resume`.
 - **Behavior Contract**:
   1. FHIR Provisioning: Creates Azure Health Data Services workspace and FHIR R4 service configured with managed identity RBAC.
-  2. **Resilient HTTP Loader**: `fhir-loader/load_fhir.py` loads Synthea transaction bundles using `requests.Session` configured with `urllib3.util.retry.Retry`, retrying HTTP 429, 503, and transient connection errors with exponential backoff.
-  3. **Enriched Synthetic Appointments**: `synthea/apply_demo_enrichment.py` seeds deterministic payer coverage, appointments, care encounters, conditions, and medication requests. All synthetic appointments carry a valid `Location` participant/reference to guarantee non-null `LocationKey` in downstream HDS POA models.
-  4. **Device Associations**: `create-device-associations.py` associates all 100 base patients with Masimo Radius-7 pulse-oximeters. Cardiology cohort seeding reserves an unmonitored subset (`UNMONITORED_COHORT_COUNT = 3`) for care coordination demonstrations.
+  2. **Resilient HTTP Loader**: `fhir-loader/load_fhir.py` loads Synthea transaction bundles using `requests.Session` configured with `urllib3.util.retry.Retry`, retrying HTTP status codes `[429, 500, 502, 503, 504]` and transient connection errors with exponential backoff.
+  3. **Enriched Synthetic Appointments**: `synthea/apply_demo_enrichment.py` seeds deterministic payer coverage, appointments, care encounters, conditions, and medication requests. All synthetic appointments carry a valid `Location` participant/reference to guarantee non-null `LocationKey` in downstream Healthcare Data Solutions (HDS) Provider Organization Analytics (POA) models.
+  4. **Device Associations**: `create-device-associations.py` associates all 100 devices (`DEVICE_COUNT = 100`) with Masimo Radius-7 pulse-oximeters, cycling existing patients if needed so that no telemetry device is orphaned. No unmonitored cohort reserve exists in code.
 - **Verification Commands**:
   - FHIR loader tests: `python3 -m unittest discover -s fhir-loader/tests`
   - Synthea enrichment tests: `python3 -m unittest discover -s synthea/tests`
@@ -163,7 +168,7 @@ This specification defines the complete, verified component architecture of the 
 ---
 
 ### Component 4: DICOM Imaging & Healthcare Data Solutions (HDS 1.4.0) (`dicom-loader/`, `hds-source/`, `vendor/microsoft-hds/1.4.0/`)
-- **Purpose**: Re-tags and ingests public TCIA cancer imaging studies, links them to FHIR patients via `ImagingStudy`, and deploys Microsoft Healthcare Data Solutions (HDS 1.4.0) medallion lakehouses (Bronze, Silver, Gold OMOP, POA, CMA).
+- **Purpose**: Re-tags and ingests public The Cancer Imaging Archive (TCIA) cancer imaging studies, links them to FHIR patients via `ImagingStudy`, and deploys Microsoft Healthcare Data Solutions (HDS 1.4.0) medallion lakehouses (Bronze, Silver, Gold Observational Medical Outcomes Partnership [OMOP], Provider Organization Analytics [POA], Care Management Analytics [CMA]).
 - **Entry Points**:
   - `dicom-loader/load_dicom.py`: TCIA study download, re-tagging, ADLS upload, and FHIR `ImagingStudy` creator.
   - `hds-source/Deploy-HdsSource.ps1`: Standalone HDS source build and deployment automation.
@@ -201,7 +206,7 @@ This specification defines the complete, verified component architecture of the 
   2. Partitions use `mode: directLake` with `expressionSource: DatabaseQuery` binding to `dbo` lakehouse tables.
   3. Entities specify `backingTable`, `keyProperty`, and typed properties with deterministic UUIDv5 lineage tags.
   4. `ClinicalDeviceOntology` defines clinical core entities (Patient, Device, Encounter, Condition, MedicationRequest, Observation, ImagingStudy, DeviceAssociation). `DevicePayerOntology` adds Gold claims and payer entities (Claim, Payer, Diagnosis, PatientDiagnosis, MedAdherence, CareGap, PatientRisk, HighCostClaimant).
-  5. `phase-4/deploy-ontology.ps1` publishes items via Fabric REST API (`/v1/workspaces/{id}/items`) with base64-encoded TMDL parts. This closes `BaseP-F10`.
+  5. `phase-4/deploy-ontology.ps1` publishes items via Fabric REST API (`/v1/workspaces/{id}/items`) with base64-encoded TMDL parts. This replaces the deprecated Fabric IQ v1 JSON ontology schema with declarative TMDL items and Direct Lake partition bindings.
 - **Verification Commands**:
   - Ontology v2 unit tests: `python3 -m unittest orchestrator/tests/test_ontology_v2.py`
   - Script AST parse: `pwsh -NoProfile -Command "[System.Management.Automation.Language.Parser]::ParseFile('phase-4/deploy-ontology.ps1', [ref]\$null, [ref]\$errors); if (\$errors) { throw \$errors }"`
@@ -224,7 +229,7 @@ This specification defines the complete, verified component architecture of the 
 - **Behavior Contract**:
   1. Deploys Patient 360, Clinical Triage, and Graph Data Agents with structured system instructions, schema bindings, and few-shot examples.
   2. Protocol Compliance: Data Agent evaluation queries agents via standard Fabric Model Context Protocol (MCP) JSON-RPC (`tools/list` and `tools/call`), avoiding deprecated OpenAI Assistants endpoints.
-  3. Dynamic Capacity Resolution: Derives capacity ARM ID via Azure Resource Graph and auto-resumes paused capacity before evaluation unless `--no-capacity-resume` is supplied.
+  3. Dynamic Capacity Resolution: Derives capacity ARM ID via Azure Resource Graph and auto-resumes paused capacity before evaluation unless `--no-capacity-resume` is supplied. The capacity check is SKU-agnostic (supporting any paid F-SKU F2 or higher), resuming whichever capacity backs the workspace.
   4. Surface Probes: Probes DAX expressions against Direct Lake models, checks Eventstream node status and event freshness in `TelemetryRaw` and `claims_events`, and verifies device association counts.
 - **Verification Commands**:
   - Evaluation harness test suite: `python3 -m unittest eval/test_deployment_eval_harness.py`
@@ -250,7 +255,7 @@ This specification defines the complete, verified component architecture of the 
      - Semantic model relationships use a unique `dim_patient` table as the one-side in 1-to-many relationships (preventing fan-out multiplication errors from non-unique `agg_quality_measures.patient_id`).
      - `dim_hcc` contains exactly one unique row per `hcc_code`.
 - **Verification Commands**:
-  - Quality report tests: `python3 -m unittest orchestrator/tests/test_cma_report.py`
+  - Quality report tests: `python3 -m unittest orchestrator/tests/test_cma_model.py`
 - **Known Limits**: Requires clinical Synthea and claim emulator tables populated prior to running materialization.
 - **Status**: Production population health tier. Unique patient and HCC dimension keys verified.
 
@@ -285,12 +290,13 @@ This specification defines the complete, verified component architecture of the 
   - `scripts/deploy_clinical_activator.py`: Reflex definition compiler and deployer.
   - `scripts/trigger_spo2_alert.py`: SpO2 vital drop injector and stopwatch timer.
 - **Inputs and Configuration**:
-  - `--alert-email`, `HLS_ALERT_EMAIL`, `EVENT_HUB_NAMESPACE`, `EVENTHOUSE_QUERY_URI`.
+  - `--email`, `HLS_ALERT_EMAIL`, `EVENT_HUB_NAMESPACE` (parameter in `scripts/trigger_spo2_alert.py`; note `EVENTHUB_NAMESPACE` used in other scripts), `EVENTHOUSE_QUERY_URI`.
   - Reflex polling interval: 60 seconds (`executionIntervalInSeconds = 60`).
 - **Behavior Contract**:
-  1. Deploys `ClinicalAlertActivator` Reflex item using `kqlSource-v1` querying `fn_ClinicalAlerts(10)` for CRITICAL and URGENT SpO2 alerts.
-  2. `scripts/trigger_spo2_alert.py` injects synthetic pulse oximeter drops into Event Hubs and records end-to-end delivery latency. Enforces a strict 10-minute deduplication window (`DEDUPE_COOLDOWN_SECONDS = 600`) per device ID to prevent notification storms.
-  3. Execution boundary: Bedside activator is deployed during full platform runs, `-Phase2`, or `-Phase4` only. It is skipped during `-Phase3`, `-Phase5`, and `-Phase7`.
+  1. Deploys `ClinicalAlertActivator` Reflex item using `kqlSource-v1` querying `fn_ClinicalAlerts(10)` for CRITICAL and URGENT SpO2 alerts. The reflex evaluates every 60 seconds (`executionIntervalInSeconds = 60`). Note: Fabric Activator does not enforce repeat suppression or cooldown logic in its rule or KQL query; repeat drops for a sustained low-SpO2 device match on consecutive evaluations.
+  2. `scripts/trigger_spo2_alert.py` injects synthetic pulse oximeter drops into Event Hubs and records end-to-end delivery latency. Enforces a 10-minute deduplication window (`DEDUPE_COOLDOWN_SECONDS = 600` in `scripts/trigger_spo2_alert.py:42`) per device ID at the script level to prevent repeated alert injections from the same test runner; this does not gate Fabric Activator email dispatches. (Note: `Deploy-All.ps1:221` includes an `AlertCooldownMinutes` parameter defaulting to 15, but it is not passed to the clinical activator.) Delivery of Activator emails to `@jbatl.dev` addresses is currently blocked because `jbatl.dev` lacks MX and SPF records in public DNS.
+  3. Execution boundary: Bedside activator is deployed during full platform runs or as the terminal step of standalone `-Phase4` only. It does not run under `-Phase2`, `-Phase3`, `-Phase5`, or `-Phase7`.
+  4. **Databricks Alert Path**: An alternative clinical alert path exists in `azure-databricks/implementation/bundle/resources/sql.yml` and `src/silver_realtime.py`. It creates a Databricks SQL alert evaluating `clinical_alert_candidates` every 15 minutes, with a 15-minute suppression window (`retrigger_seconds: 900`) driven by `silver_realtime.py:155` (`is_in_cooldown`). Deciding whether Fabric Activator or Databricks SQL Alerts is the canonical alerting engine is an escalation item.
 - **Verification Commands**:
   - Alert stopwatch tests: `python3 -m unittest orchestrator/tests/test_alert_stopwatch.py`
 - **Known Limits**: Email dispatch requires tenant Exchange Online connector permissions and recipient consent; external recipients require tenant admin allowlisting.
@@ -307,14 +313,15 @@ This specification defines the complete, verified component architecture of the 
   - `orchestrator/shared/database.py`: SQLite deployment registry.
   - `orchestrator/shared/hosted.py`: Hosted authentication and sandbox helpers.
 - **Inputs and Configuration**:
-  - Port: 7071 (`ORCHESTRATOR_PORT`).
-  - Directories: `HLS_DATA_DIR` (defaults to local runtime directory "orchestrator/data"), `HLS_SHARED_DATA_DIR` (`/data-share` in hosted), `AZURE_CONFIG_DIR`.
-  - API endpoints: `POST /api/deploy/start`, `POST /api/deploy/preflight`, `POST /api/deploy/continue/{id}`, `POST /api/deploy/{id}/cancel`, `GET /api/deploy/{id}/logs/stream`, `GET /api/stage-etas`.
+  - Port: 7071 (hardcoded in `orchestrator/local_server.py:4161`).
+  - Directories: `HLS_DATA_DIR` (defaults to `data/` if present, otherwise `.`), `HLS_SHARED_DATA_DIR` (`/data-share` in hosted), `AZURE_CONFIG_DIR`. Database file is `$HLS_DATA_DIR/orchestrator.db`; state file is `$HLS_DATA_DIR/orchestrator.state.json`.
+  - API endpoints: `POST /api/deploy/start`, `POST /api/deploy/preflight`, `POST /api/deploy/{instance_id}/continue-failed` (resume generic failed run), `POST /api/deploy/{instance_id}/continue-phase7` (Phase 7 resume), `POST /api/deploy/{instance_id}/addons/databricks/continue` (Databricks add-on resume), `POST /api/deploy/{id}/cancel`, `GET /api/deploy/{id}/logs/stream`, `GET /api/stage-etas`.
 - **Behavior Contract**:
   1. **Process Supervision & POSIX Cancellation**: Spawns `Deploy-All.ps1` in an isolated process session. On POSIX, launches with `start_new_session=True`; cancellation (`POST /api/deploy/{id}/cancel`) sends SIGTERM/SIGKILL to the entire process group via `os.killpg(os.getpgid(proc.pid), ...)`.
   2. **Robust Preflight Parsing**: `run_preflight` parses the final JSON document from PowerShell stdout and logs structured parse failures cleanly.
-  3. **Stage-ETA Memory**: Computes per-stage median durations from successful runs (last 20 runs per stage). Local runs store in runtime file `$HLS_DATA_DIR/stage_etas.json`; hosted runs pool sample files read-only across sandboxes via `HLS_SHARED_DATA_DIR`. When ≥3 samples exist, medians replace hardcoded estimates. Exposed via `GET /api/stage-etas`.
-  4. SQLite resilience: Operates locally with WAL mode in container temp storage to eliminate SMB locks; atomically snapshots database to `/data/orchestrator.db`.
+  3. **Stage-ETA Memory**: Computes per-stage median durations from successful runs (up to 20 samples per stage). Local runs store samples in runtime file `$HLS_DATA_DIR/stage_eta_samples.json`; hosted runs pool sample files read-only across sandboxes via `HLS_SHARED_DATA_DIR`. When >=3 samples exist for a given stage, the per-stage median replaces hardcoded estimates. Exposed via `GET /api/stage-etas`.
+  4. **Shared Volume (`/data-share`) Architecture & Isolation**: Hosted Container App environments mount a shared Azure Files volume (`/data-share` via `HLS_SHARED_DATA_DIR`). Each feature has strict access rules: (a) Stage-ETA memory pools peer sandbox sample files read-only, while each sandbox writes its own sample file atomically (`stage_eta_{name}_{pid}.json`); (b) Database history import (`database.py:657-753`) imports prior run records read-only, strictly matching target `tenant_id` and `subscription_id`; (c) Rayfin imaging seed cache (`addons.py:838-842`) reads pre-built pipeline caches read-only when `HLS_HOSTED=1`, verified never to read in non-hosted environments. Replacing this shared mutable volume with a read-only snapshot or centralized metadata service is an escalation item.
+  5. SQLite resilience: Operates locally with WAL mode in container temp storage to eliminate SMB locks; atomically snapshots database to `/data/orchestrator.db`.
 - **Verification Commands**:
   - Backend unit tests: `PYTHONPATH=orchestrator python3 -m unittest discover -s orchestrator/tests -p "test_local_server_*.py"`
 - **Known Limits**: Single deployment run per sandbox at a time; concurrent runs in the same sandbox are rejected.
@@ -336,7 +343,7 @@ This specification defines the complete, verified component architecture of the 
   1. Wizard flow: Connect -> Configure -> Validate -> Review -> Deploy.
   2. **Device Sign-in Control**: Displays "Open Microsoft device sign-in" as a green button (`orchestrator-ui/src/components/HostedSignIn.tsx`) with one-click code copy and warning-colored token reissue button.
   3. Preflight errors: Displays clean error messages extracted from FastAPI 422 bodies via `errorMessageFromBody` rather than `[object Object]`.
-  4. Stage progress: Consumes SSE stream (`/api/deploy/{id}/logs/stream`) rendering real-time phase markers `@PHASE|<id>|<label>|<stepCount>@` and stage ETAs.
+  4. Stage progress: Consumes SSE stream (`/api/deploy/{id}/logs/stream`) rendering real-time phase markers `@@PHASE|<Phase>|<Label>|<StepCount>@@` and stage ETAs.
 - **Verification Commands**:
   - UI build: `cd orchestrator-ui && npm run build`
 - **Known Limits**: Build requires Node.js 18+; UI dist is served statically by FastAPI.
@@ -364,13 +371,13 @@ This specification defines the complete, verified component architecture of the 
   - Sandboxes: `hls-sbx-{user.key}` (where `user.key` is first 12 hex chars of SHA256(`tid:oid`)), 2 vCPU / 4 GiB, max 5 concurrent.
   - Access policy parameters: `-AllowedDomains`, `-AllowedUsers`, `-AllowedTenants`, or profile PSD1 file.
 - **Behavior Contract**:
-  1. **Access Policy**: Reference deployment at `https://hls.jbatl.dev` admits Microsoft employees (`@microsoft.com` accounts authenticated in tenant `72f988bf-86f1-41af-91ab-2d7cd011db47`) plus 3 operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, `jbrakefield@microsoft.com`). Self-hosted deployments approve their own via `-AllowedDomains`, `-AllowedUsers`, `-AllowedTenants`, or profile. Domain approval resolves tenant GUID at deploy time via OpenID discovery; consumer Microsoft-account tenants are refused. Forks receive no default allowlist; fresh deployments refuse empty allowlists.
+  1. **Access Policy**: Admission evaluates the boolean rule: user is admitted iff `((tid, oid) in HLS_ALLOWED_USERS or (tid, email) in HLS_ALLOWED_USERS or tid in HLS_ALLOWED_TENANTS)`. Because `tid` is the home tenant, B2B guest accounts are not admitted through a tenant entry. The reference deployment at `https://hls.jbatl.dev` admits Microsoft employees (accounts authenticated in home tenant `72f988bf-86f1-41af-91ab-2d7cd011db47`) plus 3 explicit operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, `jbrakefield@microsoft.com` via `HLS_ALLOWED_USERS`). Self-hosters run `hosted/Deploy-HostedOrchestrator.ps1` from their own fork and approve their own domains via `-AllowedDomains` (which resolves each domain to its tenant GUID via OpenID discovery at deploy time), `-AllowedTenants`, or `-AllowedUsers`. Forks receive no default allowlist; Joey's values are an explicit JBATL profile. Fresh deployments refuse empty allowlists. Note that the runtime gateway enforces tenant and user lists; there is no gateway runtime domain rule.
   2. Header sanitization: Strips incoming `x-hls-*` headers and injects trusted identity headers (`x-hls-user-email`, `x-hls-user-oid`, `x-hls-user-tid`, `x-hls-gateway-key`).
   3. Single device-code sign-in: Spawns `az login --use-device-code` in sandbox; automatically delegates token context to Az PowerShell, eliminating double login.
   4. Auth seal: Encrypts MSAL refresh tokens and subscription profiles to `/data/.encrypted-azure-auth.bin` using AES-256-GCM with a 256-bit key derived via HKDF-SHA256 from `HLS_GATEWAY_KEY` and the user's `tid:oid`.
   5. **Security Model & Shared Storage**: Every sandbox mounts the entire `sandboxes` Azure Files share at `/data-share` (in addition to its own user-key subdirectory at `/data`). Cross-user isolation of history files relies on application code (peer SQLite databases are inspected read-only, importing only for a verified matching tenant+subscription), while Azure credentials are sealed with the per-sandbox key. This shared volume visibility is a known architectural limit.
   6. **Hosted-Only Seed Cache**: In hosted mode (`HLS_HOSTED=1`), Rayfin imaging seeds the OneLake patient imaging cohort from a pre-built cache on `/data-share`. Non-hosted runs always download and convert on the fly (verified by unit test `test_rayfin_imaging_uses_internal_cache_only_when_hosted_and_falls_back_to_on_the_fly_pipeline`).
-  7. Idle reaper: Background task evicts sandboxes after 120 minutes of inactivity when active deployment runs equal zero.
+  7. Idle reaper: Background task evicts sandboxes after 120 minutes of inactivity when active deployment runs equal zero. When reachability is unknown (sandbox unreachable, status not available, or `last_activity` is `None`), the reaper evaluates grace periods (15 minutes) and `active_runs`; if reachability cannot be determined and grace expires with zero runs, it evicts (fail-closed reaper).
 - **Verification Commands**:
   - Gateway unit tests: `PYTHONPATH=. pytest hosted/gateway/tests`
   - Hosted deploy tests: `PYTHONPATH=. pytest hosted/tests`
@@ -392,14 +399,14 @@ This specification defines the complete, verified component architecture of the 
   - `rayfin-clinical-triage-app/`: Real-time bedside triage app.
 - **Inputs and Configuration**:
   - Add-on toggles: `deploy_databricks`, `deploy_rayfin_apps`, `deploy_cardiology`.
-  - Serialized execution order: `cardiology` -> `rayfin` -> `databricks`.
+  - Serialized execution order: `cardiology` -> `rayfin` -> `databricks` (dict insertion order in `orchestrator/activities/addons.py:25-33`, verified by `test_addons.py`).
   - Environment variable: `WARDFLOW_ROOT`.
 - **Behavior Contract**:
   1. Post-completion independence: Add-ons execute only after core Phases 1–7 complete; add-on failures do not invalidate the core deployment.
-  2. **WARDFLOW_ROOT Resolver**: Resolves via `WARDFLOW_ROOT` env var, then sibling directory `../wardflow`, then legacy developer path. If WardFlow is absent, Rayfin skips the persona app with an informational warning and proceeds; cardiology fails fast with an actionable error naming `WARDFLOW_ROOT`.
+  2. **WARDFLOW_ROOT Resolver**: Resolves via `WARDFLOW_ROOT` env var, then sibling directory `../wardflow`, then legacy developer path `/git/worktrees/wardflow-jb-dev` (`orchestrator/activities/addons.py:943-946`). If WardFlow is absent, Rayfin skips the persona app with an informational warning and proceeds; cardiology fails fast with an actionable error naming `WARDFLOW_ROOT`.
   3. **Databricks Alert Recipient**: If the alert recipient is not a registered workspace user, Databricks drops the recipient, deploys the alert in `PAUSED` status, and surfaces a run warning.
-  4. Rayfin imaging cache: Non-hosted runs (`HLS_HOSTED=0`) always download and convert imaging slides on the fly; hosted runs (`HLS_HOSTED=1`) read from the shared cache.
-  5. Rayfin publishable keys: Client-side keys (`VITE_RAYFIN_PUBLISHABLE_KEY`) are stripped by `orchestrator/activities/addons.py` for fresh deployments.
+  4. Rayfin imaging cache: Non-hosted runs (`HLS_HOSTED=0`) always download and convert imaging slides on the fly; hosted runs (`HLS_HOSTED=1`) read from the shared cache on `/data-share`.
+  5. Rayfin publishable keys: Client-side keys (`publishable_key` in `rayfin.yml`) are stripped by `orchestrator/activities/addons.py:1180-1184` for fresh deployments.
 - **Verification Commands**:
   - Add-on runner tests: `python3 -m unittest orchestrator/tests/test_addons.py`
   - Databricks interop tests: `pytest azure-databricks/implementation/tests/test_onelake_interop_proof.py`
@@ -415,7 +422,7 @@ This specification defines the complete, verified component architecture of the 
   - `orchestrator/shared/full_teardown.py`: Core ownership-aware planning and deletion engine.
   - `orchestrator/shared/teardown_scan.py`: Candidate discovery and filtering.
 - **Inputs and Configuration**:
-  - `-SubscriptionId` (required; default subscription is never used), `-ExpectedTenantId` (fails closed on mismatch), `-FabricWorkspaceName`, `-ResourceGroupName`, `-Plan` (dry-run preview), `-Force` (skips confirmation prompt).
+  - `-SubscriptionId`: Deployment subscription. Required unless `HLS_SUBSCRIPTION_ID` or the deployment state file supplies it; the script aborts if none resolve (default az account subscription is never used). `-ExpectedTenantId` (fails closed on mismatch), `-FabricWorkspaceName`, `-ResourceGroupName`, `-Plan` (dry-run preview), `-Force` (skips confirmation prompt).
 - **Behavior Contract**:
   1. Pinning & safety: Refuses execution if subscription or tenant mismatch; protected resource types (such as `Microsoft.Fabric/capacities` and `rg-hls-deployer`) are never deleted.
   2. Ordered teardown: Front-end Rayfin apps -> Databricks Unity Catalog objects -> Fabric connections -> Workspace identity -> Fabric workspace -> Front-end RGs -> Main RG.
@@ -450,7 +457,7 @@ This specification defines the complete, verified component architecture of the 
   - `001-local-demo-dataset`: 15 deterministic synthetic patient Parquet files across clinical, genomics, and imaging silos with exact schema compatibility for DuckDB and Direct Lake.
   - `002-tcga-synthetic-ingest`: Seeds multimodal records into clinical FHIR, DICOM imaging metadata, and genomic variants without altering baseline Synthea configurations (`synthea/seed_tcga_cohort.py`).
   - `003-zero-copy-proof`: Demonstrates clinical triage and imaging analytics reading identical Delta tables in OneLake without copying.
-  - `004-realtime-alert-stopwatch`: Emits device telemetry drops to Azure Event Hubs and measures latency through Fabric Activator alerts within a 30-second bounded window (`scripts/trigger_spo2_alert.py`).
+  - `004-realtime-alert-stopwatch`: Emits device telemetry drops to Azure Event Hubs and measures latency through Fabric Activator alerts within a 60-second bounded window (NFR-1 budget; `scripts/trigger_spo2_alert.py`).
   - `005-data-agent-qa`: Exposes natural-language query endpoints over Lakehouse tables with schema validation (`scripts/verify_data_agent_qa.py`).
   - `006-phi-persona-views`: Enforces OneLake data access security, permitting clinical detail to nurse personas while masking direct identifiers and restricting PACS shortcuts for researcher personas (`scripts/manage_researcher_persona.py`).
   - `007-standards-view`: Validates deterministic mapping from HL7 FHIR and DICOM PS 3.10 formats into flattened Lakehouse silver tables.
@@ -482,7 +489,7 @@ This specification defines the complete, verified component architecture of the 
 
 ### 2. Fabric Ontology v1 JSON Schema vs Ontology v2 TMDL
 - **Alternative**: Continue using Microsoft Fabric Ontology v1 JSON schema definitions.
-- **Why it lost**: Fabric IQ retired v1 JSON ontology APIs in favor of Tabular Model Definition Language (TMDL). TMDL enables version-controlled, declarative entity and relationship definitions with Direct Lake partition bindings (`BaseP-F10`).
+  - **Why it lost**: Fabric IQ retired v1 JSON ontology APIs in favor of Tabular Model Definition Language (TMDL). TMDL enables version-controlled, declarative entity and relationship definitions with Direct Lake partition bindings (replacing deprecated v1 JSON APIs).
 
 ### 3. Container App Device Login vs Stored Service Principal Secrets
 - **Alternative**: Require hosted portal users to supply long-lived Azure Service Principal client secrets.
@@ -505,10 +512,10 @@ This specification defines the complete, verified component architecture of the 
 
 | ID | Decision or assumption | Why | By |
 |---|---|---|---|
-| D1 | Access to `https://hls.jbatl.dev` admits `@microsoft.com` accounts in tenant `72f988bf-86f1-41af-91ab-2d7cd011db47` plus 3 operator accounts. | Restricts reference deployment to verified organization members while supporting operators. | Joey / Lead |
+| D1 | Access to `https://hls.jbatl.dev` evaluates the boolean rule: admitted iff `((tid, oid) in HLS_ALLOWED_USERS or (tid, email) in HLS_ALLOWED_USERS or tid in HLS_ALLOWED_TENANTS)`. Admits `@microsoft.com` accounts in home tenant `72f988bf-86f1-41af-91ab-2d7cd011db47` plus 3 operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, `jbrakefield@microsoft.com`). B2B guests are not admitted via tenant entry. | Restricts reference deployment to verified organization members while supporting operators. | Joey / Lead |
 | D2 | Self-hosted deployments approve their own tenants/domains via `-AllowedDomains`, `-AllowedUsers`, or profile PSD1 files; forks receive no default allowlist. | Ensures forks fail closed without inheriting hardcoded operator identities. | Joey / Lead |
-| D3 | Fabric IQ Ontology uses v2 TMDL format (`phase-4/build_ontology_v2.py`) with Direct Lake partitions. | Closes `BaseP-F10` and aligns with Fabric IQ GA platform standards. | Lead |
-| D4 | Bedside Activator alerts run only on full platform, `-Phase2`, or `-Phase4` continuation boundaries. | Prevents alert configuration runs during imaging-only (`-Phase3`) or quality-only (`-Phase5`) runs. | Lead |
+| D3 | Fabric IQ Ontology uses v2 TMDL format (`phase-4/build_ontology_v2.py`) with Direct Lake partitions. | Replaces deprecated Fabric IQ v1 JSON ontology schema and aligns with Fabric IQ GA platform standards. | Lead |
+| D4 | Bedside Activator alerts run only on full platform or standalone `-Phase4` runs (`-Phase2` executes Phase 2 and exits before Phase 3). | Prevents alert configuration runs during imaging-only (`-Phase3`) or quality-only (`-Phase5`) runs. | Lead |
 | D5 | Teardown preserves Fabric capacities without pausing them. | Capacities are shared across workspaces; pausing capacity could disrupt external workloads. | Joey / Lead |
 | D6 | Non-hosted Rayfin imaging runs always download and convert slides on the fly (`HLS_HOSTED=0`). | Protects private internal cache locations while keeping public accelerator fully functional. | Joey / Lead |
 | D7 | Databricks alert recipient dropped if not a workspace user, with alert left PAUSED and warning displayed. | Prevents Databricks Asset Bundle deployment failure on external email addresses. | Lead |
