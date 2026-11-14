@@ -77,6 +77,7 @@ export interface CalculateEtaParams {
   elapsedMinutes?: number;
   getStageKey?: (phase: string) => string | null;
   getStepWeightFallback?: (phase: string) => number;
+  config?: { skip_ontology?: boolean };
 }
 
 export interface CalculateEtaResult {
@@ -91,27 +92,61 @@ export function calculateEta({
   elapsedMinutes = 0,
   getStageKey = getStageKeyForPhase,
   getStepWeightFallback = () => 1,
+  config,
 }: CalculateEtaParams): CalculateEtaResult {
   if (!isRunning || !activePhases || activePhases.length === 0) {
     return { etaMinutes: 0, etaLearnedRuns: 0 };
   }
 
-  const completedBeforeActions = activePhases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
-  const completedOrPartial = completedBeforeActions + (activePhases.some((p) => p.status === "running") ? 0.35 : 0);
-  const remainingPhases = Math.max(activePhases.length - completedOrPartial, 0);
+  const isAddon = (p: { id?: string; phase: string }): boolean => {
+    if (p.id?.startsWith("addon_")) return true;
+    if (/^add-on:/i.test(p.phase)) return true;
+    const key = getStageKey(p.phase);
+    return Boolean(key?.startsWith("addon_"));
+  };
+
+  const getAddonKey = (p: { id?: string; phase: string }): string => {
+    if (p.id?.startsWith("addon_")) return p.id;
+    const key = getStageKey(p.phase);
+    if (key?.startsWith("addon_")) return key;
+    return p.phase.toLowerCase().trim();
+  };
+
+  // Keep only the newest row for each add-on title
+  const seenAddonKeys = new Set<string>();
+  const deduplicatedPhases: Array<{ id?: string; phase: string; status?: string }> = [];
+  for (let i = activePhases.length - 1; i >= 0; i--) {
+    const p = activePhases[i];
+    if (isAddon(p)) {
+      const key = getAddonKey(p);
+      if (seenAddonKeys.has(key)) {
+        continue;
+      }
+      seenAddonKeys.add(key);
+    }
+    deduplicatedPhases.unshift(p);
+  }
+
+  const completedBeforeActions = deduplicatedPhases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
+  const remainingWorkPhases = deduplicatedPhases.filter((p) => p.status !== "succeeded" && p.status !== "skipped" && p.status !== "failed");
+  const completedOrPartial = completedBeforeActions + (remainingWorkPhases.some((p) => p.status === "running") ? 0.35 : 0);
+  const remainingCount = Math.max(remainingWorkPhases.length - (remainingWorkPhases.some((p) => p.status === "running") ? 0.35 : 0), 0);
   const fallbackEtaMinutes = isRunning && elapsedMinutes > 0 && completedOrPartial > 0
-    ? Math.min(180, Math.max(1, Math.round((remainingPhases / completedOrPartial) * elapsedMinutes)))
+    ? Math.min(180, Math.max(1, Math.round((remainingCount / completedOrPartial) * elapsedMinutes)))
     : 0;
 
   let totalRemaining = 0;
   const learnedRunsList: number[] = [];
   let hasLearnedStage = false;
 
-  for (const p of activePhases) {
-    if (p.status === "succeeded" || p.status === "skipped") {
+  for (const p of deduplicatedPhases) {
+    if (p.status === "succeeded" || p.status === "skipped" || p.status === "failed") {
       continue;
     }
-    const stageKey = p.id && isCanonicalStageKey(p.id) ? p.id : getStageKey(p.phase);
+    let stageKey = p.id && isCanonicalStageKey(p.id) ? p.id : getStageKey(p.phase);
+    if ((stageKey === "phase_4_agents" || p.id === "phase_4_agents" || /4c\b/i.test(p.phase)) && config?.skip_ontology) {
+      stageKey = "phase_2_agents";
+    }
     const entry = stageKey ? stageEtas[stageKey] : undefined;
     let stageDurationMinutes: number;
 
@@ -121,14 +156,6 @@ export function calculateEta({
       hasLearnedStage = true;
     } else {
       stageDurationMinutes = getStepWeightFallback(p.phase);
-    }
-    if (stageKey === "phase_4_agents") {
-      const p2Entry = stageEtas["phase_2_agents"];
-      if (p2Entry && typeof p2Entry.median_minutes === "number" && (p2Entry.sample_count ?? 0) >= 3 && !isNaN(p2Entry.median_minutes)) {
-        stageDurationMinutes += Math.max(0.5, p2Entry.median_minutes);
-        learnedRunsList.push(p2Entry.sample_count ?? 0);
-        hasLearnedStage = true;
-      }
     }
 
     if (p.status === "running") {

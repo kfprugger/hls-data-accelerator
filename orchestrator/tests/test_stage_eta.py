@@ -68,15 +68,23 @@ class StageEtaTests(unittest.TestCase):
                 self.assertEqual(resolve_stage_key(name), expected)
 
     def test_stage_title_keys_fixture(self):
-        """Verify every entry in the shared stage_title_keys.json fixture (N-5)."""
+        """Verify every entry in the shared stage_title_keys.json fixture (N-5, F-4)."""
         fixture_path = Path(__file__).resolve().parent / "fixtures" / "stage_title_keys.json"
         data = json.loads(fixture_path.read_text(encoding="utf-8"))
+        emitted_count = 0
+        probe_count = 0
         for item in data:
             title = item["title"]
             expected = item["key"]
-            with self.subTest(title=title):
+            is_emitted = item.get("emitted", False)
+            if is_emitted:
+                emitted_count += 1
+            else:
+                probe_count += 1
+            with self.subTest(title=title, emitted=is_emitted):
                 self.assertEqual(resolve_stage_key(title), expected)
-
+        self.assertGreater(emitted_count, 0)
+        self.assertGreater(probe_count, 0)
     def test_recording_rules_valid_duration(self):
         """Positive duration samples are recorded with timestamp and duration only."""
         now = datetime(2026, 11, 13, 12, 0, 0, tzinfo=timezone.utc)
