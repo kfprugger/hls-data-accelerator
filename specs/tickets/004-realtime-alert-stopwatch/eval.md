@@ -2,7 +2,7 @@
 
 ## Setup
 1. Ensure the orchestrator virtual environment is available:
-   `/Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python --version`
+   `orchestrator/.venv/bin/python --version`
 2. Configure live Fabric environment variables (for live CLI checks):
    ```bash
    export AZURE_CONFIG_DIR="$HOME/.azure-isolated/JBATL"
@@ -22,7 +22,7 @@
 - Build check:
   `cd rayfin-imaging && ./node_modules/.bin/tsc -b && ./node_modules/.bin/vite build --mode localdata --outDir dist-local && cd rayfin/functions && ./node_modules/.bin/tsc --build` exits 0
 - Unit and integration tests:
-  `cd rayfin-imaging && ./node_modules/.bin/vitest run && cd ../orchestrator && /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -m unittest discover -s tests -p 'test_*.py'` passes, including new tests in `orchestrator/tests/test_alert_stopwatch.py` and `rayfin-imaging/src/components/AlertStopwatchCard.test.tsx`
+  `cd rayfin-imaging && ./node_modules/.bin/vitest run && cd ../orchestrator && orchestrator/.venv/bin/python -m unittest discover -s tests -p 'test_*.py'` passes, including new tests in `orchestrator/tests/test_alert_stopwatch.py` and `rayfin-imaging/src/components/AlertStopwatchCard.test.tsx`
 
 ## Acceptance checks
 
@@ -31,7 +31,7 @@
 - **Steps**:
   1. Run the alert trigger CLI in dry-run mode:
      ```bash
-     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --patient-id TCGA-G6-A8L6
+     orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --patient-id TCGA-G6-A8L6
      ```
 - **Expected**: Command exits 0 and prints output containing:
   - `Patient: Marcus Vance (TCGA-G6-A8L6)`
@@ -57,7 +57,7 @@
 - **Steps**:
   1. Attempt to run the alert trigger specifying an unauthorized external email address:
      ```bash
-     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --email external-user@hospital.org
+     orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --email external-user@hospital.org
      ```
 - **Expected**: Command immediately exits with returncode 2 and outputs `Error: unauthorized_alert_recipient: Recipient must be joey@jbatl.dev`. No payload is assembled and no network connection is attempted.
 
@@ -66,8 +66,8 @@
 - **Steps**:
   1. Execute unit tests verifying deduplication window and stateful rule definition:
      ```bash
-     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_ten_minute_deduplication
-     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_stateful_alert_rule_definition
+     orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_classify_alert_outcome_deduplication_bands
+     orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_stateful_alert_rule_definition
      ```
   2. In `test_ten_minute_deduplication`, simulate a drop at $T = 0$, followed by a second drop for `MASIMO-RADIUS7-0101` at $T = 180\text{ s}$ (3 minutes).
   3. In `test_stateful_alert_rule_definition`, verify the Activator definition uses Method 2 stateful alerting with `Device` object grouping, `alert_active` attribute, and `NumberBecomes BecomesGreaterThan 0`.
@@ -80,7 +80,7 @@
 - **Steps**:
   1. Execute security attack simulation against the CLI script:
      ```bash
-     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -c '
+     orchestrator/.venv/bin/python -c '
 import subprocess, sys
 attacks = [
     "joey@jbatl.dev\r\nBcc: attacker@evil.com",
@@ -91,7 +91,7 @@ attacks = [
 ]
 for payload in attacks:
     proc = subprocess.run([
-        "/Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python",
+        "orchestrator/.venv/bin/python",
         "scripts/trigger_spo2_alert.py", "--dry-run", "--email", payload
     ], capture_output=True, text=True)
     if proc.returncode == 0:
@@ -107,7 +107,7 @@ print("PASSED: All injection attempts blocked")
 - **Steps**:
   1. Run the alert trigger in dry-run and mock evaluation modes, capturing all stdout and stderr:
      ```bash
-     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --patient-id TCGA-G6-A8L6 > /tmp/spo2_stdout.log 2> /tmp/spo2_stderr.log
+     orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --patient-id TCGA-G6-A8L6 > /tmp/spo2_stdout.log 2> /tmp/spo2_stderr.log
      ```
   2. Grep logs for token strings, authorization headers, or keys:
      ```bash
@@ -120,7 +120,7 @@ print("PASSED: All injection attempts blocked")
 - **Steps**:
   1. Run the stopwatch calculation validation test:
      ```bash
-     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_stopwatch_latency_calculation
+     orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_stopwatch_latency_calculation
      ```
 - **Expected**: Test passes, verifying that for simulated event timings ($T_0=0.0\text{ s}$, $T_1=2.3\text{ s}$, $T_2=8.1\text{ s}$, $T_3=18.4\text{ s}$), total elapsed time $t_{\text{total}} = 18.4\text{ s} \le 60.0\text{ s}$.
 
@@ -142,7 +142,7 @@ print("PASSED: All injection attempts blocked")
 - **Steps**:
   1. Run the alert trigger CLI specifying an unknown patient ID with no paired device:
      ```bash
-     /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --patient-id TCGA-XX-0000
+     orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --patient-id TCGA-XX-0000
      ```
 - **Expected**: Command exits with returncode 1 and prints `Error: patient_device_not_found: No paired Masimo device found for patient TCGA-XX-0000`.
 
@@ -151,8 +151,8 @@ print("PASSED: All injection attempts blocked")
 - **Steps**:
   1. Run with the allowlist unset:
      ```bash
-     env -u HLS_ALERT_EMAIL /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run
-     env -u HLS_ALERT_EMAIL /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python scripts/deploy_clinical_activator.py --dry-run
+     env -u HLS_ALERT_EMAIL orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run
+     env -u HLS_ALERT_EMAIL orchestrator/.venv/bin/python scripts/deploy_clinical_activator.py --dry-run
      ```
 - **Expected**: Both commands exit with returncode 2 and print `Error: no_alert_recipient_configured`. No network connection is attempted.
 
@@ -168,14 +168,14 @@ print("PASSED: All injection attempts blocked")
   - `alert_active` attribute entity selecting from `fn_ClinicalAlerts` state query.
   - `AttributeTrigger` rule with `ScalarDetectStep` condition `NumberBecomes BecomesGreaterThan 0` and `OccurrenceOption` `EachTime`.
   - `kqlSource-v1` with `executionIntervalInSeconds = 60` and no `isStopped`.
-  - Email action whose only recipient is `joey@jbatl.dev`.
+  - Email action whose only recipient is the configured alert address (`HLS_ALERT_EMAIL`).
   Evidence: the raw decoded JSON (secrets, if any, removed).
 ### E-12 [U] Live: a real SpO2 drop produces a real alert email, with a measured stopwatch (covers FR-1, FR-5, NFR-1)
 - **Type**: CLI
 - **Steps**:
   1. Record `T0` and run `<python> scripts/trigger_spo2_alert.py --live --workspace med-1103a` (Marcus Vance, `MASIMO-RADIUS7-0101`, SpO2 84).
   2. Query `MasimoEventhouse`: `TelemetryRaw | where tostring(device_id) == 'MASIMO-RADIUS7-0101' and todouble(spo2) == 84.0 | project ingestion_time(), * | top 1 by ingestion_time() desc` for `T1`, and `fn_ClinicalAlerts(10) | where tostring(device_id) == 'MASIMO-RADIUS7-0101'` for the alert row.
-  3. Read the joey@jbatl.dev mailbox with Microsoft Graph (`GET /me/messages?$filter=receivedDateTime ge <T0>&$orderby=receivedDateTime desc&$top=5`, delegated token for the signed-in user) for `T3` = the Activator email's `receivedDateTime`. Wait at most 5 minutes.
+  3. Read the mailbox with Microsoft Graph (`GET /me/messages?$filter=receivedDateTime ge <T0>&$orderby=receivedDateTime desc&$top=5`, delegated token for the signed-in user) for `T3` = the Activator email's `receivedDateTime`. Wait at most 5 minutes.
 - **Expected**: The telemetry row and the alert row exist. Exactly one Activator email for this alert arrives. The script prints the stopwatch computed from these real timestamps (`T0`, `T1`, `T3`), and `T3 − T0` is printed as measured (report the number; it passes if an email arrived within 5 minutes; NFR-1's 60 s target is reported, not faked). Evidence: raw KQL output, the Graph message metadata (subject, from, receivedDateTime only; no body), and the script's stopwatch table.
 
 ### E-13 [S] Live: a second drop within 10 minutes sends no second email (covers FR-4)

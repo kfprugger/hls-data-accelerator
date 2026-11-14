@@ -1456,9 +1456,18 @@ class AddonRunner:
             if alert_enabled:
                 if alert_email:
                     alert_env = {**self.env, "HLS_ALERT_EMAIL": alert_email}
+                    alert_cooldown = self.config.get("alert_cooldown_minutes")
+                    deploy_cmd = [
+                        sys.executable,
+                        str(ROOT / "scripts/deploy_clinical_activator.py"),
+                        "--live",
+                        "--workspace", cfg.get("fabric_workspace_name", ""),
+                    ]
+                    if alert_cooldown is not None:
+                        deploy_cmd.extend(["--cooldown-minutes", str(alert_cooldown)])
                     await self.command(
                         "rayfin-imaging: deploy clinical activator reflex",
-                        [sys.executable, str(ROOT / "scripts/deploy_clinical_activator.py"), "--live", "--workspace", cfg.get("fabric_workspace_name", "")],
+                        deploy_cmd,
                         root,
                         env=alert_env,
                     )
@@ -1473,17 +1482,21 @@ class AddonRunner:
                         eh_query_uri = ((kql_detail.get("properties") or {}).get("queryServiceUri") or "").strip()
                         if not eh_query_uri:
                             raise RuntimeError("MasimoEventhouse has no queryServiceUri")
+                        trigger_cmd = [
+                            sys.executable,
+                            str(ROOT / "scripts/trigger_spo2_alert.py"),
+                            "--live",
+                            "--workspace", cfg.get("fabric_workspace_name", ""),
+                            "--eventhub-namespace", eh_ns,
+                            "--resource-group", cfg.get("resource_group_name", ""),
+                            "--eventhouse-query-uri", eh_query_uri,
+                            "--settle-seconds", "70",
+                        ]
+                        if alert_cooldown is not None:
+                            trigger_cmd.extend(["--cooldown-minutes", str(alert_cooldown)])
                         await self.command(
                             "rayfin-imaging: trigger SpO2 alert stopwatch",
-                            [
-                                sys.executable,
-                                str(ROOT / "scripts/trigger_spo2_alert.py"),
-                                "--live",
-                                "--workspace", cfg.get("fabric_workspace_name", ""),
-                                "--eventhub-namespace", eh_ns,
-                                "--resource-group", cfg.get("resource_group_name", ""),
-                                "--eventhouse-query-uri", eh_query_uri,
-                            ],
+                            trigger_cmd,
                             root,
                             env=alert_env,
                         )

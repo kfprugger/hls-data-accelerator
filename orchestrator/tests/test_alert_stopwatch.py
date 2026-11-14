@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import argparse
-import os
 import json
+import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 from unittest.mock import MagicMock, patch
 
 _repo_root = str(Path(__file__).resolve().parents[2])
@@ -18,76 +18,93 @@ if _repo_root not in sys.path:
 import scripts.trigger_spo2_alert as trigger_mod
 import scripts.deploy_clinical_activator as activator_mod
 
+
 class TestAlertStopwatch(unittest.TestCase):
     def setUp(self):
         self.orig_env = dict(os.environ)
-        os.environ["HLS_ALERT_EMAIL"] = "joey@jbatl.dev"
+        os.environ["HLS_ALERT_EMAIL"] = "alerts@example.com"
 
     def tearDown(self):
         os.environ.clear()
         os.environ.update(self.orig_env)
 
-    def test_ten_minute_deduplication(self):
-        """FR-4 / E-4: Simulate drop at T=0, followed by second drop at T=180s for MASIMO-RADIUS7-0101.
+    def test_classify_alert_outcome_deduplication_bands(self):
+        """FR-4 / R-2: Classify alert outcome against Eventhouse alert history with W, P, and L."""
+        # W = 600s (10 min), P = 60s, L = 10s
+        # delta < W - L (590s): SUPPRESSED_DEDUPE
+        # W - L <= delta <= W + P + L (590s..670s): UNCERTAIN_BOUNDARY
+        # delta > W + P + L (670s): DISPATCHED
+        t_base = 10000.0
 
-        First alert must generate status DISPATCHED with email queued.
-        Second alert must generate status SUPPRESSED_DEDUPE with zero new email actions.
-        Drop 2 slides the deduplication window, so drop 3 at T=180s+605s is DISPATCHED.
-        """
-        device_id = "MASIMO-RADIUS7-0101"
-        test_history = {}
+        # No previous alert -> DISPATCHED
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base, None, cooldown_minutes=10)
+        self.assertEqual("DISPATCHED", st)
+        self.assertFalse(sup)
+        self.assertTrue(eq)
 
-        # Alert 1 at T = 0
-        t0 = 1000.0
-        is_suppressed_1, status_1, email_queued_1 = trigger_mod.check_deduplication(
-            device_id=device_id,
-            current_time_epoch=t0,
-            history=test_history,
-        )
-        self.assertFalse(is_suppressed_1)
-        self.assertEqual("DISPATCHED", status_1)
-        self.assertTrue(email_queued_1)
-        trigger_mod.record_alert_dispatch(device_id, t0, history=test_history)
+        # delta = 0s -> SUPPRESSED_DEDUPE
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base, t_base, cooldown_minutes=10)
+        self.assertEqual("SUPPRESSED_DEDUPE", st)
+        self.assertTrue(sup)
+        self.assertFalse(eq)
 
-        # Alert 2 at T = 180s (3 minutes later, within 10-min window)
-        t1 = 1000.0 + 180.0
-        is_suppressed_2, status_2, email_queued_2 = trigger_mod.check_deduplication(
-            device_id=device_id,
-            current_time_epoch=t1,
-            history=test_history,
-        )
-        self.assertTrue(is_suppressed_2)
-        self.assertEqual("SUPPRESSED_DEDUPE", status_2)
-        self.assertFalse(email_queued_2)
-        # R-2: Drop 2 slides the window
-        trigger_mod.record_alert_dispatch(device_id, t1, history=test_history)
+        # delta = 180s (3 min) -> SUPPRESSED_DEDUPE
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 180.0, t_base, cooldown_minutes=10)
+        self.assertEqual("SUPPRESSED_DEDUPE", st)
+        self.assertTrue(sup)
+        self.assertFalse(eq)
 
-        # Alert 3 at 1000.0 + 605s is only 425s after Alert 2 -> still suppressed
-        t2 = 1000.0 + 605.0
-        is_suppressed_3, status_3, email_queued_3 = trigger_mod.check_deduplication(
-            device_id=device_id,
-            current_time_epoch=t2,
-            history=test_history,
-        )
-        self.assertTrue(is_suppressed_3)
-        self.assertEqual("SUPPRESSED_DEDUPE", status_3)
-        self.assertFalse(email_queued_3)
+        # delta = 589s (< 590s) -> SUPPRESSED_DEDUPE
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 589.0, t_base, cooldown_minutes=10)
+        self.assertEqual("SUPPRESSED_DEDUPE", st)
+        self.assertTrue(sup)
+        self.assertFalse(eq)
 
-        # Alert 4 after 605s past Alert 2 (1180.0 + 605.0 = 1785.0s) -> DISPATCHED
-        t3 = 1180.0 + 605.0
-        is_suppressed_4, status_4, email_queued_4 = trigger_mod.check_deduplication(
-            device_id=device_id,
-            current_time_epoch=t3,
-            history=test_history,
-        )
-        self.assertFalse(is_suppressed_4)
-        self.assertEqual("DISPATCHED", status_4)
-        self.assertTrue(email_queued_4)
+        # Boundary lower edge: delta = 590s (W - L) -> UNCERTAIN_BOUNDARY
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 590.0, t_base, cooldown_minutes=10)
+        self.assertEqual("UNCERTAIN_BOUNDARY", st)
+        self.assertFalse(sup)
+        self.assertFalse(eq)
+
+        # Boundary midpoint: delta = 600s -> UNCERTAIN_BOUNDARY
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 600.0, t_base, cooldown_minutes=10)
+        self.assertEqual("UNCERTAIN_BOUNDARY", st)
+        self.assertFalse(sup)
+        self.assertFalse(eq)
+
+        # Boundary upper edge: delta = 670s (W + P + L) -> UNCERTAIN_BOUNDARY
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 670.0, t_base, cooldown_minutes=10)
+        self.assertEqual("UNCERTAIN_BOUNDARY", st)
+        self.assertFalse(sup)
+        self.assertFalse(eq)
+
+        # Above boundary: delta = 671s -> DISPATCHED
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 671.0, t_base, cooldown_minutes=10)
+        self.assertEqual("DISPATCHED", st)
+        self.assertFalse(sup)
+        self.assertTrue(eq)
+
+        # delta = 900s (15 min) -> DISPATCHED
+        st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 900.0, t_base, cooldown_minutes=10)
+        self.assertEqual("DISPATCHED", st)
+        self.assertFalse(sup)
+        self.assertTrue(eq)
+
+        # Custom cooldown: 5 min -> W=300s, W-L=290s, W+P+L=370s
+        st_5_sup, sup_5, _ = trigger_mod.classify_alert_outcome(t_base + 200.0, t_base, cooldown_minutes=5)
+        self.assertEqual("SUPPRESSED_DEDUPE", st_5_sup)
+        self.assertTrue(sup_5)
+
+        st_5_bnd, _, _ = trigger_mod.classify_alert_outcome(t_base + 300.0, t_base, cooldown_minutes=5)
+        self.assertEqual("UNCERTAIN_BOUNDARY", st_5_bnd)
+
+        st_5_disp, sup_5_d, eq_5_d = trigger_mod.classify_alert_outcome(t_base + 380.0, t_base, cooldown_minutes=5)
+        self.assertEqual("DISPATCHED", st_5_disp)
+        self.assertFalse(sup_5_d)
+        self.assertTrue(eq_5_d)
+
     def test_stopwatch_latency_calculation(self):
-        """FR-5 / E-7: Verify stopwatch latency calculation for T0=0.0s, T1=2.3s, T2=8.1s, T3=18.4s.
-
-        Total elapsed time t_total = 18.4s <= 60.0s.
-        """
+        """FR-5 / E-7: Verify stopwatch latency calculation for T0=0.0s, T1=2.3s, T2=8.1s, T3=18.4s."""
         t0 = 0.0
         t1 = 2.3
         t2 = 8.1
@@ -102,13 +119,13 @@ class TestAlertStopwatch(unittest.TestCase):
 
     def test_allowlist_validation_success(self):
         """FR-2: Valid configured email passes allowlist validation."""
-        os.environ["HLS_ALERT_EMAIL"] = "joey@jbatl.dev"
-        self.assertEqual("joey@jbatl.dev", trigger_mod.validate_recipient_allowlist())
-        self.assertEqual("joey@jbatl.dev", trigger_mod.validate_recipient_allowlist("joey@jbatl.dev"))
+        os.environ["HLS_ALERT_EMAIL"] = "alerts@example.com"
+        self.assertEqual("alerts@example.com", trigger_mod.validate_recipient_allowlist())
+        self.assertEqual("alerts@example.com", trigger_mod.validate_recipient_allowlist("alerts@example.com"))
 
     def test_allowlist_validation_unauthorized_rejection(self):
         """FR-2 / E-3: Supplying non-allowlisted email raises SystemExit(2)."""
-        os.environ["HLS_ALERT_EMAIL"] = "joey@jbatl.dev"
+        os.environ["HLS_ALERT_EMAIL"] = "alerts@example.com"
         with self.assertRaises(SystemExit) as cm:
             trigger_mod.validate_recipient_allowlist("attacker@evil.com")
         self.assertEqual(2, cm.exception.code)
@@ -136,7 +153,7 @@ class TestAlertStopwatch(unittest.TestCase):
     def test_activator_reflex_definition_schema(self):
         """FR-3: Reflex entities contain executionIntervalInSeconds = 60 and no isStopped."""
         entities, b64 = activator_mod.build_reflex_entities(
-            alert_email="joey@jbatl.dev",
+            alert_email="alerts@example.com",
             kql_db_id="kql-123",
             workspace_id="ws-456",
             execution_interval_seconds=60,
@@ -153,7 +170,7 @@ class TestAlertStopwatch(unittest.TestCase):
 
     def test_stateful_alert_rule_definition(self):
         """FR-3 / FR-4: Definition models Device object, alert_active attribute, and AttributeTrigger."""
-        recipient = "joey@jbatl.dev"
+        recipient = "alerts@example.com"
         entities, _ = activator_mod.build_reflex_entities(
             alert_email=recipient,
             kql_db_id="kql-123",
@@ -219,7 +236,7 @@ class TestAlertStopwatch(unittest.TestCase):
     def test_cooldown_minutes_parameterizes_kql_query(self):
         """FR-3: --cooldown-minutes parameterizes fn_ClinicalAlerts window in KQL query."""
         entities_15, _ = activator_mod.build_reflex_entities(
-            alert_email="joey@jbatl.dev",
+            alert_email="alerts@example.com",
             kql_db_id="kql-1",
             workspace_id="ws-1",
             cooldown_minutes=15,
@@ -230,7 +247,7 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertIn("ago(60m)", query_15)
 
         entities_90, _ = activator_mod.build_reflex_entities(
-            alert_email="joey@jbatl.dev",
+            alert_email="alerts@example.com",
             kql_db_id="kql-1",
             workspace_id="ws-1",
             cooldown_minutes=90,
@@ -244,7 +261,7 @@ class TestAlertStopwatch(unittest.TestCase):
         """Deploy-All -AlertTierThreshold: the KQL source emails only tiers at or above the threshold."""
         def tier_filter(min_tier: str) -> str:
             entities, _ = activator_mod.build_reflex_entities(
-                alert_email="joey@jbatl.dev", kql_db_id="kql-1", workspace_id="ws-1", min_tier=min_tier,
+                alert_email="alerts@example.com", kql_db_id="kql-1", workspace_id="ws-1", min_tier=min_tier,
             )
             query = next(e for e in entities if e.get("type") == "kqlSource-v1")["payload"]["query"]["queryString"]
             return next(line.strip() for line in query.splitlines() if "where alert_tier in" in line)
@@ -272,11 +289,12 @@ class TestAlertStopwatch(unittest.TestCase):
             self.assertEqual(2, cm.exception.code)
 
         # Should exit with code 2 if unauthorized recipient provided
-        os.environ["HLS_ALERT_EMAIL"] = "joey@jbatl.dev"
+        os.environ["HLS_ALERT_EMAIL"] = "alerts@example.com"
         with patch("scripts.deploy_clinical_activator.get_fabric_token", side_effect=AssertionError("Network called!")):
             with self.assertRaises(SystemExit) as cm:
                 activator_mod.deploy_activator(email="attacker@evil.com", dry_run=False)
             self.assertEqual(2, cm.exception.code)
+
     @patch("scripts.deploy_clinical_activator.requests.get")
     def test_lro_polling_success(self, mock_get):
         """FR-3: LRO polling succeeds when operation returns status Succeeded."""
@@ -303,7 +321,7 @@ class TestAlertStopwatch(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             trigger_mod.run_trigger(
                 patient_id="TCGA-G6-A8L6",
-                email="joey@jbatl.dev",
+                email="alerts@example.com",
                 dry_run=False,
                 live=True,
                 eventhub_namespace="",
@@ -317,19 +335,32 @@ class TestAlertStopwatch(unittest.TestCase):
         kql_resp = MagicMock()
         kql_resp.status_code = 500
         fake_time = [100.0]
+
         def advancing_clock():
             val = fake_time[0]
             fake_time[0] += 16.0
             return val
 
+        kql_recent_resp = MagicMock()
+        kql_recent_resp.status_code = 200
+        kql_recent_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2026-11-13T00:00:00.000Z"]]}]
+
+        def mock_live_post(url, **kw):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kw.get("json", {}).get("csl", "")
+            if "ago(55m)" in csl:
+                return kql_recent_resp
+            return kql_resp
+
         with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
-             patch("scripts.trigger_spo2_alert.requests.post", side_effect=lambda url, **kw: eh_resp if "servicebus" in url else kql_resp), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_live_post), \
              patch("scripts.trigger_spo2_alert.requests.get", return_value=kql_resp), \
              patch("scripts.trigger_spo2_alert.time.sleep"), \
              patch("scripts.trigger_spo2_alert.time.time", side_effect=advancing_clock):
             res = trigger_mod.run_trigger(
                 patient_id="TCGA-G6-A8L6",
-                email="joey@jbatl.dev",
+                email="alerts@example.com",
                 dry_run=False,
                 live=True,
                 eventhub_namespace="ns-test",
@@ -345,7 +376,7 @@ class TestAlertStopwatch(unittest.TestCase):
     def test_split_event_wiring_and_entity_graph(self):
         """FR-3 / R-1: SplitEvent links Device object to SourceEvent via IdentityPartAttribute device_id."""
         entities, _ = activator_mod.build_reflex_entities(
-            alert_email="joey@jbatl.dev",
+            alert_email="alerts@example.com",
             kql_db_id="kql-123",
             workspace_id="ws-456",
         )
@@ -402,7 +433,7 @@ class TestAlertStopwatch(unittest.TestCase):
             self.assertGreaterEqual(expected_lookback, 60)
 
             entities, _ = activator_mod.build_reflex_entities(
-                alert_email="joey@jbatl.dev",
+                alert_email="alerts@example.com",
                 kql_db_id="kql-1",
                 workspace_id="ws-1",
                 cooldown_minutes=cd,
@@ -431,81 +462,81 @@ class TestAlertStopwatch(unittest.TestCase):
             # build_reflex_entities raises ValueError
             with self.assertRaises(ValueError):
                 activator_mod.build_reflex_entities(
-                    alert_email="joey@jbatl.dev",
+                    alert_email="alerts@example.com",
                     kql_db_id="kql-1",
                     workspace_id="ws-1",
                     cooldown_minutes=invalid_cd,
                 )
 
     def test_dedupe_sequences(self):
-        """FR-4 / R-2: Dedupe sequences 0/3/12 min (DISPATCHED, SUPPRESSED, SUPPRESSED) and 0/15 min (DISPATCHED, DISPATCHED)."""
-        device_id = "MASIMO-RADIUS7-0101"
-
-        # Sequence 1: 0, 3, 12 min -> DISPATCHED, SUPPRESSED, SUPPRESSED
-        history_s1: Dict[str, float] = {}
+        """FR-4 / R-2: Dedupe sequences (DISPATCHED, SUPPRESSED_DEDUPE, UNCERTAIN_BOUNDARY, DISPATCHED)."""
         t_base = 10000.0
 
-        # t = 0 min
+        # Sequence 1: Initial alert at t = 0 min (no previous alert) -> DISPATCHED
         res_0 = trigger_mod.run_trigger(
             patient_id="TCGA-G6-A8L6",
-            email="joey@jbatl.dev",
+            email="alerts@example.com",
             dry_run=True,
             current_time_epoch=t_base,
-            history=history_s1,
+            previous_alert_epoch=None,
         )
         self.assertEqual("DISPATCHED", res_0["status"])
         self.assertFalse(res_0["suppressed_by_dedupe"])
         self.assertTrue(res_0["email_queued"])
+        self.assertEqual("completed", next(b["status"] for b in res_0["beats"] if b["id"] == "activator_dispatched"))
 
-        # t = 3 min (180 s) -> SUPPRESSED
+        # Sequence 2: Second drop at t = 3 min (180 s) -> SUPPRESSED_DEDUPE
         res_3 = trigger_mod.run_trigger(
             patient_id="TCGA-G6-A8L6",
-            email="joey@jbatl.dev",
+            email="alerts@example.com",
             dry_run=True,
             current_time_epoch=t_base + 180.0,
-            history=history_s1,
+            previous_alert_epoch=t_base,
         )
         self.assertEqual("SUPPRESSED_DEDUPE", res_3["status"])
         self.assertTrue(res_3["suppressed_by_dedupe"])
         self.assertFalse(res_3["email_queued"])
         self.assertEqual("suppressed", next(b["status"] for b in res_3["beats"] if b["id"] == "activator_dispatched"))
 
-        # t = 12 min (720 s) -> SUPPRESSED (3 min drop extended cooldown to 13 min)
+        # Sequence 3: Drop at t = 10 min (600 s) within boundary window [590s, 670s] -> UNCERTAIN_BOUNDARY
+        res_10 = trigger_mod.run_trigger(
+            patient_id="TCGA-G6-A8L6",
+            email="alerts@example.com",
+            dry_run=True,
+            current_time_epoch=t_base + 600.0,
+            previous_alert_epoch=t_base,
+        )
+        self.assertEqual("UNCERTAIN_BOUNDARY", res_10["status"])
+        self.assertFalse(res_10["suppressed_by_dedupe"])
+        self.assertFalse(res_10["email_queued"])
+        self.assertEqual("uncertain", next(b["status"] for b in res_10["beats"] if b["id"] == "activator_dispatched"))
+        self.assertIn("boundary_notice", res_10)
+
+        # Sequence 4: Drop at t = 12 min (720 s > 670 s) -> DISPATCHED
         res_12 = trigger_mod.run_trigger(
             patient_id="TCGA-G6-A8L6",
-            email="joey@jbatl.dev",
+            email="alerts@example.com",
             dry_run=True,
             current_time_epoch=t_base + 720.0,
-            history=history_s1,
+            previous_alert_epoch=t_base,
         )
-        self.assertEqual("SUPPRESSED_DEDUPE", res_12["status"])
-        self.assertTrue(res_12["suppressed_by_dedupe"])
-        self.assertFalse(res_12["email_queued"])
-        self.assertEqual("suppressed", next(b["status"] for b in res_12["beats"] if b["id"] == "activator_dispatched"))
+        self.assertEqual("DISPATCHED", res_12["status"])
+        self.assertFalse(res_12["suppressed_by_dedupe"])
+        self.assertTrue(res_12["email_queued"])
+        self.assertEqual("completed", next(b["status"] for b in res_12["beats"] if b["id"] == "activator_dispatched"))
 
-        # Sequence 2: 0, 15 min -> DISPATCHED, DISPATCHED
-        history_s2: Dict[str, float] = {}
-        res_0_b = trigger_mod.run_trigger(
+        # Sequence 5: Configurable cooldown (5 minutes = 300s) -> drop at 400s (> 370s) is DISPATCHED
+        res_cd5 = trigger_mod.run_trigger(
             patient_id="TCGA-G6-A8L6",
-            email="joey@jbatl.dev",
+            email="alerts@example.com",
             dry_run=True,
-            current_time_epoch=t_base,
-            history=history_s2,
+            current_time_epoch=t_base + 400.0,
+            previous_alert_epoch=t_base,
+            cooldown_minutes=5,
         )
-        self.assertEqual("DISPATCHED", res_0_b["status"])
-        self.assertFalse(res_0_b["suppressed_by_dedupe"])
-        self.assertTrue(res_0_b["email_queued"])
-
-        res_15 = trigger_mod.run_trigger(
-            patient_id="TCGA-G6-A8L6",
-            email="joey@jbatl.dev",
-            dry_run=True,
-            current_time_epoch=t_base + 900.0,
-            history=history_s2,
-        )
-        self.assertEqual("DISPATCHED", res_15["status"])
-        self.assertFalse(res_15["suppressed_by_dedupe"])
-        self.assertTrue(res_15["email_queued"])
+        self.assertEqual("DISPATCHED", res_cd5["status"])
+        self.assertFalse(res_cd5["suppressed_by_dedupe"])
+        self.assertTrue(res_cd5["email_queued"])
 
     def test_eventhub_env_var_fallbacks(self):
         """R-7: Event Hub namespace and name resolve from both standard and underscored env vars."""
@@ -535,6 +566,26 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertEqual("ns-underscored", args2.eventhub_namespace)
         self.assertEqual("hub-underscored", args2.eventhub_name)
 
+    def test_eventhub_post_failure_raises_system_exit(self):
+        """Simulated Event Hub delivery failure exits with code 1 before alert classification."""
+        eh_fail_resp = MagicMock()
+        eh_fail_resp.status_code = 500
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", return_value=eh_fail_resp):
+            with self.assertRaises(SystemExit) as cm:
+                trigger_mod.run_trigger(
+                    patient_id="TCGA-G6-A8L6",
+                    email="alerts@example.com",
+                    dry_run=False,
+                    live=True,
+                    eventhub_namespace="ns-test",
+                    resource_group="rg-test",
+                    eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                    previous_alert_epoch=100.0,
+                )
+            self.assertEqual(1, cm.exception.code)
+
     def test_baseline_seeding_logic(self):
         """Question 3: Live mode sends baseline if no telemetry in last 55m and waits >=70s; skips baseline if recent telemetry exists."""
         eh_resp = MagicMock()
@@ -550,24 +601,28 @@ class TestAlertStopwatch(unittest.TestCase):
         kql_poll_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2026-11-13T00:00:00.000Z"]]}]
 
         sent_payloads = []
+        kql_csl_queries = []
+
         def mock_post(url, **kwargs):
             if "servicebus" in url:
                 data = json.loads(kwargs.get("data", b"{}").decode("utf-8"))
                 sent_payloads.append(data)
                 return eh_resp
-            # First query is 55m check (returns empty), subsequent queries return a row
             csl = kwargs.get("json", {}).get("csl", "")
+            kql_csl_queries.append(csl)
             if "ago(55m)" in csl:
                 return kql_empty_resp
             return kql_poll_resp
 
         clock_ticks = [100.0]
+
         def mock_clock():
             val = clock_ticks[0]
             clock_ticks[0] += 1.0
             return val
 
         sleep_calls = []
+
         def mock_sleep(secs):
             sleep_calls.append(secs)
             clock_ticks[0] += secs
@@ -577,7 +632,7 @@ class TestAlertStopwatch(unittest.TestCase):
              patch("scripts.trigger_spo2_alert.requests.get", return_value=kql_empty_resp):
             res_a = trigger_mod.run_trigger(
                 patient_id="TCGA-G6-A8L6",
-                email="joey@jbatl.dev",
+                email="alerts@example.com",
                 dry_run=False,
                 live=True,
                 eventhub_namespace="ns-test",
@@ -585,6 +640,7 @@ class TestAlertStopwatch(unittest.TestCase):
                 eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
                 sleep_fn=mock_sleep,
                 time_fn=mock_clock,
+                previous_alert_epoch=10.0,
             )
 
         self.assertTrue(res_a["baseline_seeded"])
@@ -596,9 +652,15 @@ class TestAlertStopwatch(unittest.TestCase):
         total_slept = sum(sleep_calls)
         self.assertGreaterEqual(total_slept, 70.0)
 
+        # Verify baseline poll queries exact timestamp
+        base_poll_csl = next((c for c in kql_csl_queries if "todouble(telemetry.spo2) == 97.0" in c), None)
+        self.assertIsNotNone(base_poll_csl)
+        self.assertIn(sent_payloads[0]["timestamp"], base_poll_csl)
+
         # Case B: Recent telemetry in last 55m -> no baseline sent, baseline_seeded = False
         sent_payloads.clear()
         sleep_calls.clear()
+        kql_csl_queries.clear()
         clock_ticks[0] = 100.0
 
         kql_recent_resp = MagicMock()
@@ -617,7 +679,7 @@ class TestAlertStopwatch(unittest.TestCase):
              patch("scripts.trigger_spo2_alert.requests.get", return_value=kql_empty_resp):
             res_b = trigger_mod.run_trigger(
                 patient_id="TCGA-G6-A8L6",
-                email="joey@jbatl.dev",
+                email="alerts@example.com",
                 dry_run=False,
                 live=True,
                 eventhub_namespace="ns-test",
@@ -625,11 +687,110 @@ class TestAlertStopwatch(unittest.TestCase):
                 eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
                 sleep_fn=mock_sleep,
                 time_fn=mock_clock,
+                previous_alert_epoch=10.0,
             )
 
         self.assertFalse(res_b["baseline_seeded"])
         self.assertEqual(1, len(sent_payloads))
         self.assertEqual(84.0, sent_payloads[0]["telemetry"]["spo2"])
         self.assertNotIn(70.0, sleep_calls)
+
+    def test_baseline_polling_deadline_expiry_exits_1(self):
+        """Baseline polling deadline expiry exits with code 1."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+        kql_empty_resp = MagicMock()
+        kql_empty_resp.status_code = 200
+        kql_empty_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": []}]
+
+        fake_clock = [100.0]
+
+        def fast_clock():
+            val = fake_clock[0]
+            fake_clock[0] += 15.0
+            return val
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=lambda url, **kw: eh_resp if "servicebus" in url else kql_empty_resp):
+            with self.assertRaises(SystemExit) as cm:
+                trigger_mod.run_trigger(
+                    patient_id="TCGA-G6-A8L6",
+                    email="alerts@example.com",
+                    dry_run=False,
+                    live=True,
+                    eventhub_namespace="ns-test",
+                    resource_group="rg-test",
+                    eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                    sleep_fn=lambda _: None,
+                    time_fn=fast_clock,
+                )
+            self.assertEqual(1, cm.exception.code)
+
+    def test_settle_seconds_invokes_sleep_before_drop(self):
+        """--settle-seconds parameter delays execution by configured seconds before baseline and drop."""
+        sleep_calls = []
+
+        def mock_sleep(secs):
+            sleep_calls.append(secs)
+
+        res = trigger_mod.run_trigger(
+            patient_id="TCGA-G6-A8L6",
+            email="alerts@example.com",
+            dry_run=True,
+            settle_seconds=70.0,
+            sleep_fn=mock_sleep,
+        )
+        self.assertIn(70.0, sleep_calls)
+        self.assertEqual("DISPATCHED", res["status"])
+
+    def test_drop_payload_timestamp_matches_t0(self):
+        """SpO2 drop payload timestamp matches t0_str and is generated at drop time."""
+        res = trigger_mod.run_trigger(
+            patient_id="TCGA-G6-A8L6",
+            email="alerts@example.com",
+            dry_run=True,
+            current_time_epoch=1234567.89,
+        )
+        payload_ts = res["payload"]["timestamp"]
+        beat_0_ts = res["beats"][0]["timestamp"]
+        self.assertEqual(payload_ts, beat_0_ts)
+        self.assertIn("Z", payload_ts)
+
+    def test_kql_query_uses_configured_cooldown_in_t2(self):
+        """fn_ClinicalAlerts query in T2 uses configured cooldown_minutes."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+        kql_queries = []
+        kql_resp = MagicMock()
+        kql_resp.status_code = 200
+        kql_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2026-11-13T00:00:00.000Z"]]}]
+
+        def capture_post(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            kql_queries.append(csl)
+            return kql_resp
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=capture_post), \
+             patch("scripts.trigger_spo2_alert.requests.get", return_value=kql_resp):
+            trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                cooldown_minutes=25,
+                previous_alert_epoch=10.0,
+            )
+
+        t2_query = next((q for q in kql_queries if "fn_ClinicalAlerts(25)" in q), None)
+        self.assertIsNotNone(t2_query)
+        self.assertIn("where tostring(device_id) == 'MASIMO-RADIUS7-0101'", t2_query)
+
+
 if __name__ == "__main__":
     unittest.main()
