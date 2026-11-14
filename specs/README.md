@@ -363,14 +363,13 @@ This specification defines the complete, verified component architecture of the 
   - `hosted/infra/main.bicep`: Infrastructure as Code ARM template.
   - `hosted/Deploy-HostedOrchestrator.ps1`: Operator release and deployment automation.
   - `hosted/HostedDeployHelper.psm1`: Profile and domain resolution helpers.
-  - `hosted/profiles/jbatl.psd1`: JBATL reference deployment profile.
-  - `hosted/profiles/example.psd1`: Template deployment profile.
+  - `hosted/profiles/example.psd1`: Template deployment profile. Operator profiles stay outside Git (`.gitignore` excludes every other `hosted/profiles/*.psd1`).
 - **Inputs and Configuration**:
   - Public URL: `https://hls.jbatl.dev`.
   - Resource group: `rg-hls-deployer` (westus2).
   - Gateway: `hls-gateway` with external HTTPS ingress and custom domain.
   - Sandboxes: `hls-sbx-{user.key}` (where `user.key` is first 12 hex chars of SHA256(`tid:oid`)), 2 vCPU / 4 GiB, max 5 concurrent.
-  - `-DeploymentProfile`: Reference PSD1 profiles (`hosted/profiles/jbatl.psd1`, `example.psd1`).
+  - `-DeploymentProfile`: A profile name resolved under `hosted/profiles/` or a path to a `.psd1` file (relative, absolute, or `~`). Operators keep their own profile outside Git, for example `~/.config/hls-hosted/profiles/<name>.psd1`; `hosted/profiles/example.psd1` is the template.
   - `-GitHubRepo`: GitHub repository (`<owner>/<repo>`), verified with `gh` admin access.
   - `-DnsZone`: Cloudflare DNS zone for automated custom domain DNS.
   - Parameterized names: `-Registry`, `-Vault`, `-Storage`, defaulting to deterministic names (`acrhls<hash>`, `kv-hls-<hash>`, `sthls<hash>`).
