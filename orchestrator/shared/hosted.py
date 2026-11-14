@@ -99,12 +99,11 @@ def _hkdf(material: bytes, salt: bytes, info: bytes) -> bytes:
 
 
 def _derive_seal_keys() -> list[bytes]:
-    """Return ``[current, *legacy]`` AES keys for the auth seal.
+    """Return ``[current]`` AES key for the auth seal.
 
-    The current key is derived from the per-sandbox ``HLS_GATEWAY_KEY`` secret, which only lives in this
+    The key is derived from the per-sandbox ``HLS_GATEWAY_KEY`` secret, which only lives in this
     container's environment, with ``tid:oid`` bound in as HKDF info. Every sandbox can reach the shared
     Azure Files root, so a key derived from ``tid:oid`` alone lets one user decrypt another's refresh token.
-    The legacy keys exist only so ``restore_azure_auth_cache`` can migrate an older seal, then re-seal it.
     """
     tid = os.environ.get("HLS_SANDBOX_USER_TID", "").strip().lower()
     oid = os.environ.get("HLS_SANDBOX_USER_OID", "").strip().lower()
@@ -114,10 +113,7 @@ def _derive_seal_keys() -> list[bytes]:
     identity = f"{tid}:{oid}".encode("utf-8")
     salt = hashlib.sha256(identity).digest()
     current = _hkdf(gw_key.encode("utf-8"), salt, b"hls-sandbox-azure-auth-seal-v3:" + identity)
-    legacy_info = b"hls-sandbox-azure-auth-seal-v1"
-    legacy = [_hkdf(f"hls-seal-v2:{tid}:{oid}".encode("utf-8"), salt, legacy_info),
-              _hkdf(gw_key.encode("utf-8"), salt, legacy_info)]
-    return [current, *legacy]
+    return [current]
 
 
 def seal_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None = None) -> bool:
@@ -183,11 +179,9 @@ def restore_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None 
             return False
         nonce, ciphertext = blob[4:16], blob[16:]
         plaintext = None
-        used = -1
-        for index, key in enumerate(keys):
+        for key in keys:
             try:
                 plaintext = zlib.decompress(AESGCM(key).decrypt(nonce, ciphertext, b"hls-azure-auth-v1"))
-                used = index
                 break
             except Exception:
                 continue
@@ -210,9 +204,6 @@ def restore_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None 
             azps_file = cfg_dir / "azps-context.json"
             azps_file.write_text(json.dumps(azps), encoding="utf-8")
             azps_file.chmod(0o600)
-        if used > 0 and not seal_azure_auth_cache(cfg_dir, data_dir):
-            # A seal under a legacy key must not outlive the migration: the shared root exposes it.
-            seal_file.unlink(missing_ok=True)
         return True
     except Exception:
         return False

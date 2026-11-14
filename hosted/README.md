@@ -6,7 +6,7 @@ The hosted deployer runs the same FastAPI backend, React UI and deployment scrip
 
 Admission to any hosted deployment evaluates the gateway's boolean access rule (`hosted/gateway/policy.py:104-105`): a user is admitted iff `((tid, oid) in HLS_ALLOWED_USERS or (tid, email) in HLS_ALLOWED_USERS or tid in HLS_ALLOWED_TENANTS)`. Because `tid` is the user's home tenant, B2B guest accounts are not admitted by a tenant entry.
 
-The reference deployment at **https://hls.jbatl.dev** admits **Microsoft employees** (`microsoft.com` accounts authenticated in the Microsoft Entra tenant `72f988bf-86f1-41af-91ab-2d7cd011db47`) only for now, plus three specific operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, and `jbrakefield@microsoft.com` via `HLS_ALLOWED_USERS`).
+The reference deployment at **https://hls.jbatl.dev** admits accounts whose home tenant is the Microsoft corporate tenant `72f988bf-86f1-41af-91ab-2d7cd011db47` (`microsoft.com` work accounts) plus three named operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, and `jbrakefield@microsoft.com` via `HLS_ALLOWED_USERS`).
 
 Anyone who deploys their own orchestrator from this repository approves their own domains, tenants, or users:
 - **Whole-tenant approval via `-AllowedDomains <domain>` or `-AllowedTenants <tenantId>`**: `-AllowedDomains` resolves each domain at deploy time through Microsoft OpenID discovery (`https://login.microsoftonline.com/<domain>/v2.0/.well-known/openid-configuration`) and admits all accounts authenticated within that Entra tenant. Consumer Microsoft-account tenants (`9188040d-6c67-4c5b-b112-36a304b66dad` and `f8cdef31-a31e-4b4a-93e4-5f571e91255a`) are refused by design. The gateway itself maintains only tenant GUID and user allowlists; it evaluates no runtime domain rules.
@@ -50,7 +50,8 @@ Parameter precedence:
    - `-AllowedUsers` explicitly sets or replaces allowed users. Pass `''` to clear all allowed users.
    - `-AllowedTenants` explicitly sets or replaces allowed tenants. Pass `''` to clear all allowed tenants.
    - `-AllowedDomains` resolves domains to tenant IDs. The script adds resolved tenant IDs to the allowed tenants.
-2. Live gateway configuration is authoritative on redeploy when environment variables exist.
+2. Live gateway configuration is authoritative on redeploy.
+   - Profile `AllowedUsers` and `AllowedTenants` never apply on redeploy; live values are authoritative (including absent or empty) unless explicit parameters are passed.
    - The script preserves live `HLS_ALLOWED_USERS` and `HLS_ALLOWED_TENANTS` values when you do not pass those parameters.
    - The script preserves empty live allowlists.
    - The script does not apply profile `AllowedDomains` on redeploy unless you pass `-AllowedDomains` on the command line.
@@ -65,12 +66,12 @@ To revoke access so it sticks across future redeployments:
 - To revoke all tenant access: run with `-AllowedTenants ''` (or update `HLS_ALLOWED_TENANTS=""` via Azure CLI).
 - To revoke all user access: run with `-AllowedUsers ''` (or update `HLS_ALLOWED_USERS=""` via Azure CLI).
 
-The live gateway configuration is authoritative. Future profile redeployments keep the empty allowlist. They do not re-add profile domains or users.
+The live gateway configuration is authoritative. Future profile redeployments keep the empty allowlist. They do not re-add profile domains or users. `-SkipInfra` ignores allowlist parameters because it only updates container images and preserves existing container environment variables.
 ### WardFlow cardiology dependency
 
 The core HLS accelerator (Phases 1–7 medallion lakehouse, FHIR synthetic ingestion, Rayfin imaging, and Databricks) is open source. The optional cardiology persona app (`caldova-cardio`) resides in a separate private repository.
 
-- **Forks without WardFlow**: Pass `-WardflowCommit none` or leave `-WardflowPath` unset. The deployment builds an empty bundle `hls-wardflow-bundle:none`. The base accelerator and all other add-ons work normally; if cardiology is selected, it fails fast in the add-on execution step. The script defaults `WardflowCommit` to `none` only when neither `WardflowPath` nor `WardflowCommit` is set. If `WardflowPath` is set but the directory is missing or not a git checkout, the script halts with an error.
+- **Forks without WardFlow**: Pass `-WardflowCommit none` or leave `-WardflowPath` unset. The deployment builds an empty bundle `hls-wardflow-bundle:none`. The base accelerator and all other add-ons work normally; if cardiology is selected, it fails fast in the add-on execution step. The script defaults `WardflowCommit` to `none` only when neither `WardflowPath` nor `WardflowCommit` is set. When a WardFlow bundle must be published or resolved, if `WardflowPath` is set but the directory is missing or not a git checkout, the script halts with an error. Runs that do not publish or resolve a bundle (such as `-SkipImages` or `-WardflowCommit none` without `-PublishWardflowBundle`) do not check `WardflowPath`.
 - **Operators with WardFlow**: Check out WardFlow locally, point `-WardflowPath` to it, and pass `-PublishWardflowBundle`. The script packages `caldova-cardio` and `rayfin-wardflow-persona-app`, publishing `hls-wardflow-bundle:<commit>` to ACR and setting the GitHub `WARDFLOW_REF` variable for CI releases. Both target paths must exist at the target commit. The script updates `WARDFLOW_REF` only on an explicit `-PublishWardflowBundle`. It never overwrites an existing 40-character commit SHA with `none`.
 
 ### Initial bootstrap command
@@ -90,8 +91,8 @@ Without a custom domain or Cloudflare token, the gateway is accessible via its d
 Joey's live reference deployment uses the checked-in profile `hosted/profiles/jbatl.psd1`:
 
 ```powershell
-az login --use-device-code --tenant c77e97fc-1859-4575-8c8b-53d74bc35a63
-az account set --subscription 0525a464-e087-4084-a24e-a90396a83c15
+az login --use-device-code --tenant <tenant-id>
+az account set --subscription <subscription-id>
 
 # Full redeployment with bootstrap and WardFlow bundling
 ./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile jbatl -BootstrapEntra -PublishWardflowBundle
@@ -127,7 +128,7 @@ az containerapp update \
   --resource-group rg-hls-deployer \
   --name hls-gateway \
   --set-env-vars \
-    'HLS_ALLOWED_USERS=8d038e6a-9b7d-4cb8-bbcf-e84dff156478:joey@brakekat.com,c77e97fc-1859-4575-8c8b-53d74bc35a63:joey@jbatl.dev,72f988bf-86f1-41af-91ab-2d7cd011db47:jbrakefield@microsoft.com' \
+    'HLS_ALLOWED_USERS=<tenant-id>:<email>,<tenant-id>:<email>' \
     'HLS_ALLOWED_TENANTS=72f988bf-86f1-41af-91ab-2d7cd011db47'
 ```
 
