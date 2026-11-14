@@ -1249,6 +1249,18 @@ def _has_live_worker(instance_id: str) -> bool:
     return _teardown_worker_live(instance_id) or any(not task.done() for task in _addon_tasks.get(instance_id, ()))
 
 
+def _holds_local_work(instance_id: str, record: dict | None) -> bool:
+    """True while history must keep the record: a live worker, or a local Running/Pending run.
+
+    Removing such a record would hide the work from ``_require_estate_idle`` and admit a conflicting run.
+    """
+    if _has_live_worker(instance_id):
+        return True
+    if record is None:
+        return False
+    return record.get("runtimeStatus") in {"Running", "Pending"} and not (record.get("customStatus") or {}).get("importedFrom")
+
+
 def _estate_key(name: str | None) -> str:
     return (name or "").strip().casefold()
 
@@ -3361,9 +3373,11 @@ async def reconcile_teardowns_endpoint():
 
 @app.delete("/api/deploy/{instance_id}")
 async def delete_deployment_endpoint(instance_id: str):
-    """Remove a deployment from history."""
-    if instance_id in deployments:
-        del deployments[instance_id]
+    """Remove a deployment from history; refuse (409) while it still has active work."""
+    # No await from this check to the removal: a worker cannot start between them on the event loop.
+    if _holds_local_work(instance_id, deployments.get(instance_id) or get_deployment(instance_id)):
+        raise HTTPException(409, "Deployment still has active work; wait for it to finish before removing it from history")
+    deployments.pop(instance_id, None)
     if db_delete_deployment(instance_id):
         logger.info("Deployment %s removed from history", instance_id)
         return {"message": "Deleted"}
@@ -3372,9 +3386,18 @@ async def delete_deployment_endpoint(instance_id: str):
 
 @app.post("/api/deployments/clear")
 async def clear_all_deployments_endpoint():
-    """Clear all deployment history."""
-    count = db_clear_all()
-    deployments.clear()
+    """Clear deployment history, retaining records that still have active work."""
+    # No await from the liveness check to the removal, so no worker can start or end unseen between them.
+    records = {record["instanceId"]: record for record in db_list_deployments()}
+    records.update(deployments)
+    retained = {instance_id for instance_id, record in records.items() if _holds_local_work(instance_id, record)}
+    if retained:
+        count = sum(1 for instance_id in records if instance_id not in retained and db_delete_deployment(instance_id))
+        logger.info("Retained %d deployment(s) with active work in history", len(retained))
+    else:
+        count = db_clear_all()
+    for instance_id in [i for i in deployments if i not in retained]:
+        del deployments[instance_id]
     logger.info("Cleared %d deployments from history", count)
     return {"message": f"Cleared {count} deployments"}
 
