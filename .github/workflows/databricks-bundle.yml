@@ -4,10 +4,12 @@ name: Databricks bundle tests
   push:
     paths:
       - 'azure-databricks/**'
+      - 'rayfin-imaging/local/fixtures/databricks_proof.json'
       - '.github/workflows/databricks-bundle.yml'
   pull_request:
     paths:
       - 'azure-databricks/**'
+      - 'rayfin-imaging/local/fixtures/databricks_proof.json'
       - '.github/workflows/databricks-bundle.yml'
 
 permissions:
