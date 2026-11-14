@@ -32,7 +32,7 @@ class MaterializeDimPatientTests(unittest.TestCase):
         self.addCleanup(sys.modules.pop, "materialize_claims_quality_under_test", None)
 
     def test_missing_table_is_skipped_and_listed(self) -> None:
-        """Case (a): A missing table is skipped and listed in output, and dim_patient is built from other tables."""
+        """Case (a): A missing optional table is skipped and listed in output, and dim_patient is built from other tables."""
         mock_spark = MagicMock()
 
         class FakeAnalysisException(Exception):
@@ -47,8 +47,8 @@ class MaterializeDimPatientTests(unittest.TestCase):
         ]
 
         def fake_table(table_name):
-            if "agg_quality_measures" in table_name:
-                raise FakeAnalysisException("Table not found: agg_quality_measures")
+            if "agg_medication_adherence" in table_name:
+                raise FakeAnalysisException("Table not found: agg_medication_adherence")
             if "care_gaps" in table_name:
                 return mock_care_gaps
             return MagicMock(columns=[])
@@ -64,13 +64,13 @@ class MaterializeDimPatientTests(unittest.TestCase):
             rows = self.mod.materialize_dim_patient(
                 mock_spark,
                 "gold",
-                patient_source_tables=["agg_quality_measures", "care_gaps"],
+                patient_source_tables=["agg_medication_adherence", "care_gaps"],
             )
 
         output = stdout.getvalue()
-        self.assertIn("agg_quality_measures", output)
+        self.assertIn("agg_medication_adherence", output)
         self.assertIn("Skipping missing table", output)
-        self.assertIn("Skipped missing patient source tables: agg_quality_measures", output)
+        self.assertIn("Skipped missing patient source tables: agg_medication_adherence", output)
         self.assertEqual(rows, [("patient_1",), ("patient_2",)])
         mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_called_once_with(
             "gold.dim_patient"
@@ -117,16 +117,27 @@ class MaterializeDimPatientTests(unittest.TestCase):
         self.assertIn("Failed to count rows", str(ctx.exception))
 
     def test_missing_table_error_class_is_skipped(self) -> None:
-        """Spark AnalysisException with TABLE_OR_VIEW_NOT_FOUND error class is skipped."""
+        """Spark AnalysisException with TABLE_OR_VIEW_NOT_FOUND error class is skipped for optional table."""
         mock_spark = MagicMock()
 
         class FakeAnalysisException(Exception):
             def getErrorClass(self):
                 return "TABLE_OR_VIEW_NOT_FOUND"
 
-        mock_spark.read.format.return_value.table.side_effect = FakeAnalysisException(
-            "Table not found"
-        )
+        mock_care_gaps = MagicMock()
+        mock_care_gaps.columns = ["patient_id"]
+        mock_care_gaps.select.return_value.filter.return_value.distinct.return_value.collect.return_value = [
+            ("patient_1",),
+        ]
+
+        def fake_table(table_name):
+            if "agg_medication_adherence" in table_name:
+                raise FakeAnalysisException("Table not found: agg_medication_adherence")
+            if "care_gaps" in table_name:
+                return mock_care_gaps
+            return MagicMock(columns=[])
+
+        mock_spark.read.format.return_value.table.side_effect = fake_table
 
         mock_df = MagicMock()
         mock_spark.createDataFrame.return_value = mock_df
@@ -137,14 +148,14 @@ class MaterializeDimPatientTests(unittest.TestCase):
             rows = self.mod.materialize_dim_patient(
                 mock_spark,
                 "gold",
-                patient_source_tables=["agg_quality_measures"],
+                patient_source_tables=["agg_medication_adherence", "care_gaps"],
             )
 
         output = stdout.getvalue()
-        self.assertIn("agg_quality_measures", output)
+        self.assertIn("agg_medication_adherence", output)
         self.assertIn("Skipping missing table", output)
-        self.assertIn("Skipped missing patient source tables: agg_quality_measures", output)
-        self.assertEqual(rows, [])
+        self.assertIn("Skipped missing patient source tables: agg_medication_adherence", output)
+        self.assertEqual(rows, [("patient_1",)])
 
     def test_read_non_missing_error_fails_and_no_table_written(self) -> None:
         """Read non-missing error raises RuntimeError naming table and writes no table."""
@@ -172,16 +183,29 @@ class MaterializeDimPatientTests(unittest.TestCase):
         mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
 
     def test_missing_table_path_not_found_is_skipped(self) -> None:
-        """Spark AnalysisException with PATH_NOT_FOUND (OneLake read route) is skipped."""
+        """Spark AnalysisException with PATH_NOT_FOUND (OneLake read route) is skipped for optional table."""
         mock_spark = MagicMock()
 
         class FakePathNotFoundException(Exception):
             def getErrorClass(self):
                 return "PATH_NOT_FOUND"
 
-        mock_spark.read.format.return_value.table.side_effect = FakePathNotFoundException(
-            "[PATH_NOT_FOUND] Path does not exist: abfss://.../agg_medication_adherence"
-        )
+        mock_care_gaps = MagicMock()
+        mock_care_gaps.columns = ["patient_id"]
+        mock_care_gaps.select.return_value.filter.return_value.distinct.return_value.collect.return_value = [
+            ("patient_1",),
+        ]
+
+        def fake_table(table_name):
+            if "agg_medication_adherence" in table_name:
+                raise FakePathNotFoundException(
+                    "[PATH_NOT_FOUND] Path does not exist: abfss://.../agg_medication_adherence"
+                )
+            if "care_gaps" in table_name:
+                return mock_care_gaps
+            return MagicMock(columns=[])
+
+        mock_spark.read.format.return_value.table.side_effect = fake_table
 
         mock_df = MagicMock()
         mock_spark.createDataFrame.return_value = mock_df
@@ -192,14 +216,14 @@ class MaterializeDimPatientTests(unittest.TestCase):
             rows = self.mod.materialize_dim_patient(
                 mock_spark,
                 "gold",
-                patient_source_tables=["agg_medication_adherence"],
+                patient_source_tables=["agg_medication_adherence", "care_gaps"],
             )
 
         output = stdout.getvalue()
         self.assertIn("agg_medication_adherence", output)
         self.assertIn("Skipping missing table", output)
         self.assertIn("Skipped missing patient source tables: agg_medication_adherence", output)
-        self.assertEqual(rows, [])
+        self.assertEqual(rows, [("patient_1",)])
 
     def test_invalid_delta_folder_without_delta_log_fails(self) -> None:
         """DELTA_TABLE_NOT_FOUND (existing directory lacking _delta_log) fails and is not skipped."""
@@ -251,6 +275,226 @@ class MaterializeDimPatientTests(unittest.TestCase):
         self.assertIn("Failed to read patient source table", str(ctx.exception))
         mock_out.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
 
+    def test_missing_required_source_fails_and_preserves_dim_patient(self) -> None:
+        """A missing required table fails and preserves existing dim_patient."""
+        mock_spark = MagicMock()
+
+        class FakeAnalysisException(Exception):
+            def getErrorClass(self):
+                return "TABLE_OR_VIEW_NOT_FOUND"
+
+        mock_care_gaps = MagicMock()
+        mock_care_gaps.columns = ["patient_id"]
+        mock_care_gaps.select.return_value.filter.return_value.distinct.return_value.collect.return_value = [
+            ("patient_1",),
+        ]
+
+        def fake_table(table_name):
+            if "agg_quality_measures" in table_name:
+                raise FakeAnalysisException("Table not found: agg_quality_measures")
+            if "care_gaps" in table_name:
+                return mock_care_gaps
+            return MagicMock(columns=[])
+
+        mock_spark.read.format.return_value.table.side_effect = fake_table
+        mock_df = MagicMock()
+        mock_spark.createDataFrame.return_value = mock_df
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.materialize_dim_patient(
+                mock_spark,
+                "gold",
+                patient_source_tables=["agg_quality_measures", "care_gaps"],
+            )
+
+        self.assertIn("agg_quality_measures", str(ctx.exception))
+        self.assertIn("Required patient source table", str(ctx.exception))
+        mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
+
+    def test_all_patient_sources_unavailable_fails_and_preserves_dim_patient(self) -> None:
+        """When all patient sources are unavailable, fail before writing dim_patient."""
+        mock_spark = MagicMock()
+
+        class FakePathNotFoundException(Exception):
+            def getErrorClass(self):
+                return "PATH_NOT_FOUND"
+
+        mock_spark.read.format.return_value.table.side_effect = FakePathNotFoundException(
+            "[PATH_NOT_FOUND] Path does not exist: abfss://.../agg_medication_adherence"
+        )
+        mock_df = MagicMock()
+        mock_spark.createDataFrame.return_value = mock_df
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.materialize_dim_patient(
+                mock_spark,
+                "gold",
+                patient_source_tables=["agg_medication_adherence"],
+            )
+
+        self.assertIn("All patient source tables are unavailable", str(ctx.exception))
+        mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
+
+    def test_patient_source_lacking_patient_id_and_patient_ref_fails_and_preserves_dim_patient(self) -> None:
+        """R-2: A present patient source lacking both patient_id and patient_ref fails and preserves dim_patient."""
+        mock_spark = MagicMock()
+
+        mock_bad_source = MagicMock()
+        mock_bad_source.columns = ["encounter_id", "some_score"]
+
+        mock_care_gaps = MagicMock()
+        mock_care_gaps.columns = ["patient_id"]
+        mock_care_gaps.select.return_value.filter.return_value.distinct.return_value.collect.return_value = [
+            ("patient_1",),
+        ]
+
+        def fake_table(table_name):
+            if "agg_risk_scores" in table_name:
+                return mock_bad_source
+            if "care_gaps" in table_name:
+                return mock_care_gaps
+            return MagicMock(columns=[])
+
+        mock_spark.read.format.return_value.table.side_effect = fake_table
+        mock_df = MagicMock()
+        mock_spark.createDataFrame.return_value = mock_df
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.materialize_dim_patient(
+                mock_spark,
+                "gold",
+                patient_source_tables=["agg_risk_scores", "care_gaps"],
+            )
+
+        self.assertIn("agg_risk_scores", str(ctx.exception))
+        self.assertIn("has no patient_id or patient_ref column", str(ctx.exception))
+        mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
+
+    def test_all_present_sources_empty_fails_and_preserves_dim_patient(self) -> None:
+        """Empty patient sources fail before the write, so the previous dim_patient stays."""
+        mock_spark = MagicMock()
+
+        def empty_source():
+            source = MagicMock()
+            source.columns = ["patient_id"]
+            source.select.return_value.filter.return_value.distinct.return_value.collect.return_value = []
+            source.count.return_value = 0
+            return source
+
+        sources = {"agg_quality_measures": empty_source(), "care_gaps": empty_source()}
+        mock_spark.read.format.return_value.table.side_effect = lambda name: sources[name.split(".")[-1]]
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.materialize_dim_patient(
+                mock_spark,
+                "gold",
+                patient_source_tables=["agg_quality_measures", "care_gaps"],
+            )
+
+        self.assertIn("every patient-level source table is empty", str(ctx.exception))
+        mock_spark.createDataFrame.assert_not_called()
+
+
+class CountOrCreateGoldTableTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_materialize_module()
+        self.mod.F = MagicMock()
+        self.addCleanup(sys.modules.pop, "materialize_claims_quality_under_test", None)
+
+    def test_existing_table_returns_count_without_overwriting(self) -> None:
+        mock_spark = MagicMock()
+        mock_df = MagicMock()
+        mock_df.count.return_value = 150
+        mock_spark.read.format.return_value.table.return_value = mock_df
+
+        count, created = self.mod.count_or_create_gold_table(mock_spark, "gold", "care_gaps")
+        self.assertEqual(count, 150)
+        self.assertFalse(created)
+        mock_spark.read.format.assert_called_with("delta")
+        mock_spark.read.format.return_value.table.assert_called_once_with("gold.care_gaps")
+        mock_spark.createDataFrame.assert_not_called()
+
+    def test_read_failure_preserves_target_and_names_table(self) -> None:
+        """Permission or corruption error on opening table fails and does not create an empty table."""
+        mock_spark = MagicMock()
+        mock_spark.read.format.return_value.table.side_effect = RuntimeError(
+            "AccessDenied: Insufficient permissions to read delta table"
+        )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.count_or_create_gold_table(mock_spark, "gold", "agg_medication_adherence")
+
+        self.assertIn("agg_medication_adherence", str(ctx.exception))
+        self.assertIn("Failed to read gold table", str(ctx.exception))
+        mock_spark.createDataFrame.assert_not_called()
+
+    def test_count_failure_preserves_target_and_names_table(self) -> None:
+        """Action-time / count failure preserves target and raises RuntimeError naming the table."""
+        mock_spark = MagicMock()
+        mock_df = MagicMock()
+        mock_df.count.side_effect = RuntimeError("java.io.FileNotFoundException: corrupted parquet part")
+        mock_spark.read.format.return_value.table.return_value = mock_df
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.count_or_create_gold_table(mock_spark, "gold", "agg_medication_adherence")
+
+        self.assertIn("agg_medication_adherence", str(ctx.exception))
+        self.assertIn("Failed to count rows in gold table", str(ctx.exception))
+        mock_spark.createDataFrame.assert_not_called()
+
+    def test_missing_required_table_fails_and_not_created_empty(self) -> None:
+        """A missing required table fails and is not created as an empty table."""
+        mock_spark = MagicMock()
+
+        class FakeTableNotFoundException(Exception):
+            def getErrorClass(self):
+                return "TABLE_OR_VIEW_NOT_FOUND"
+
+        mock_spark.read.format.return_value.table.side_effect = FakeTableNotFoundException(
+            "Table not found: care_gaps"
+        )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.count_or_create_gold_table(mock_spark, "gold", "care_gaps")
+
+        self.assertIn("care_gaps", str(ctx.exception))
+        self.assertIn("Required gold table 'care_gaps' is missing and cannot be created empty", str(ctx.exception))
+        mock_spark.createDataFrame.assert_not_called()
+
+    def test_missing_optional_table_creates_schema_correct_empty_table_with_error_mode(self) -> None:
+        """A genuine missing optional table creates a schema-correct empty table in mode('error')."""
+        mock_spark = MagicMock()
+
+        class FakePathNotFoundException(Exception):
+            def getErrorClass(self):
+                return "PATH_NOT_FOUND"
+
+        mock_spark.read.format.return_value.table.side_effect = FakePathNotFoundException(
+            "[PATH_NOT_FOUND] abfss://.../agg_medication_adherence"
+        )
+
+        mock_empty_df = MagicMock()
+        mock_spark.createDataFrame.return_value = mock_empty_df
+
+        count, created = self.mod.count_or_create_gold_table(mock_spark, "gold", "agg_medication_adherence")
+        self.assertEqual(count, 0)
+        self.assertTrue(created)
+
+        # Verify lazy schema construction with expected columns
+        mock_spark.createDataFrame.assert_called_once()
+        args, _ = mock_spark.createDataFrame.call_args
+        self.assertEqual(args[0], [])
+        schema = args[1]
+        expected_cols = [col_name for col_name, _ in self.mod.EXPECTED_TABLE_SCHEMAS["agg_medication_adherence"]]
+        actual_cols = [f.name for f in schema.fields]
+        self.assertEqual(actual_cols, expected_cols)
+
+        # Verify non-overwriting semantics: mode("error")
+        mock_empty_df.write.format.assert_called_with("delta")
+        mock_empty_df.write.format.return_value.mode.assert_called_with("error")
+        mock_empty_df.write.format.return_value.mode.return_value.saveAsTable.assert_called_once_with(
+            "gold.agg_medication_adherence"
+        )
 
 if __name__ == "__main__":
     unittest.main()

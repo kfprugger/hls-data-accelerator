@@ -241,15 +241,20 @@ def materialize_dim_patient(
     spark,
     gold_lakehouse: str,
     patient_source_tables: list[str] | None = None,
+    allow_empty_tables: set[str] | None = None,
 ) -> list[tuple[str]]:
     """Build and write dim_patient from available gold patient source tables.
 
-    Skip missing tables and list them in the step output.
-    Fail the run if any other read or count error occurs.
-    Name the failing table in the error message.
+    Skip genuinely missing optional tables and list them in the step output.
+    Fail the run if any required table is missing or if any read, schema,
+    or count error occurs, naming the failing table.
+    Fail before the write if no patient ID is found, so a failed run keeps
+    the existing dim_patient table.
     """
     if patient_source_tables is None:
         patient_source_tables = PATIENT_SOURCE_TABLES
+    if allow_empty_tables is None:
+        allow_empty_tables = ALLOW_EMPTY_TABLES
 
     patient_sources = []
     skipped_tables = []
@@ -259,6 +264,10 @@ def materialize_dim_patient(
             tbl_df = spark.read.format("delta").table(table_ident)
         except Exception as e:
             if is_missing_table_error(e):
+                if tbl not in allow_empty_tables:
+                    raise RuntimeError(
+                        f"Required patient source table '{tbl}' is missing for dim_patient: {e}"
+                    ) from e
                 skipped_tables.append(tbl)
                 print(f"  ℹ Skipping missing table for dim_patient: {tbl}")
                 continue
@@ -283,11 +292,18 @@ def materialize_dim_patient(
                     .collect()
                 )
                 patient_sources.append(p_rows)
+            else:
+                raise RuntimeError(
+                    f"Patient source table '{tbl}' has no patient_id or patient_ref column"
+                )
         except Exception as e:
             raise RuntimeError(f"Failed to read patient source table '{tbl}' for dim_patient: {e}") from e
 
     skipped_summary = ", ".join(skipped_tables) if skipped_tables else "none"
     print(f"  ℹ Skipped missing patient source tables: {skipped_summary}")
+
+    if not patient_sources:
+        raise RuntimeError("All patient source tables are unavailable for dim_patient")
 
     patient_rows = build_dim_patient_rows(*patient_sources)
 
@@ -311,6 +327,10 @@ def materialize_dim_patient(
 
         if fact_has_rows:
             raise RuntimeError("dim_patient is empty despite non-empty patient-level fact tables")
+        raise RuntimeError(
+            "dim_patient is empty because every patient-level source table is empty; "
+            "the existing dim_patient table was not changed"
+        )
     dim_patient_schema = StructType([
         StructField("patient_id", StringType(), False),
     ])
@@ -321,6 +341,65 @@ def materialize_dim_patient(
         .saveAsTable(target_table)
     print(f"  ✓ dim_patient: {len(patient_rows)} unique patients")
     return patient_rows
+
+
+def create_empty_gold_table(spark, gold_lakehouse: str, table_name: str) -> int:
+    """Create an empty Direct Lake placeholder table with expected schema in non-overwriting mode."""
+    columns = EXPECTED_TABLE_SCHEMAS.get(table_name)
+    if not columns:
+        raise ValueError(f"No placeholder schema registered for {table_name}")
+    spark_type_by_model_type = {
+        "string": StringType(),
+        "double": DoubleType(),
+        "int64": LongType(),
+        "boolean": BooleanType(),
+        "dateTime": TimestampType(),
+    }
+    schema = StructType([
+        StructField(column_name, spark_type_by_model_type[column_type], True)
+        for column_name, column_type in columns
+    ])
+    table_ident = f"{gold_lakehouse}.{table_name}" if gold_lakehouse else table_name
+    spark.createDataFrame([], schema).write.format("delta").mode("error").saveAsTable(table_ident)
+    return 0
+
+
+def count_or_create_gold_table(
+    spark,
+    gold_lakehouse: str,
+    table_name: str,
+    allow_empty_tables: set[str] | None = None,
+) -> tuple[int, bool]:
+    """Count rows in a gold table, or create an empty placeholder if an optional table is missing.
+
+    Returns (row_count, created_empty).
+    Only genuinely missing optional tables (in allow_empty_tables) are created empty.
+    Missing required tables fail and are not created empty.
+    Read/permission/schema/corruption/count failures fail and preserve the target table.
+    """
+    if allow_empty_tables is None:
+        allow_empty_tables = ALLOW_EMPTY_TABLES
+
+    table_ident = f"{gold_lakehouse}.{table_name}" if gold_lakehouse else table_name
+    try:
+        tbl_df = spark.read.format("delta").table(table_ident)
+    except Exception as read_error:
+        if not is_missing_table_error(read_error):
+            raise RuntimeError(f"Failed to read gold table '{table_name}': {read_error}") from read_error
+        if table_name not in allow_empty_tables:
+            raise RuntimeError(
+                f"Required gold table '{table_name}' is missing and cannot be created empty"
+            ) from read_error
+        print(f"  {table_name}: not created ({read_error})")
+        print(f"  {table_name}: creating empty Direct Lake placeholder")
+        create_empty_gold_table(spark, gold_lakehouse, table_name)
+        return 0, True
+
+    try:
+        count = tbl_df.count()
+        return count, False
+    except Exception as count_error:
+        raise RuntimeError(f"Failed to count rows in gold table '{table_name}': {count_error}") from count_error
 
 
 def run_pipeline() -> None:
@@ -382,7 +461,7 @@ def run_pipeline() -> None:
             abfss_path = f"{GOLD_BASE}/{actual_name}"
 
         print(f"[ONELAKE PATCH] Intercepted saveAsTable to '{table_name}' -> saving to {abfss_path}")
-        return self.save(abfss_path)
+        return self.save(abfss_path, *args, **kwargs)
 
     DataFrameWriter.saveAsTable = patched_saveAsTable
 
@@ -1983,39 +2062,11 @@ def run_pipeline() -> None:
     # of failing the whole Masimo/RTI deployment.
     # EXPECTED_TABLE_SCHEMAS defined at module level
 
-    SPARK_TYPE_BY_MODEL_TYPE = {
-        "string": StringType(),
-        "double": DoubleType(),
-        "int64": LongType(),
-        "boolean": BooleanType(),
-        "dateTime": TimestampType(),
-    }
-
-    def create_empty_gold_table(table_name):
-        columns = EXPECTED_TABLE_SCHEMAS.get(table_name)
-        if not columns:
-            raise ValueError(f"No placeholder schema registered for {table_name}")
-        schema = StructType([
-            StructField(column_name, SPARK_TYPE_BY_MODEL_TYPE[column_type], True)
-            for column_name, column_type in columns
-        ])
-        spark.createDataFrame([], schema).write.format("delta").mode("overwrite").option("overwriteSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.{table_name}")
-        return 0
-
-    def count_or_create_gold_table(table_name):
-        try:
-            return spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.{table_name}").count(), False
-        except Exception as read_error:
-            print(f"  {table_name}: not created ({read_error})")
-            print(f"  {table_name}: creating empty Direct Lake placeholder")
-            return create_empty_gold_table(table_name), True
-
 
     validation_failures = []
     for t in tables:
         try:
-            count, created_placeholder = count_or_create_gold_table(t)
+            count, created_placeholder = count_or_create_gold_table(spark, GOLD_LAKEHOUSE, t, allow_empty_tables)
             if created_placeholder:
                 print(f"  {t}: 0 rows (empty placeholder created)")
             else:
