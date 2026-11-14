@@ -15,7 +15,7 @@
 - **Fixed** phase switches. `-Phase3` and `-Phase5` no longer deploy the bedside activator, and `-Phase3` skips Phase 7. The bedside activator runs on full runs and on `-Phase4`.
 - **Fixed** `-RunEval` checking the wrong device count. `Deploy-All.ps1` passes the expected device associations (115 with the TCGA cohort, else 100), the resource group and the subscription to the evaluation harness.
 - **Fixed** the evaluation's Eventstream gate stopping on a transient state after a capacity resume. A Failed node is terminal only when no node is creating, updating, pausing or resuming, the stream is not waiting for this run's resume, and 180 s have passed since the resume. Failures on streams that the run did not touch still stop the gate at once.
-- **Fixed** patient fan-out in the Population Health & Quality model. Its patient relationships pointed to `agg_quality_measures.patient_id`, which is not unique. The six patient relationships now point to a new `dim_patient` table, which phase 5 fills with the distinct patient IDs of seven patient-level tables. If `dim_patient` is empty while those tables have rows, the run stops.
+- **Fixed** patient fan-out in the Population Health & Quality model. Its patient relationships pointed to `agg_quality_measures.patient_id`, which is not unique. The six patient relationships now point to a new `dim_patient` table, which phase 5 fills with the distinct patient IDs of seven patient-level tables. A missing source table is skipped and named in the step output; any other read error stops the run and names the table. If `dim_patient` is empty while those tables have rows, the run stops.
 - **Fixed** duplicate `dim_hcc` keys. The table has one row per `hcc_code` (19 codes), and `run_pipeline` uses the one module-level CMS-HCC mapping list.
 - **Fixed** empty `AppointmentDim.LocationKey` values in POA. Synthetic appointments carry a Location participant, and the demo bundle includes the Location resources.
 - **Fixed** FHIR loader failures on throttling. All loader calls share one HTTP session that retries HTTP 429, 5xx and connection errors with backoff, and each response's status is still checked.
@@ -27,6 +27,8 @@
 - **Fixed** add-on handling of a missing WardFlow checkout. All add-ons use one `WARDFLOW_ROOT` resolver. When WardFlow is missing, the rayfin add-on skips only the WardFlow persona app and deploys the three repository apps. Alert-recipient warnings show in the add-on status and clear at the start of each run.
 - **Added** `npm test` to `orchestrator-ui` (Vitest 3.2.7).
 - **Fixed** `rayfin-imaging` lint. The app has an ESLint 9 flat configuration, and the keyboard-handler and effect findings are fixed.
+- **Fixed** the Databricks add-on alert hiding a higher tier. Cooldown applies per device and per alert tier in each 15-minute window, so a WARNING no longer suppresses a later URGENT or CRITICAL alert for the same device in that window.
+- **Added** CI checks. The repository-data workflow runs `test_deploy_logic.ps1`, which also checks that `Deploy-All.ps1` and `Preflight-Check.ps1` use the same FabricDicomCohortingToolkit condition, clone URL and sibling path. The new `databricks-bundle` workflow runs the Databricks implementation tests with hash-locked dependencies.
 
 ### CMA TMDL-only deployment (2026-11-12)
 
