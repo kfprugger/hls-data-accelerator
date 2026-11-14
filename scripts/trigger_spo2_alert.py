@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import pathlib
 import re
@@ -24,24 +25,26 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
-# Interface binding for en0 on macOS under VPN
-if os.environ.get("HLS_BIND_INTERFACE") and sys.platform == "darwin":
-    try:
-        import urllib3.util.connection
-        _idx = socket.if_nametoindex(os.environ["HLS_BIND_INTERFACE"])
-        _orig_conn = urllib3.util.connection.create_connection
+def _bind_interface_if_configured() -> None:
+    """Interface binding for en0 on macOS under VPN."""
+    if os.environ.get("HLS_BIND_INTERFACE") and sys.platform == "darwin":
+        try:
+            import urllib3.util.connection
+            _idx = socket.if_nametoindex(os.environ["HLS_BIND_INTERFACE"])
+            _orig_conn = urllib3.util.connection.create_connection
 
-        def _bound_conn(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, socket_options=None):
-            opts = list(socket_options or []) + [(socket.IPPROTO_IP, 25, _idx)]
-            return _orig_conn(address, timeout=timeout, source_address=source_address, socket_options=opts)
+            def _bound_conn(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, socket_options=None):
+                opts = list(socket_options or []) + [(socket.IPPROTO_IP, 25, _idx)]
+                return _orig_conn(address, timeout=timeout, source_address=source_address, socket_options=opts)
 
-        urllib3.util.connection.create_connection = _bound_conn
-    except Exception:
-        pass
+            urllib3.util.connection.create_connection = _bound_conn
+        except Exception:
+            pass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -56,6 +59,8 @@ try:
         INGEST_LATENCY_ALLOWANCE_SECONDS,
         REFLEX_SETTLE_SECONDS,
         ALERT_TIERS,
+        ALERT_PROBE_FIELD,
+        alert_probe_subject_marker,
         tiers_at_or_above,
         DEFAULT_COOLDOWN_MINUTES,
         DEFAULT_MIN_TIER,
@@ -66,10 +71,60 @@ except ImportError:
         INGEST_LATENCY_ALLOWANCE_SECONDS,
         REFLEX_SETTLE_SECONDS,
         ALERT_TIERS,
+        ALERT_PROBE_FIELD,
+        alert_probe_subject_marker,
         tiers_at_or_above,
         DEFAULT_COOLDOWN_MINUTES,
         DEFAULT_MIN_TIER,
     )
+
+KQL_POLL_INTERVAL_SECONDS = 3.0
+KQL_OBSERVATION_DEADLINE_SECONDS = 30.0
+# Activator evaluates every P seconds; allow P + L plus mail transport before T3 is reported not_observed.
+GRAPH_POLL_INTERVAL_SECONDS = 10.0
+GRAPH_OBSERVATION_DEADLINE_SECONDS = 180.0
+GRAPH_PAGE_SIZE = 25
+GRAPH_MAX_PAGES = 4
+
+
+def kql_primary_rows(resp: Any) -> Tuple[Optional[List[Any]], Optional[str]]:
+    """Return PrimaryResult rows from a Kusto v2 response, or (None, error) when the response is unusable."""
+    if resp.status_code != 200:
+        return None, f"HTTP {resp.status_code}"
+    try:
+        frames = resp.json()
+    except Exception as exc:
+        return None, f"Invalid JSON: {exc}"
+    if not isinstance(frames, list):
+        return None, "Kusto response is not a frame list"
+    # A v2 DataSetCompletion frame with HasErrors means the PrimaryResult may be partial or absent.
+    failed = next((f for f in frames if isinstance(f, dict) and f.get("HasErrors") is True), None)
+    if failed is not None:
+        return None, f"Kusto in-band error: {json.dumps(failed.get('OneApiErrors') or failed)[:500]}"
+    primary = next((f for f in frames if isinstance(f, dict) and f.get("TableKind") == "PrimaryResult"), None)
+    if primary is None or not isinstance(primary.get("Rows"), list):
+        return None, "Missing PrimaryResult rows"
+    return primary["Rows"], None
+
+
+def poll_until(
+    clock: Callable[[], float],
+    sleeper: Callable[[float], None],
+    deadline_seconds: float,
+    interval_seconds: float,
+    attempt: Callable[[], Any],
+) -> Any:
+    """Call attempt until it returns a non-None value or the bounded deadline (time and attempt count) passes."""
+    deadline = clock() + deadline_seconds
+    max_attempts = int(math.ceil(deadline_seconds / interval_seconds)) + 1
+    for attempt_no in range(max_attempts):
+        value = attempt()
+        if value is not None:
+            return value
+        if attempt_no + 1 >= max_attempts or clock() + interval_seconds > deadline:
+            return None
+        sleeper(interval_seconds)
+    return None
 
 
 def validate_recipient_allowlist(email_arg: Optional[str] = None) -> str:
@@ -101,22 +156,51 @@ def validate_cooldown(val: Any) -> int:
         sys.exit(2)
     return ival
 
+def validate_settle_seconds(val: Any) -> float:
+    """Validate settle-seconds (0..3600, finite). Exits with code 2 on CLI failure."""
+    try:
+        fval = float(val)
+    except (ValueError, TypeError):
+        sys.stderr.write(f"Error: settle_seconds must be a number between 0 and 3600, got {val}\n")
+        sys.exit(2)
+    if not math.isfinite(fval) or fval < 0.0 or fval > 3600.0:
+        sys.stderr.write(f"Error: settle_seconds must be finite and between 0 and 3600 seconds, got {val}\n")
+        sys.exit(2)
+    return fval
+
+
+def format_iso_timestamp(epoch: Optional[float]) -> Optional[str]:
+    """Format epoch timestamp as ISO8601 UTC string with real observed milliseconds."""
+    if epoch is None:
+        return None
+    dt_val = dt.datetime.fromtimestamp(epoch, dt.timezone.utc)
+    return dt_val.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+_ISO_UTC_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$"
+)
+
 
 def parse_kql_timestamp(ts_val: Any) -> Optional[float]:
-    """Parse ISO8601 or numeric timestamp from KQL query response into epoch seconds."""
-    if isinstance(ts_val, (int, float)):
-        return float(ts_val)
-    if isinstance(ts_val, str):
-        cleaned = ts_val.strip().replace("Z", "+00:00")
-        if "." in cleaned:
-            parts = cleaned.split(".")
-            frac = parts[1].split("+")[0][:6]
-            cleaned = f"{parts[0]}.{frac}+00:00"
-        try:
-            return dt.datetime.fromisoformat(cleaned).timestamp()
-        except Exception:
-            return None
-    return None
+    """Parse a timezone-qualified ISO8601 timestamp (as returned by Kusto and Graph) into epoch seconds.
+
+    Returns None for anything that is not an explicit-offset ISO8601 string (naive, numeric, malformed),
+    so missing or invalid source timestamps stay unobserved instead of being reinterpreted. Sub-second
+    digits are kept to microsecond precision (Kusto returns up to 7 fractional digits).
+    """
+    if not isinstance(ts_val, str):
+        return None
+    match = _ISO_UTC_RE.match(ts_val.strip())
+    if not match:
+        return None
+    base, frac, offset = match.groups()
+    micro = (frac or "").ljust(6, "0")[:6]
+    tz = "+00:00" if offset == "Z" else offset
+    try:
+        return dt.datetime.fromisoformat(f"{base}.{micro}{tz}").timestamp()
+    except ValueError:
+        return None
 
 
 def classify_alert_outcome(
@@ -126,22 +210,24 @@ def classify_alert_outcome(
     poll_interval_seconds: float = ACTIVATOR_POLL_INTERVAL_SECONDS,
     latency_allowance_seconds: float = INGEST_LATENCY_ALLOWANCE_SECONDS,
 ) -> Tuple[str, bool, bool]:
-    """Classify expected Activator outcome against Eventhouse alert history.
+    """Predict the Activator outcome from Eventhouse alert history (a prediction, not an observation).
 
     W = cooldown_seconds = cooldown_minutes * 60
     P = poll_interval_seconds (60s)
     L = latency_allowance_seconds (10s)
 
     - SUPPRESSED_DEDUPE: previous alert is newer than W - L at drop time (delta < W - L)
-    - DISPATCHED: no previous alert, or previous alert is older than W + P + L (delta > W + P + L)
+    - EXPECTED_DISPATCH: no previous alert, or previous alert is older than W + P + L (delta > W + P + L)
     - UNCERTAIN_BOUNDARY: delta between W - L and W + P + L (inclusive). Email expectation unknown;
       T3 is not waited for or asserted.
 
+    Delivery is only DISPATCHED once the matching Activator email is observed (see run_trigger).
+
     Returns:
-        (status_str, is_suppressed, email_queued)
+        (expected_outcome, is_suppressed, email_expected)
     """
     if previous_alert_epoch is None:
-        return "DISPATCHED", False, True
+        return "EXPECTED_DISPATCH", False, True
 
     w_seconds = cooldown_minutes * 60.0
     p_seconds = poll_interval_seconds
@@ -151,7 +237,7 @@ def classify_alert_outcome(
     if delta < (w_seconds - l_seconds):
         return "SUPPRESSED_DEDUPE", True, False
     elif delta > (w_seconds + p_seconds + l_seconds):
-        return "DISPATCHED", False, True
+        return "EXPECTED_DISPATCH", False, True
     else:
         return "UNCERTAIN_BOUNDARY", False, False
 
@@ -219,20 +305,19 @@ def calculate_stopwatch(
     t2: Optional[float] = None,
     t3: Optional[float] = None,
 ) -> Dict[str, Optional[float]]:
-    """Calculate the 4 timing beats and total elapsed stopwatch latency."""
-    t_ingest = round(t1 - t0, 3) if t1 is not None else None
-    t_detect = round(t2 - t1, 3) if (t2 is not None and t1 is not None) else None
-    t_action = round(t3 - t2, 3) if (t3 is not None and t2 is not None) else None
-    t_total = round(t3 - t0, 3) if t3 is not None else (
-        round(t2 - t0, 3) if t2 is not None else (
-            round(t1 - t0, 3) if t1 is not None else None
-        )
-    )
+    """Calculate the stopwatch intervals from observed beats; any interval with a missing endpoint is None.
+
+    t_total is strictly T3 - T0 (FR-5): a partial run never reports an earlier beat as the total.
+    """
+    t_ingest = round(t1 - t0, 3) if (t1 is not None and t1 >= t0) else None
+    t_detect = round(t2 - t1, 3) if (t2 is not None and t1 is not None and t2 >= t1) else None
+    t_action = round(t3 - t2, 3) if (t3 is not None and t2 is not None and t3 >= t2) else None
+    t_total = round(t3 - t0, 3) if (t3 is not None and t3 >= t0) else None
     return {
-        "t_ingest": max(0.0, t_ingest) if t_ingest is not None else None,
-        "t_detect": max(0.0, t_detect) if t_detect is not None else None,
-        "t_action": max(0.0, t_action) if t_action is not None else None,
-        "t_total": max(0.0, t_total) if t_total is not None else None,
+        "t_ingest": t_ingest,
+        "t_detect": t_detect,
+        "t_action": t_action,
+        "t_total": t_total,
     }
 
 
@@ -333,8 +418,25 @@ def run_trigger(
         sys.stderr.write(f"Error: cooldown_minutes must be between 1 and 1440, got {cooldown_minutes}\n")
         sys.exit(2)
 
+    try:
+        settle_seconds = float(settle_seconds)
+    except (ValueError, TypeError):
+        sys.stderr.write(f"Error: settle_seconds must be a number between 0 and 3600, got {settle_seconds}\n")
+        sys.exit(2)
+    if not math.isfinite(settle_seconds) or settle_seconds < 0.0 or settle_seconds > 3600.0:
+        sys.stderr.write(f"Error: settle_seconds must be finite and between 0 and 3600 seconds, got {settle_seconds}\n")
+        sys.exit(2)
+
+    tier_norm = (min_tier or "").strip().upper()
+    if tier_norm not in ALERT_TIERS:
+        sys.stderr.write(f"Error: min_tier must be one of {', '.join(ALERT_TIERS)}, got '{min_tier}'\n")
+        sys.exit(2)
+    min_tier = tier_norm
+
     recipient = validate_recipient_allowlist(email)
-    patient_name, device_id = resolve_patient_device(patient_id, live=live)
+    # Only a live (non-dry-run) execution may reach external services; dry-run resolves from the local cohort.
+    observed = not dry_run and live
+    patient_name, device_id = resolve_patient_device(patient_id, live=observed)
 
     sleeper = sleep_fn if sleep_fn is not None else time.sleep
     clock = time_fn if time_fn is not None else time.time
@@ -345,6 +447,8 @@ def run_trigger(
     spo2_val = 84.0
     pr_val = 115
     alert_tier = "CRITICAL"
+    probe_id = uuid.uuid4().hex
+    tier_filter = ", ".join(f"'{tier}'" for tier in tiers_at_or_above(min_tier))
 
     kql_telemetry_raw: Any = None
     kql_alert_row: Any = None
@@ -354,10 +458,9 @@ def run_trigger(
     history_query_failed = False
     history_query_error: Optional[str] = None
 
-    t0 = current_time_epoch if current_time_epoch is not None else clock()
-    t0_dt = dt.datetime.fromtimestamp(t0, dt.timezone.utc)
-    t0_str = t0_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-    t0_epoch = t0
+    planned_epoch = current_time_epoch if current_time_epoch is not None else clock()
+    t0_str = format_iso_timestamp(planned_epoch)
+    t0_epoch = parse_kql_timestamp(t0_str)
     payload: Dict[str, Any] = {
         "device_id": device_id,
         "timestamp": t0_str,
@@ -369,17 +472,17 @@ def run_trigger(
             "sphb": 13.0,
             "signal_iq": 98,
         },
+        "metadata": {ALERT_PROBE_FIELD: probe_id},
     }
 
-    status_str, is_suppressed, email_queued = classify_alert_outcome(
-        drop_epoch=t0_epoch,
-        previous_alert_epoch=previous_alert_epoch,
-        cooldown_minutes=cooldown_minutes,
-        poll_interval_seconds=ACTIVATOR_POLL_INTERVAL_SECONDS,
-        latency_allowance_seconds=INGEST_LATENCY_ALLOWANCE_SECONDS,
-    )
+    t1_epoch: Optional[float] = None
+    t2_epoch: Optional[float] = None
+    t3_epoch: Optional[float] = None
+    t1_source: Optional[str] = None
+    t2_source: Optional[str] = None
+    t3_source: Optional[str] = None
 
-    if live and not dry_run:
+    if observed:
         rg = resource_group or os.environ.get("RESOURCE_GROUP")
         eh_name = eventhub_name or os.environ.get("EVENTHUB_NAME") or os.environ.get("EVENT_HUB_NAME") or "telemetry-stream"
         ns = eventhub_namespace or os.environ.get("EVENTHUB_NAMESPACE") or os.environ.get("EVENT_HUB_NAMESPACE")
@@ -409,6 +512,33 @@ def run_trigger(
         q_headers = {"Authorization": f"Bearer {kusto_tok}", "Content-Type": "application/json"}
         url = f"https://{ns}.servicebus.windows.net/{eh_name}/messages"
 
+        def kql_rows(csl: str) -> Tuple[Optional[List[Any]], Optional[str]]:
+            try:
+                resp = requests.post(
+                    f"{query_uri}/v2/rest/query",
+                    headers=q_headers,
+                    json={"db": "MasimoEventhouse", "csl": csl},
+                    timeout=10,
+                )
+                return kql_primary_rows(resp)
+            except Exception as exc:
+                return None, str(exc)
+
+        def send_event(event: Dict[str, Any]) -> None:
+            try:
+                resp = requests.post(
+                    url,
+                    data=json.dumps(event).encode("utf-8"),
+                    headers={"Authorization": f"Bearer {eh_token}", "Content-Type": "application/json"},
+                    timeout=15,
+                )
+            except requests.Timeout:
+                sys.stderr.write("EventHub delivery timed out after 15s\n")
+                sys.exit(1)
+            if resp.status_code not in (200, 201):
+                sys.stderr.write("EventHub delivery timed out after 15s\n")
+                sys.exit(1)
+
         # Question 3: Check KQL for telemetry from target device in last 55 minutes
         csl_check = (
             f"TelemetryRaw\n"
@@ -416,27 +546,12 @@ def run_trigger(
             f"| project ingestion_time(), timestamp, device_id\n"
             f"| take 1"
         )
-        has_recent = False
-        try:
-            res_check = requests.post(
-                f"{query_uri}/v2/rest/query",
-                headers=q_headers,
-                json={"db": "MasimoEventhouse", "csl": csl_check},
-                timeout=10,
-            )
-            if res_check.status_code == 200:
-                frames = res_check.json()
-                primary = next((f for f in frames if f.get("TableKind") == "PrimaryResult"), None)
-                if primary and primary.get("Rows") and len(primary["Rows"]) > 0:
-                    has_recent = True
-        except Exception:
-            pass
-
-        if not has_recent:
+        recent_rows, _ = kql_rows(csl_check)
+        if not recent_rows:
             baseline_seeded = True
-            base_now_dt = dt.datetime.now(dt.timezone.utc)
-            base_timestamp = base_now_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
-            base_payload = {
+            base_timestamp = format_iso_timestamp(clock())
+            base_probe_id = uuid.uuid4().hex
+            send_event({
                 "device_id": device_id,
                 "timestamp": base_timestamp,
                 "telemetry": {
@@ -447,223 +562,209 @@ def run_trigger(
                     "sphb": 13.0,
                     "signal_iq": 98,
                 },
-            }
-            try:
-                base_resp = requests.post(
-                    url,
-                    data=json.dumps(base_payload).encode("utf-8"),
-                    headers={"Authorization": f"Bearer {eh_token}", "Content-Type": "application/json"},
-                    timeout=15,
-                )
-                if base_resp.status_code not in (200, 201):
-                    sys.stderr.write("EventHub delivery timed out after 15s\n")
-                    sys.exit(1)
-            except requests.Timeout:
-                sys.stderr.write("EventHub delivery timed out after 15s\n")
-                sys.exit(1)
+                "metadata": {ALERT_PROBE_FIELD: base_probe_id},
+            })
 
-            # Wait until the baseline row with exact timestamp is queryable in TelemetryRaw (up to 30s deadline)
-            sleeper(3.0)
+            # Wait until this baseline row is queryable in TelemetryRaw (bounded 30s deadline)
+            sleeper(KQL_POLL_INTERVAL_SECONDS)
             csl_base_poll = (
                 f"TelemetryRaw\n"
-                f"| where tostring(device_id) == '{device_id}' and todatetime(timestamp) == todatetime('{base_timestamp}') and todouble(telemetry.spo2) == 97.0\n"
+                f"| where tostring(device_id) == '{device_id}' and tostring(metadata.{ALERT_PROBE_FIELD}) == '{base_probe_id}'\n"
                 f"| project ingestion_time(), timestamp, device_id\n"
-                f"| top 1 by ingestion_time() desc"
+                f"| take 1"
             )
-            base_deadline = clock() + 30.0
-            base_found = False
-            while clock() < base_deadline:
-                try:
-                    r_b = requests.post(
-                        f"{query_uri}/v2/rest/query",
-                        headers=q_headers,
-                        json={"db": "MasimoEventhouse", "csl": csl_base_poll},
-                        timeout=10,
-                    )
-                    if r_b.status_code == 200:
-                        frames = r_b.json()
-                        primary = next((f for f in frames if f.get("TableKind") == "PrimaryResult"), None)
-                        if primary and primary.get("Rows"):
-                            base_found = True
-                            break
-                except Exception:
-                    pass
-                sleeper(3.0)
-
+            base_found = poll_until(
+                clock, sleeper, KQL_OBSERVATION_DEADLINE_SECONDS, KQL_POLL_INTERVAL_SECONDS,
+                lambda: True if kql_rows(csl_base_poll)[0] else None,
+            )
             if not base_found:
-                sys.stderr.write(f"ERROR: Baseline telemetry row with timestamp {base_timestamp} not queryable in TelemetryRaw after 30s deadline for device {device_id}\n")
+                sys.stderr.write(f"ERROR: Baseline telemetry row with timestamp {base_timestamp} not queryable in TelemetryRaw after {KQL_OBSERVATION_DEADLINE_SECONDS:.0f}s deadline for device {device_id}\n")
                 sys.exit(1)
 
             # Wait one Activator evaluation interval plus ingestion latency before drop (P + L)
             sleeper(REFLEX_SETTLE_SECONDS)
 
-        # Query previous alert from Eventhouse if not explicitly provided
-        history_query_failed = False
-        history_query_error: Optional[str] = None
+        # Query previous qualifying reading from Eventhouse if not explicitly provided
         if previous_alert_epoch is None:
-            tier_filter = ", ".join(f"'{tier}'" for tier in tiers_at_or_above(min_tier))
+            lookback_seconds = int(cooldown_minutes * 60 + REFLEX_SETTLE_SECONDS)
+            # Per-reading form of the deployed fn_SpO2Alerts / fn_PulseRateAlerts (inlined identically in
+            # deploy-fabric-rti.ps1 and utilities/run-kql-scripts.ps1; these are what fn_ClinicalAlerts and the
+            # Reflex evaluate). SpO2 counts only non-null readings with 0 < spo2 < 100 and is compared unrounded;
+            # pulse is compared as toint(pr) with no positivity filter (a 0 bpm reading is CRITICAL bradycardia).
             csl_prev = (
                 f"TelemetryRaw\n"
-                f"| where todatetime(timestamp) > ago({cooldown_minutes}m)\n"
+                f"| where todatetime(timestamp) > ago({lookback_seconds}s)\n"
                 f"| where tostring(device_id) == '{device_id}'\n"
-                f"| extend spo2 = todouble(telemetry.spo2), pr = toint(telemetry.pr)\n"
-                f"| extend spo2_tier = case(spo2 > 0 and spo2 < 85, 'CRITICAL', spo2 > 0 and spo2 < 90, 'URGENT', spo2 > 0 and spo2 < 94, 'WARNING', '')\n"
-                f"| extend pr_tier = case(pr > 150 or (pr > 0 and pr < 40), 'CRITICAL', pr > 130 or (pr > 0 and pr < 45), 'URGENT', pr > 110 or (pr > 0 and pr < 50), 'WARNING', '')\n"
+                f"| extend spo2 = iff(isnotnull(telemetry.spo2), todouble(telemetry.spo2), real(null)), pr = toint(telemetry.pr)\n"
+                f"| extend spo2 = iff(spo2 > 0 and spo2 < 100, spo2, real(null))\n"
+                f"| extend spo2_tier = case(spo2 < 85, 'CRITICAL', spo2 < 90, 'URGENT', spo2 < 94, 'WARNING', '')\n"
+                f"| extend pr_tier = case(pr > 150 or pr < 40, 'CRITICAL', pr > 130 or pr < 45, 'URGENT', pr > 110 or pr < 50, 'WARNING', '')\n"
                 f"| extend alert_tier = case(spo2_tier == 'CRITICAL' or pr_tier == 'CRITICAL', 'CRITICAL', spo2_tier == 'URGENT' or pr_tier == 'URGENT', 'URGENT', spo2_tier == 'WARNING' or pr_tier == 'WARNING', 'WARNING', 'NORMAL')\n"
                 f"| where alert_tier in ({tier_filter})\n"
                 f"| summarize max(todatetime(timestamp))"
             )
-            try:
-                res_prev = requests.post(
-                    f"{query_uri}/v2/rest/query",
-                    headers=q_headers,
-                    json={"db": "MasimoEventhouse", "csl": csl_prev},
-                    timeout=10,
-                )
-                if res_prev.status_code == 200:
-                    frames_prev = res_prev.json()
-                    primary_prev = next((f for f in frames_prev if f.get("TableKind") == "PrimaryResult"), None)
-                    if primary_prev and primary_prev.get("Rows") and len(primary_prev["Rows"]) > 0:
-                        val = primary_prev["Rows"][0][0]
-                        if val is not None:
-                            previous_alert_epoch = parse_kql_timestamp(val)
-                else:
-                    history_query_failed = True
-                    history_query_error = f"HTTP {res_prev.status_code}: {res_prev.text}"
-                    sys.stderr.write(f"WARNING: Eventhouse alert history query failed: {history_query_error}\n")
-            except Exception as e:
+            rows, history_query_error = kql_rows(csl_prev)
+            if rows is None:
                 history_query_failed = True
-                history_query_error = str(e)
+            elif len(rows) != 1 or not isinstance(rows[0], list) or len(rows[0]) < 1:
+                history_query_failed = True
+                history_query_error = f"Expected exactly 1 aggregate row in PrimaryResult, got {rows!r:.200}"
+            elif rows[0][0] is not None:
+                # A one-row null aggregate proves there is no qualifying history.
+                previous_alert_epoch = parse_kql_timestamp(rows[0][0])
+                if previous_alert_epoch is None:
+                    history_query_failed = True
+                    history_query_error = f"Malformed timestamp in history result: {rows[0][0]!r}"
+
+            if history_query_failed:
                 sys.stderr.write(f"WARNING: Eventhouse alert history query failed: {history_query_error}\n")
 
-        # 1. Send SpO2 drop telemetry to Event Hub
-        t0_live = clock()
-        t0_dt = dt.datetime.fromtimestamp(t0_live, dt.timezone.utc)
-        t0_str = t0_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        # 1. Send SpO2 drop telemetry to Event Hub; T0 is the emitted timestamp
+        t0_str = format_iso_timestamp(clock())
+        t0_epoch = parse_kql_timestamp(t0_str)
         payload["timestamp"] = t0_str
-        try:
-            resp = requests.post(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Authorization": f"Bearer {eh_token}", "Content-Type": "application/json"},
-                timeout=15,
-            )
-            if resp.status_code not in (200, 201):
-                sys.stderr.write("EventHub delivery timed out after 15s\n")
-                sys.exit(1)
-        except requests.Timeout:
-            sys.stderr.write("EventHub delivery timed out after 15s\n")
-            sys.exit(1)
+        send_event(payload)
 
-        t0_epoch = t0_live
+        # 2. T1: ingestion_time() of this probe's row in TelemetryRaw (bounded deadline)
+        sleeper(KQL_POLL_INTERVAL_SECONDS)
+        csl_t1 = (
+            f"TelemetryRaw\n"
+            f"| where tostring(device_id) == '{device_id}'\n"
+            f"| where tostring(metadata.{ALERT_PROBE_FIELD}) == '{probe_id}'\n"
+            f"| project ingested_at = ingestion_time(), timestamp, device_id, telemetry, metadata\n"
+            f"| top 1 by ingested_at desc"
+        )
 
-        # Classify alert outcome against Eventhouse history at drop time
-        if history_query_failed:
-            status_str, is_suppressed, email_queued = ("UNCERTAIN_BOUNDARY", False, False)
-        else:
-            status_str, is_suppressed, email_queued = classify_alert_outcome(
-                drop_epoch=t0_epoch,
-                previous_alert_epoch=previous_alert_epoch,
-                cooldown_minutes=cooldown_minutes,
-                poll_interval_seconds=ACTIVATOR_POLL_INTERVAL_SECONDS,
-                latency_allowance_seconds=INGEST_LATENCY_ALLOWANCE_SECONDS,
-            )
-        # 2. Wait and query Eventhouse KQL for ingestion_time() with deadline
-        sleeper(3.0)
-        # Query TelemetryRaw for T1 (up to 30s deadline)
-        csl_t1 = f"TelemetryRaw | where tostring(device_id) == '{device_id}' and todouble(telemetry.spo2) == {spo2_val} | project ingestion_time(), timestamp, EventEnqueuedUtcTime, device_id, telemetry | top 1 by ingestion_time() desc"
-        t1_epoch: Optional[float] = None
-        t1_deadline = clock() + 30.0
-        while clock() < t1_deadline:
-            try:
-                res_t1 = requests.post(f"{query_uri}/v2/rest/query", headers=q_headers, json={"db": "MasimoEventhouse", "csl": csl_t1}, timeout=10)
-                if res_t1.status_code == 200:
-                    frames = res_t1.json()
-                    primary = next((f for f in frames if f.get("TableKind") == "PrimaryResult"), None)
-                    if primary and primary.get("Rows"):
-                        kql_telemetry_raw = primary["Rows"][0]
-                        try:
-                            ing_str = primary["Rows"][0][0]
-                            ing_clean = ing_str.replace("Z", "+00:00")
-                            if "." in ing_clean:
-                                parts = ing_clean.split(".")
-                                frac = parts[1].split("+")[0][:6]
-                                ing_clean = f"{parts[0]}.{frac}+00:00"
-                            t1_epoch = dt.datetime.fromisoformat(ing_clean).timestamp()
-                        except Exception:
-                            t1_epoch = clock()
-                        break
-            except Exception:
-                pass
-            sleeper(3.0)
+        def observe_t1() -> Optional[Tuple[float, str]]:
+            nonlocal kql_telemetry_raw
+            rows, _ = kql_rows(csl_t1)
+            if not rows or not isinstance(rows[0], list) or not rows[0]:
+                return None
+            kql_telemetry_raw = rows[0]
+            parsed = parse_kql_timestamp(rows[0][0])
+            if parsed is None or parsed < t0_epoch:
+                return None
+            return parsed, rows[0][0]
 
-        # Query fn_ClinicalAlerts for T2 (up to 30s deadline)
-        csl_t2 = f"fn_ClinicalAlerts({cooldown_minutes}) | where tostring(device_id) == '{device_id}'"
-        t2_epoch: Optional[float] = None
-        t2_deadline = clock() + 30.0
-        while clock() < t2_deadline:
-            try:
-                res_t2 = requests.post(f"{query_uri}/v2/rest/query", headers=q_headers, json={"db": "MasimoEventhouse", "csl": csl_t2}, timeout=10)
-                if res_t2.status_code == 200:
-                    frames = res_t2.json()
-                    primary = next((f for f in frames if f.get("TableKind") == "PrimaryResult"), None)
-                    if primary and primary.get("Rows"):
-                        kql_alert_row = primary["Rows"][0]
-                        t2_epoch = clock()
-                        break
-            except Exception:
-                pass
-            sleeper(3.0)
+        t1_obs = poll_until(clock, sleeper, KQL_OBSERVATION_DEADLINE_SECONDS, KQL_POLL_INTERVAL_SECONDS, observe_t1)
+        if t1_obs:
+            t1_epoch, t1_source = t1_obs
 
-        # 3. Query Microsoft Graph for mailbox messages (T3) if not suppressed
-        t3_epoch = None
-        if email_queued:
-            graph_tok = get_msal_token("https://graph.microsoft.com/Mail.Read")
-            if not graph_tok:
-                graph_tok = get_msal_token("https://graph.microsoft.com/.default")
+        # 3. T2: Eventhouse evaluation time (now()) of the first fn_ClinicalAlerts query whose qualifying
+        # alert row for this device is backed by this probe's row inside the same window.
+        csl_t2 = (
+            f"let probe_devices = TelemetryRaw\n"
+            f"    | where todatetime(timestamp) > ago(1m * {cooldown_minutes})\n"
+            f"    | where tostring(device_id) == '{device_id}' and tostring(metadata.{ALERT_PROBE_FIELD}) == '{probe_id}'\n"
+            f"    | distinct device_id;\n"
+            f"fn_ClinicalAlerts({cooldown_minutes})\n"
+            f"| where tostring(device_id) == '{device_id}' and alert_tier == '{alert_tier}'\n"
+            f"| where alert_time >= todatetime('{t0_str}')\n"
+            f"| join kind=inner probe_devices on device_id\n"
+            f"| extend evaluated_at = now()\n"
+            f"| project evaluated_at, alert_time, alert_tier, alert_type, spo2, pr\n"
+            f"| top 1 by alert_time desc"
+        )
 
-            if graph_tok:
-                try:
-                    g_url = f"https://graph.microsoft.com/v1.0/me/messages?$filter=receivedDateTime ge {t0_str}&$orderby=receivedDateTime desc&$top=5"
-                    g_resp = requests.get(g_url, headers={"Authorization": f"Bearer {graph_tok}"}, timeout=15)
-                    if g_resp.status_code == 200:
-                        messages = g_resp.json().get("value", [])
-                        activator_msg = next((m for m in messages if device_id in m.get("subject", "") and ("CLINICAL ALERT" in m.get("subject", "") or "MASIMO" in m.get("subject", ""))), None)
-                        if activator_msg:
-                            graph_msg = {
-                                "subject": activator_msg.get("subject"),
-                                "from": activator_msg.get("from", {}).get("emailAddress", {}).get("address"),
-                                "receivedDateTime": activator_msg.get("receivedDateTime"),
-                            }
-                            try:
-                                t3_epoch = dt.datetime.fromisoformat(activator_msg["receivedDateTime"].replace("Z", "+00:00")).timestamp()
-                            except Exception:
-                                t3_epoch = clock()
-                    else:
-                        graph_error = f"HTTP {g_resp.status_code}: {g_resp.text}"
-                except Exception as e:
-                    graph_error = str(e)
-            else:
-                graph_error = "AADSTS65002: Consent between application and Graph API resource blocked (Mail.Read preauthorization required)"
+        def observe_t2() -> Optional[Tuple[float, str]]:
+            nonlocal kql_alert_row
+            rows, _ = kql_rows(csl_t2)
+            if not rows or not isinstance(rows[0], list) or len(rows[0]) < 2:
+                return None
+            kql_alert_row = rows[0]
+            evaluated = parse_kql_timestamp(rows[0][0])
+            alert_time = parse_kql_timestamp(rows[0][1])
+            if evaluated is None or alert_time is None or evaluated < t0_epoch or alert_time < t0_epoch:
+                return None
+            return evaluated, rows[0][0]
 
+        t2_obs = poll_until(clock, sleeper, KQL_OBSERVATION_DEADLINE_SECONDS, KQL_POLL_INTERVAL_SECONDS, observe_t2)
+        if t2_obs:
+            t2_epoch, t2_source = t2_obs
 
+    if history_query_failed:
+        expected_outcome, is_suppressed, email_expected = ("UNCERTAIN_BOUNDARY", False, False)
     else:
-        t1_epoch = t0_epoch + 2.3
-        t2_epoch = t0_epoch + 8.1
-        t3_epoch = (t0_epoch + 18.4) if email_queued else None
+        expected_outcome, is_suppressed, email_expected = classify_alert_outcome(
+            drop_epoch=t0_epoch,
+            previous_alert_epoch=previous_alert_epoch,
+            cooldown_minutes=cooldown_minutes,
+            poll_interval_seconds=ACTIVATOR_POLL_INTERVAL_SECONDS,
+            latency_allowance_seconds=INGEST_LATENCY_ALLOWANCE_SECONDS,
+        )
+
+    # 4. T3: receivedDateTime of the Activator email whose subject carries this probe's marker
+    if observed and email_expected:
+        graph_tok = get_msal_token("https://graph.microsoft.com/Mail.Read") or get_msal_token("https://graph.microsoft.com/.default")
+        if graph_tok:
+            marker = alert_probe_subject_marker(probe_id)
+            first_page = (
+                "https://graph.microsoft.com/v1.0/me/messages"
+                f"?$filter=receivedDateTime ge {t0_str}&$orderby=receivedDateTime desc&$top={GRAPH_PAGE_SIZE}"
+                "&$select=subject,from,receivedDateTime"
+            )
+
+            def observe_t3() -> Optional[Tuple[float, str, Dict[str, Any]]]:
+                nonlocal graph_error
+                page_url: Optional[str] = first_page
+                for _ in range(GRAPH_MAX_PAGES):
+                    if not page_url:
+                        return None
+                    try:
+                        g_resp = requests.get(page_url, headers={"Authorization": f"Bearer {graph_tok}"}, timeout=15)
+                        if g_resp.status_code != 200:
+                            graph_error = f"HTTP {g_resp.status_code}: {g_resp.text}"
+                            return None
+                        body = g_resp.json()
+                    except Exception as exc:
+                        graph_error = str(exc)
+                        return None
+                    messages = body.get("value") if isinstance(body, dict) else None
+                    if not isinstance(messages, list):
+                        graph_error = f"Malformed Graph messages page: {str(body)[:200]}"
+                        return None
+                    graph_error = None
+                    for msg in messages:
+                        subject = msg.get("subject") if isinstance(msg, dict) else None
+                        if not isinstance(subject, str) or marker not in subject or device_id not in subject:
+                            continue
+                        received_raw = msg.get("receivedDateTime")
+                        received = parse_kql_timestamp(received_raw)
+                        if received is None or received < t0_epoch:
+                            continue
+                        return received, received_raw, msg
+                    page_url = body.get("@odata.nextLink")
+                return None
+
+            t3_obs = poll_until(clock, sleeper, GRAPH_OBSERVATION_DEADLINE_SECONDS, GRAPH_POLL_INTERVAL_SECONDS, observe_t3)
+            if t3_obs:
+                t3_epoch, t3_source, activator_msg = t3_obs
+                graph_msg = {
+                    "subject": activator_msg.get("subject"),
+                    "from": ((activator_msg.get("from") or {}).get("emailAddress") or {}).get("address"),
+                    "receivedDateTime": t3_source,
+                }
+            elif graph_error is None:
+                graph_error = f"No Activator email with subject marker {marker} for {device_id} within {GRAPH_OBSERVATION_DEADLINE_SECONDS:.0f}s"
+        else:
+            graph_error = "Graph token unavailable; Mail.Read consent not granted or token unavailable"
 
     latencies = calculate_stopwatch(t0_epoch, t1_epoch, t2_epoch, t3_epoch)
+    dispatch_observed = t3_epoch is not None
 
-    t1_str = dt.datetime.fromtimestamp(t1_epoch, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.300Z") if t1_epoch is not None else None
-    t2_str = dt.datetime.fromtimestamp(t2_epoch, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.100Z") if t2_epoch is not None else None
-    t3_str = dt.datetime.fromtimestamp(t3_epoch, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.400Z") if t3_epoch is not None else None
+    def observed_status(epoch: Optional[float]) -> str:
+        if not observed:
+            return "planned"
+        return "completed" if epoch is not None else "not_observed"
 
-    beat_t1_status = "completed" if t1_epoch is not None else "not_observed"
-    beat_t2_status = "completed" if t2_epoch is not None else "not_observed"
-    if not email_queued:
-        beat_t3_status = "suppressed" if status_str == "SUPPRESSED_DEDUPE" else ("uncertain" if status_str == "UNCERTAIN_BOUNDARY" else "not_observed")
-    elif t3_epoch is not None:
+    if not observed:
+        beat_t3_status = "planned"
+    elif dispatch_observed:
         beat_t3_status = "completed"
+    elif expected_outcome == "SUPPRESSED_DEDUPE":
+        beat_t3_status = "suppressed"
+    elif expected_outcome == "UNCERTAIN_BOUNDARY":
+        beat_t3_status = "uncertain"
     else:
         beat_t3_status = "not_observed"
 
@@ -671,35 +772,49 @@ def run_trigger(
         {
             "id": "telemetry_emitted",
             "name": "Telemetry Emitted",
-            "timestamp": t0_str,
-            "elapsed_seconds": 0.0,
-            "status": "completed",
+            "timestamp": t0_str if observed else None,
+            "elapsed_seconds": 0.0 if observed else None,
+            "status": "completed" if observed else "planned",
         },
         {
             "id": "eventstream_enqueued",
             "name": "Eventstream Enqueued",
-            "timestamp": t1_str,
+            "timestamp": t1_source,
             "elapsed_seconds": latencies["t_ingest"],
-            "status": beat_t1_status,
+            "status": observed_status(t1_epoch),
         },
         {
             "id": "kql_detected",
             "name": "KQL Detected",
-            "timestamp": t2_str,
-            "elapsed_seconds": round(t2_epoch - t0_epoch, 1) if t2_epoch is not None else None,
-            "status": beat_t2_status,
+            "timestamp": t2_source,
+            "elapsed_seconds": round(t2_epoch - t0_epoch, 3) if t2_epoch is not None else None,
+            "status": observed_status(t2_epoch),
         },
         {
             "id": "activator_dispatched",
             "name": "Activator Dispatched",
-            "timestamp": t3_str,
-            "elapsed_seconds": round(t3_epoch - t0_epoch, 1) if t3_epoch is not None else None,
+            "timestamp": t3_source,
+            "elapsed_seconds": round(t3_epoch - t0_epoch, 3) if t3_epoch is not None else None,
             "status": beat_t3_status,
         },
     ]
 
+    if not observed:
+        status_str = "PLANNED"
+    elif dispatch_observed:
+        status_str = "DISPATCHED"
+    elif expected_outcome == "EXPECTED_DISPATCH":
+        status_str = "DISPATCH_NOT_OBSERVED"
+    else:
+        status_str = expected_outcome
+
     result = {
         "status": status_str,
+        "expected_outcome": expected_outcome,
+        "email_expected": email_expected,
+        "dispatch_observed": dispatch_observed,
+        "suppressed_by_dedupe": is_suppressed,
+        "probe_id": probe_id,
         "patient_id": patient_id,
         "patient_name": patient_name,
         "device_id": device_id,
@@ -707,12 +822,10 @@ def run_trigger(
         "spo2": spo2_val,
         "pulse_rate": pr_val,
         "recipient": recipient,
-        "suppressed_by_dedupe": is_suppressed,
-        "email_queued": email_queued,
         "baseline_seeded": baseline_seeded,
         "cooldown_minutes": cooldown_minutes,
         "min_tier": min_tier,
-        "mode": "DRY RUN (no live network writes)" if (dry_run or not live) else "LIVE",
+        "mode": "LIVE" if observed else "DRY RUN (no live network writes)",
         "t_ingest": latencies["t_ingest"],
         "t_detect": latencies["t_detect"],
         "t_action": latencies["t_action"],
@@ -724,7 +837,7 @@ def run_trigger(
         "graph_error": graph_error,
         "payload": payload,
     }
-    if status_str == "UNCERTAIN_BOUNDARY":
+    if expected_outcome == "UNCERTAIN_BOUNDARY":
         if history_query_failed:
             result["boundary_notice"] = f"Eventhouse alert history query failed ({history_query_error}); outcome classified as UNCERTAIN_BOUNDARY."
         else:
@@ -732,21 +845,22 @@ def run_trigger(
     return result
 
 def main() -> int:
+    _bind_interface_if_configured()
     parser = argparse.ArgumentParser(description="Trigger deterministic SpO2 alert and measure latency stopwatch.")
     parser.add_argument("--patient-id", default="TCGA-G6-A8L6", help="Patient ID (default: TCGA-G6-A8L6)")
     parser.add_argument("--email", help="Notification recipient email (must match HLS_ALERT_EMAIL allowlist)")
     parser.add_argument("--dry-run", action="store_true", default=True, help="Dry run mode (default: True)")
     parser.add_argument("--live", action="store_true", help="Live execution against Event Hub and Eventhouse")
     parser.add_argument("--cleanup", action="store_true", help="Report cleanup status (Eventhouse dedupe state cannot be reset)")
-    parser.add_argument("--min-tier", default=DEFAULT_MIN_TIER, choices=list(ALERT_TIERS), help="Lowest alert tier to qualify (default: URGENT, which includes CRITICAL and URGENT)")
+    parser.add_argument("--min-tier", type=str.upper, choices=ALERT_TIERS, default=DEFAULT_MIN_TIER, help="Lowest alert tier to qualify (default: URGENT, which includes CRITICAL and URGENT)")
     parser.add_argument("--json", action="store_true", help="Output JSON only")
     parser.add_argument("--workspace-name", "--workspace", dest="workspace_name", default=os.environ.get("FABRIC_WORKSPACE_NAME"), help="Fabric workspace name")
     parser.add_argument("--eventhub-namespace", default=os.environ.get("EVENTHUB_NAMESPACE") or os.environ.get("EVENT_HUB_NAMESPACE"), help="Event Hub namespace via EVENTHUB_NAMESPACE or EVENT_HUB_NAMESPACE env var (required in --live)")
     parser.add_argument("--resource-group", default=os.environ.get("RESOURCE_GROUP"), help="Azure resource group (required in --live)")
     parser.add_argument("--eventhouse-query-uri", default=os.environ.get("EVENTHOUSE_QUERY_URI"), help="Eventhouse KQL cluster query URI (required in --live)")
     parser.add_argument("--eventhub-name", default=os.environ.get("EVENTHUB_NAME") or os.environ.get("EVENT_HUB_NAME") or "telemetry-stream", help="Event Hub entity name via EVENTHUB_NAME or EVENT_HUB_NAME env var (default: telemetry-stream)")
-    parser.add_argument("--cooldown-minutes", type=int, default=DEFAULT_COOLDOWN_MINUTES, help="Alert deduplication cooldown window in minutes (1..1440, default: 10)")
-    parser.add_argument("--settle-seconds", type=float, default=0.0, help="Optional delay in seconds to allow Activator to settle before baseline/drop (default: 0.0)")
+    parser.add_argument("--cooldown-minutes", type=validate_cooldown, default=DEFAULT_COOLDOWN_MINUTES, help="Alert deduplication cooldown window in minutes (1..1440, default: 10)")
+    parser.add_argument("--settle-seconds", type=validate_settle_seconds, default=0.0, help="Optional delay in seconds to allow Activator to settle before baseline/drop (default: 0.0)")
     args = parser.parse_args()
     if args.live:
         missing = []
@@ -789,11 +903,12 @@ def main() -> int:
 
     t1_beat = next((b for b in res.get("beats", []) if b.get("id") == "eventstream_enqueued"), None)
     t2_beat = next((b for b in res.get("beats", []) if b.get("id") == "kql_detected"), None)
-    t1_observed = bool(t1_beat and t1_beat.get("status") != "not_observed")
-    t2_observed = bool(t2_beat and t2_beat.get("status") != "not_observed")
+    t1_observed = bool(t1_beat and t1_beat.get("status") == "completed")
+    t2_observed = bool(t2_beat and t2_beat.get("status") == "completed")
+    live_run = res.get("mode") == "LIVE"
     if args.json:
         print(json.dumps(res, indent=2))
-        if args.live and not (t1_observed and t2_observed):
+        if live_run and not (t1_observed and t2_observed):
             return 1
         return 0
     print("==================================================================")
@@ -818,11 +933,11 @@ def main() -> int:
         print(json.dumps(res["kql_alert_row"]))
     if res.get("graph_error"):
         print(f"Microsoft Graph Mailbox Notice: {res['graph_error']}")
-    print(f"Structured Result: {json.dumps({'status': res['status'], 'total_seconds': res['t_total'], 'suppressed_by_dedupe': res['suppressed_by_dedupe'], 'baseline_seeded': res['baseline_seeded']})}")
+    print(f"Structured Result: {json.dumps({'status': res['status'], 'expected_outcome': res['expected_outcome'], 'dispatch_observed': res['dispatch_observed'], 'probe_id': res['probe_id'], 'total_seconds': res['t_total'], 'suppressed_by_dedupe': res['suppressed_by_dedupe'], 'baseline_seeded': res['baseline_seeded']})}")
     if res.get("boundary_notice"):
         print(f"Notice: {res['boundary_notice']}")
 
-    if args.live and not (t1_observed and t2_observed):
+    if live_run and not (t1_observed and t2_observed):
         sys.stderr.write(f"ERROR: Live alert verification failed: T1 observed={t1_observed}, T2 observed={t2_observed}\n")
         return 1
 

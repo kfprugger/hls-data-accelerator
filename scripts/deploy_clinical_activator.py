@@ -23,20 +23,21 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 import requests
 
-# Interface binding for en0 on macOS under VPN
-if os.environ.get("HLS_BIND_INTERFACE") and sys.platform == "darwin":
-    try:
-        import urllib3.util.connection
-        _idx = socket.if_nametoindex(os.environ["HLS_BIND_INTERFACE"])
-        _orig_conn = urllib3.util.connection.create_connection
+def _bind_interface_if_configured() -> None:
+    """Interface binding for en0 on macOS under VPN."""
+    if os.environ.get("HLS_BIND_INTERFACE") and sys.platform == "darwin":
+        try:
+            import urllib3.util.connection
+            _idx = socket.if_nametoindex(os.environ["HLS_BIND_INTERFACE"])
+            _orig_conn = urllib3.util.connection.create_connection
 
-        def _bound_conn(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, socket_options=None):
-            opts = list(socket_options or []) + [(socket.IPPROTO_IP, 25, _idx)]
-            return _orig_conn(address, timeout=timeout, source_address=source_address, socket_options=opts)
+            def _bound_conn(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None, socket_options=None):
+                opts = list(socket_options or []) + [(socket.IPPROTO_IP, 25, _idx)]
+                return _orig_conn(address, timeout=timeout, source_address=source_address, socket_options=opts)
 
-        urllib3.util.connection.create_connection = _bound_conn
-    except Exception:
-        pass
+            urllib3.util.connection.create_connection = _bound_conn
+        except Exception:
+            pass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FABRIC_API_BASE = "https://api.fabric.microsoft.com/v1"
@@ -49,6 +50,14 @@ INGEST_LATENCY_ALLOWANCE_SECONDS = 10.0  # L: Eventstream ingestion and indexing
 REFLEX_SETTLE_SECONDS = ACTIVATOR_POLL_INTERVAL_SECONDS + INGEST_LATENCY_ALLOWANCE_SECONDS  # P + L = 70.0s
 DEFAULT_COOLDOWN_MINUTES = 10
 DEFAULT_MIN_TIER = "URGENT"
+ALERT_PROBE_FIELD = "alert_probe_id"  # TelemetryRaw.metadata key carrying a per-trigger correlation id
+ALERT_PROBE_SUBJECT_OPEN = "[probe "
+ALERT_PROBE_SUBJECT_CLOSE = "]"
+
+
+def alert_probe_subject_marker(probe_id: str) -> str:
+    """Exact subject fragment the Activator email renders for a probe id."""
+    return f"{ALERT_PROBE_SUBJECT_OPEN}{probe_id}{ALERT_PROBE_SUBJECT_CLOSE}"
 
 
 def tiers_at_or_above(min_tier: str) -> Tuple[str, ...]:
@@ -157,6 +166,7 @@ def build_reflex_entities(
     attr_patient_id = str(uuid.uuid4())
     attr_message_id = str(uuid.uuid4())
     attr_alert_time_id = str(uuid.uuid4())
+    attr_probe_id = str(uuid.uuid4())
 
     if not (1 <= cooldown_minutes <= 1440):
         raise ValueError(f"cooldown_minutes must be between 1 and 1440; got {cooldown_minutes}")
@@ -170,8 +180,14 @@ def build_reflex_entities(
         f"let alerts = fn_ClinicalAlerts({cooldown_minutes})\n"
         f"    | where alert_tier in ({tier_filter})\n"
         f"    | summarize arg_max(alert_time, *) by device_id;\n"
+        f"let probes = TelemetryRaw\n"
+        f"    | where todatetime(timestamp) > ago({cooldown_minutes}m)\n"
+        f"    | extend probe_id = tostring(metadata.{ALERT_PROBE_FIELD}), probe_time = todatetime(timestamp)\n"
+        f"    | where isnotempty(probe_id)\n"
+        f"    | summarize arg_max(probe_time, probe_id) by device_id;\n"
         f"roster\n"
         f"| join kind=leftouter alerts on device_id\n"
+        f"| join kind=leftouter probes on device_id\n"
         f"| extend alert_active = iff(isnotempty(alert_tier), 1, 0)\n"
         f"| project\n"
         f"    device_id,\n"
@@ -181,6 +197,7 @@ def build_reflex_entities(
         f"    pr = coalesce(pr, 0),\n"
         f"    patient_name = coalesce(patient_name, ''),\n"
         f"    message = coalesce(message, 'Normal'),\n"
+        f"    {ALERT_PROBE_FIELD} = coalesce(probe_id, 'none'),\n"
         f"    alert_time = coalesce(alert_time, now())"
     )
 
@@ -326,6 +343,7 @@ def build_reflex_entities(
         {"uniqueIdentifier": attr_patient_id, "payload": {"name": "patient_name", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "patient_name", "Text"))}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_message_id, "payload": {"name": "message", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "message", "Text"))}}, "type": "timeSeriesView-v1"},
         {"uniqueIdentifier": attr_alert_time_id, "payload": {"name": "alert_time", "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, "alert_time", "Text"))}}, "type": "timeSeriesView-v1"},
+        {"uniqueIdentifier": attr_probe_id, "payload": {"name": ALERT_PROBE_FIELD, "parentObject": {"targetUniqueIdentifier": object_view_id}, "parentContainer": {"targetUniqueIdentifier": container_id}, "definition": {"type": "Attribute", "instance": json.dumps(basic_attr_inst(split_event_id, ALERT_PROBE_FIELD, "Text"))}}, "type": "timeSeriesView-v1"},
     ]
 
     if include_rule:
@@ -410,6 +428,9 @@ def build_reflex_entities(
                                     "values": [
                                         {"name": "string", "type": "string", "value": "CLINICAL ALERT - SpO2 low on "},
                                         ar(attr_device_id_val),
+                                        {"name": "string", "type": "string", "value": f" {ALERT_PROBE_SUBJECT_OPEN}"},
+                                        ar(attr_probe_id),
+                                        {"name": "string", "type": "string", "value": ALERT_PROBE_SUBJECT_CLOSE},
                                     ],
                                 },
                                 {
@@ -445,6 +466,7 @@ def build_reflex_entities(
                                         anr("pr", attr_pr_id),
                                         anr("patient_name", attr_patient_id),
                                         anr("message", attr_message_id),
+                                        anr(ALERT_PROBE_FIELD, attr_probe_id),
                                     ],
                                 },
                             ],
@@ -753,6 +775,7 @@ def deploy_activator(
 
 
 def main():
+    _bind_interface_if_configured()
     parser = argparse.ArgumentParser(description="Deploy or update ClinicalAlertActivator Reflex item.")
     parser.add_argument("--workspace-name", "--workspace", dest="workspace_name", default=os.environ.get("FABRIC_WORKSPACE_NAME", "med-1103a"), help="Fabric workspace name")
     parser.add_argument("--email", help="Notification recipient email (must match HLS_ALERT_EMAIL allowlist)")

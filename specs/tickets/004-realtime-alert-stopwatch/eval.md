@@ -69,11 +69,11 @@
      orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_classify_alert_outcome_deduplication_bands
      orchestrator/.venv/bin/python -m unittest orchestrator/tests/test_alert_stopwatch.py -k test_stateful_alert_rule_definition
      ```
-  2. In `test_ten_minute_deduplication`, simulate a drop at $T = 0$, followed by a second drop for `MASIMO-RADIUS7-0101` at $T = 180\text{ s}$ (3 minutes).
+  2. In `test_dedupe_sequences`, simulate a drop at $T = 0$, followed by a second drop for `MASIMO-RADIUS7-0101` at $T = 180\text{ s}$ (3 minutes).
   3. In `test_stateful_alert_rule_definition`, verify the Activator definition uses Method 2 stateful alerting with `Device` object grouping, `alert_active` attribute, and `NumberBecomes BecomesGreaterThan 0`.
 - **Expected**: Tests pass, confirming:
-  - First alert generates status `DISPATCHED` with email queued.
-  - Second alert generates status `SUPPRESSED_DEDUPE` with zero new email actions queued.
+  - The first drop is predicted `EXPECTED_DISPATCH` with `email_expected` true. A dry run reports status `PLANNED`; only a live run that sees the email reports `DISPATCHED`.
+  - The second drop is predicted `SUPPRESSED_DEDUPE` with `email_expected` false.
   - The Activator rule fires only on transitions (`alert_active` BecomesGreaterThan 0), preventing duplicate dispatches while `alert_active = 1`.
 ### E-5 [S] Active attack check: Malicious email header injection & payload forgery (covers FR-2, NFR-2)
 - **Type**: CLI

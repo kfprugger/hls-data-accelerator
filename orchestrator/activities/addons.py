@@ -27,12 +27,7 @@ from shared.hotfix import apply_hotfixes, default_targets
 from shared.runtime_paths import DATA_DIR
 
 ROOT = Path(__file__).resolve().parents[2]
-try:
-    from scripts.deploy_clinical_activator import REFLEX_SETTLE_SECONDS
-except ImportError:
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    from scripts.deploy_clinical_activator import REFLEX_SETTLE_SECONDS
+REFLEX_SETTLE_SECONDS = 70.0  # Reflex execution interval (60s) + ingestion latency allowance (10s)
 ADDON_FLAGS = {"cardiology": "deploy_cardiology", "rayfin": "deploy_rayfin_apps", "databricks": "deploy_databricks"}
 MODEL_CANDIDATES = [("gpt-5.6-luna", "2026-07-09"), ("gpt-5.5", "2026-04-24")]
 CARDIOLOGY_FALLBACK_REGIONS = ("eastus2", "eastus", "westus", "westus3", "northcentralus", "southcentralus", "centralus", "swedencentral")
@@ -1463,6 +1458,7 @@ class AddonRunner:
                 if alert_email:
                     alert_env = {**self.env, "HLS_ALERT_EMAIL": alert_email}
                     alert_tier = cfg.get("alert_min_tier") or cfg.get("min_tier")
+                    alert_cooldown = cfg.get("alert_cooldown_minutes") or cfg.get("alert_cooldown")
                     deploy_cmd = [
                         sys.executable,
                         str(ROOT / "scripts/deploy_clinical_activator.py"),
@@ -1471,46 +1467,43 @@ class AddonRunner:
                     ]
                     if alert_tier:
                         deploy_cmd.extend(["--min-tier", str(alert_tier)])
+                    if alert_cooldown is not None and str(alert_cooldown).strip() != "":
+                        deploy_cmd.extend(["--cooldown-minutes", str(int(alert_cooldown))])
                     await self.command(
                         "rayfin-imaging: deploy clinical activator reflex",
                         deploy_cmd,
                         root,
                         env=alert_env,
                     )
-                    # The stopwatch is a live demo probe; an uncooperative Eventstream or Activator is logged
-                    # and recorded on the add-on rather than aborting the Rayfin deployment.
-                    try:
-                        eh_ns = self.resource("Microsoft.EventHub/namespaces")["name"]
-                        kql = self.item("KQLDatabase", "MasimoEventhouse")
-                        kql_detail = await asyncio.to_thread(
-                            self.cloud.call, "GET", f"{FABRIC}/v1/workspaces/{self.ws}/kqlDatabases/{kql['id']}", FABRIC, None, "eventhouse-cli",
-                        )
-                        eh_query_uri = ((kql_detail.get("properties") or {}).get("queryServiceUri") or "").strip()
-                        if not eh_query_uri:
-                            raise RuntimeError("MasimoEventhouse has no queryServiceUri")
-                        trigger_cmd = [
-                            sys.executable,
-                            str(ROOT / "scripts/trigger_spo2_alert.py"),
-                            "--live",
-                            "--workspace", cfg.get("fabric_workspace_name", ""),
-                            "--eventhub-namespace", eh_ns,
-                            "--resource-group", cfg.get("resource_group_name", ""),
-                            "--eventhouse-query-uri", eh_query_uri,
-                            "--settle-seconds", str(int(REFLEX_SETTLE_SECONDS)),
-                        ]
-                        if alert_tier:
-                            trigger_cmd.extend(["--min-tier", str(alert_tier)])
-                        await self.command(
-                            "rayfin-imaging: trigger SpO2 alert stopwatch",
-                            trigger_cmd,
-                            root,
-                            env=alert_env,
-                        )
-                    except Exception as probe_exc:
-                        warning = f"SpO2 alert stopwatch probe warning (non-fatal): {probe_exc}"
-                        self.log(warning, "warn")
-                        self.deployment.setdefault("customStatus", {}).setdefault("addons", {}).setdefault("rayfin", {}).setdefault("warnings", []).append(str(probe_exc))
-                        self.persist()
+                    # The stopwatch is a requested activity: lookup or trigger failures fail the add-on (ticket 012 FR-4).
+                    eh_ns = self.resource("Microsoft.EventHub/namespaces")["name"]
+                    kql = self.item("KQLDatabase", "MasimoEventhouse")
+                    kql_detail = await asyncio.to_thread(
+                        self.cloud.call, "GET", f"{FABRIC}/v1/workspaces/{self.ws}/kqlDatabases/{kql['id']}", FABRIC, None, "eventhouse-cli",
+                    )
+                    eh_query_uri = ((kql_detail.get("properties") or {}).get("queryServiceUri") or "").strip()
+                    if not eh_query_uri:
+                        raise RuntimeError("MasimoEventhouse has no queryServiceUri")
+                    trigger_cmd = [
+                        sys.executable,
+                        str(ROOT / "scripts/trigger_spo2_alert.py"),
+                        "--live",
+                        "--workspace", cfg.get("fabric_workspace_name", ""),
+                        "--eventhub-namespace", eh_ns,
+                        "--resource-group", cfg.get("resource_group_name", ""),
+                        "--eventhouse-query-uri", eh_query_uri,
+                        "--settle-seconds", str(int(REFLEX_SETTLE_SECONDS)),
+                    ]
+                    if alert_tier:
+                        trigger_cmd.extend(["--min-tier", str(alert_tier)])
+                    if alert_cooldown is not None and str(alert_cooldown).strip() != "":
+                        trigger_cmd.extend(["--cooldown-minutes", str(int(alert_cooldown))])
+                    await self.command(
+                        "rayfin-imaging: trigger SpO2 alert stopwatch",
+                        trigger_cmd,
+                        root,
+                        env=alert_env,
+                    )
                 else:
                     self.substep("rayfin-imaging: deploy clinical activator reflex", "skipped", "skipped: no alert_email configured")
                     self.log("rayfin-imaging: alert stopwatch skipped: no alert_email configured", "info")

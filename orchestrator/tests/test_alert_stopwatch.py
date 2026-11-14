@@ -34,12 +34,12 @@ class TestAlertStopwatch(unittest.TestCase):
         # W = 600s (10 min), P = 60s, L = 10s
         # delta < W - L (590s): SUPPRESSED_DEDUPE
         # W - L <= delta <= W + P + L (590s..670s): UNCERTAIN_BOUNDARY
-        # delta > W + P + L (670s): DISPATCHED
+        # delta > W + P + L (670s): EXPECTED_DISPATCH (a prediction; delivery is only DISPATCHED once observed)
         t_base = 10000.0
 
-        # No previous alert -> DISPATCHED
+        # No previous alert -> EXPECTED_DISPATCH
         st, sup, eq = trigger_mod.classify_alert_outcome(t_base, None, cooldown_minutes=10)
-        self.assertEqual("DISPATCHED", st)
+        self.assertEqual("EXPECTED_DISPATCH", st)
         self.assertFalse(sup)
         self.assertTrue(eq)
 
@@ -79,15 +79,15 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertFalse(sup)
         self.assertFalse(eq)
 
-        # Above boundary: delta = 671s -> DISPATCHED
+        # Above boundary: delta = 671s -> EXPECTED_DISPATCH
         st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 671.0, t_base, cooldown_minutes=10)
-        self.assertEqual("DISPATCHED", st)
+        self.assertEqual("EXPECTED_DISPATCH", st)
         self.assertFalse(sup)
         self.assertTrue(eq)
 
-        # delta = 900s (15 min) -> DISPATCHED
+        # delta = 900s (15 min) -> EXPECTED_DISPATCH
         st, sup, eq = trigger_mod.classify_alert_outcome(t_base + 900.0, t_base, cooldown_minutes=10)
-        self.assertEqual("DISPATCHED", st)
+        self.assertEqual("EXPECTED_DISPATCH", st)
         self.assertFalse(sup)
         self.assertTrue(eq)
 
@@ -100,7 +100,7 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertEqual("UNCERTAIN_BOUNDARY", st_5_bnd)
 
         st_5_disp, sup_5_d, eq_5_d = trigger_mod.classify_alert_outcome(t_base + 380.0, t_base, cooldown_minutes=5)
-        self.assertEqual("DISPATCHED", st_5_disp)
+        self.assertEqual("EXPECTED_DISPATCH", st_5_disp)
         self.assertFalse(sup_5_d)
         self.assertTrue(eq_5_d)
 
@@ -470,74 +470,35 @@ class TestAlertStopwatch(unittest.TestCase):
                 )
 
     def test_dedupe_sequences(self):
-        """FR-4 / R-2: Dedupe sequences (DISPATCHED, SUPPRESSED_DEDUPE, UNCERTAIN_BOUNDARY, DISPATCHED)."""
+        """FR-4 / R-2: Dry-run predicts dedupe outcomes but never reports an observed dispatch or timing."""
         t_base = 10000.0
-
-        # Sequence 1: Initial alert at t = 0 min (no previous alert) -> DISPATCHED
-        res_0 = trigger_mod.run_trigger(
-            patient_id="TCGA-G6-A8L6",
-            email="alerts@example.com",
-            dry_run=True,
-            current_time_epoch=t_base,
-            previous_alert_epoch=None,
-        )
-        self.assertEqual("DISPATCHED", res_0["status"])
-        self.assertFalse(res_0["suppressed_by_dedupe"])
-        self.assertTrue(res_0["email_queued"])
-        self.assertEqual("completed", next(b["status"] for b in res_0["beats"] if b["id"] == "activator_dispatched"))
-
-        # Sequence 2: Second drop at t = 3 min (180 s) -> SUPPRESSED_DEDUPE
-        res_3 = trigger_mod.run_trigger(
-            patient_id="TCGA-G6-A8L6",
-            email="alerts@example.com",
-            dry_run=True,
-            current_time_epoch=t_base + 180.0,
-            previous_alert_epoch=t_base,
-        )
-        self.assertEqual("SUPPRESSED_DEDUPE", res_3["status"])
-        self.assertTrue(res_3["suppressed_by_dedupe"])
-        self.assertFalse(res_3["email_queued"])
-        self.assertEqual("suppressed", next(b["status"] for b in res_3["beats"] if b["id"] == "activator_dispatched"))
-
-        # Sequence 3: Drop at t = 10 min (600 s) within boundary window [590s, 670s] -> UNCERTAIN_BOUNDARY
-        res_10 = trigger_mod.run_trigger(
-            patient_id="TCGA-G6-A8L6",
-            email="alerts@example.com",
-            dry_run=True,
-            current_time_epoch=t_base + 600.0,
-            previous_alert_epoch=t_base,
-        )
-        self.assertEqual("UNCERTAIN_BOUNDARY", res_10["status"])
-        self.assertFalse(res_10["suppressed_by_dedupe"])
-        self.assertFalse(res_10["email_queued"])
-        self.assertEqual("uncertain", next(b["status"] for b in res_10["beats"] if b["id"] == "activator_dispatched"))
-        self.assertIn("boundary_notice", res_10)
-
-        # Sequence 4: Drop at t = 12 min (720 s > 670 s) -> DISPATCHED
-        res_12 = trigger_mod.run_trigger(
-            patient_id="TCGA-G6-A8L6",
-            email="alerts@example.com",
-            dry_run=True,
-            current_time_epoch=t_base + 720.0,
-            previous_alert_epoch=t_base,
-        )
-        self.assertEqual("DISPATCHED", res_12["status"])
-        self.assertFalse(res_12["suppressed_by_dedupe"])
-        self.assertTrue(res_12["email_queued"])
-        self.assertEqual("completed", next(b["status"] for b in res_12["beats"] if b["id"] == "activator_dispatched"))
-
-        # Sequence 5: Configurable cooldown (5 minutes = 300s) -> drop at 400s (> 370s) is DISPATCHED
-        res_cd5 = trigger_mod.run_trigger(
-            patient_id="TCGA-G6-A8L6",
-            email="alerts@example.com",
-            dry_run=True,
-            current_time_epoch=t_base + 400.0,
-            previous_alert_epoch=t_base,
-            cooldown_minutes=5,
-        )
-        self.assertEqual("DISPATCHED", res_cd5["status"])
-        self.assertFalse(res_cd5["suppressed_by_dedupe"])
-        self.assertTrue(res_cd5["email_queued"])
+        cases = [
+            # (label, drop offset, previous alert, cooldown, expected outcome, suppressed, email expected)
+            ("initial", 0.0, None, 10, "EXPECTED_DISPATCH", False, True),
+            ("t+3m", 180.0, t_base, 10, "SUPPRESSED_DEDUPE", True, False),
+            ("t+10m boundary", 600.0, t_base, 10, "UNCERTAIN_BOUNDARY", False, False),
+            ("t+12m", 720.0, t_base, 10, "EXPECTED_DISPATCH", False, True),
+            ("cooldown 5m, t+400s", 400.0, t_base, 5, "EXPECTED_DISPATCH", False, True),
+        ]
+        for label, offset, prev, cooldown, exp_outcome, exp_suppressed, exp_email in cases:
+            with self.subTest(case=label):
+                res = trigger_mod.run_trigger(
+                    patient_id="TCGA-G6-A8L6",
+                    email="alerts@example.com",
+                    dry_run=True,
+                    current_time_epoch=t_base + offset,
+                    previous_alert_epoch=prev,
+                    cooldown_minutes=cooldown,
+                )
+                self.assertEqual("PLANNED", res["status"])
+                self.assertEqual(exp_outcome, res["expected_outcome"])
+                self.assertEqual(exp_suppressed, res["suppressed_by_dedupe"])
+                self.assertEqual(exp_email, res["email_expected"])
+                self.assertFalse(res["dispatch_observed"])
+                self.assertEqual({"planned"}, {b["status"] for b in res["beats"]})
+                self.assertTrue(all(b["timestamp"] is None and b["elapsed_seconds"] is None for b in res["beats"]))
+                self.assertIsNone(res["t_total"])
+                self.assertEqual("UNCERTAIN_BOUNDARY" == exp_outcome, "boundary_notice" in res)
 
     def test_eventhub_env_var_fallbacks(self):
         """R-7: Event Hub namespace and name resolve from both standard and underscored env vars."""
@@ -653,10 +614,11 @@ class TestAlertStopwatch(unittest.TestCase):
         total_slept = sum(sleep_calls)
         self.assertGreaterEqual(total_slept, 70.0)
 
-        # Verify baseline poll queries exact timestamp
-        base_poll_csl = next((c for c in kql_csl_queries if "todouble(telemetry.spo2) == 97.0" in c), None)
+        # The baseline poll waits for this exact baseline row via its own probe id, distinct from the drop's probe.
+        base_probe = sent_payloads[0]["metadata"][trigger_mod.ALERT_PROBE_FIELD]
+        self.assertNotEqual(base_probe, sent_payloads[1]["metadata"][trigger_mod.ALERT_PROBE_FIELD])
+        base_poll_csl = next((c for c in kql_csl_queries if f"== '{base_probe}'" in c), None)
         self.assertIsNotNone(base_poll_csl)
-        self.assertIn(sent_payloads[0]["timestamp"], base_poll_csl)
 
         # Case B: Recent telemetry in last 55m -> no baseline sent, baseline_seeded = False
         sent_payloads.clear()
@@ -742,7 +704,7 @@ class TestAlertStopwatch(unittest.TestCase):
             sleep_fn=mock_sleep,
         )
         self.assertIn(70.0, sleep_calls)
-        self.assertEqual("DISPATCHED", res["status"])
+        self.assertEqual("PLANNED", res["status"])
 
     def test_drop_payload_timestamp_matches_t0(self):
         """SpO2 drop payload timestamp matches t0_str and is generated at drop time."""
@@ -753,9 +715,10 @@ class TestAlertStopwatch(unittest.TestCase):
             current_time_epoch=1234567.89,
         )
         payload_ts = res["payload"]["timestamp"]
-        beat_0_ts = res["beats"][0]["timestamp"]
-        self.assertEqual(payload_ts, beat_0_ts)
-        self.assertIn("Z", payload_ts)
+        self.assertEqual("1970-01-15T06:56:07.890Z", payload_ts)
+        # Dry run shows the planned payload but no emitted T0 observation.
+        self.assertIsNone(res["beats"][0]["timestamp"])
+        self.assertEqual("planned", res["beats"][0]["status"])
 
     def test_kql_query_uses_configured_cooldown_in_t2(self):
         """fn_ClinicalAlerts query in T2 uses configured cooldown_minutes."""
@@ -776,6 +739,8 @@ class TestAlertStopwatch(unittest.TestCase):
         with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
              patch("scripts.trigger_spo2_alert.requests.post", side_effect=capture_post), \
              patch("scripts.trigger_spo2_alert.requests.get", return_value=kql_resp):
+            # Bounded fake clock/sleep so the T1/T2 deadlines never sleep in real time.
+            fake_now = [1763000000.0]
             trigger_mod.run_trigger(
                 patient_id="TCGA-G6-A8L6",
                 email="alerts@example.com",
@@ -786,6 +751,8 @@ class TestAlertStopwatch(unittest.TestCase):
                 eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
                 cooldown_minutes=25,
                 previous_alert_epoch=10.0,
+                sleep_fn=lambda s: fake_now.__setitem__(0, fake_now[0] + s),
+                time_fn=lambda: fake_now[0],
             )
 
         t2_query = next((q for q in kql_queries if "fn_ClinicalAlerts(25)" in q), None)
@@ -811,8 +778,8 @@ class TestAlertStopwatch(unittest.TestCase):
             resp = MagicMock()
             resp.status_code = 200
             if "summarize max(todatetime(timestamp))" in csl:
-                # Simulate KQL ago(cooldown_minutes m) evaluation: only return prev_iso if query uses ago(12m)
-                if "ago(12m)" in csl and "where alert_tier in ('CRITICAL')" in csl:
+                # Simulate KQL ago(lookback) evaluation: only return prev_iso if query uses ago(790s) (12m + 70s)
+                if "ago(790s)" in csl and "where alert_tier in ('CRITICAL')" in csl:
                     resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[prev_iso]]}]
                 else:
                     resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
@@ -838,12 +805,13 @@ class TestAlertStopwatch(unittest.TestCase):
 
         self.assertEqual("SUPPRESSED_DEDUPE", res["status"])
         self.assertTrue(res["suppressed_by_dedupe"])
-        self.assertFalse(res["email_queued"])
+        self.assertFalse(res["email_expected"])
+        self.assertFalse(res["dispatch_observed"])
         hist_query = next((q for q in kql_queries if "summarize max(todatetime(timestamp))" in q), None)
         self.assertIsNotNone(hist_query)
         self.assertIn("TelemetryRaw", hist_query)
         self.assertNotIn("fn_ClinicalAlerts", hist_query)
-        self.assertIn("ago(12m)", hist_query)
+        self.assertIn("ago(790s)", hist_query)
         self.assertIn("where alert_tier in ('CRITICAL')", hist_query)
 
     def test_emulator_normal_readings_after_qualifying_drop_do_not_mask_dedupe(self):
@@ -889,9 +857,12 @@ class TestAlertStopwatch(unittest.TestCase):
                 time_fn=lambda: t_drop_a1,
             )
 
-        self.assertEqual("DISPATCHED", res_a1["status"])
+        # Eligibility is only a prediction: an empty mailbox leaves dispatch unobserved, never DISPATCHED.
+        self.assertEqual("DISPATCH_NOT_OBSERVED", res_a1["status"])
+        self.assertEqual("EXPECTED_DISPATCH", res_a1["expected_outcome"])
         self.assertFalse(res_a1["suppressed_by_dedupe"])
-        self.assertTrue(res_a1["email_queued"])
+        self.assertTrue(res_a1["email_expected"])
+        self.assertFalse(res_a1["dispatch_observed"])
 
     def test_history_query_failure_classifies_as_uncertain_and_logs_warning(self):
         """F-1: A failed Eventhouse history query must not fall back to DISPATCHED silently; it logs and classifies as UNCERTAIN_BOUNDARY."""
@@ -929,7 +900,7 @@ class TestAlertStopwatch(unittest.TestCase):
 
         self.assertEqual("UNCERTAIN_BOUNDARY", res["status"])
         self.assertFalse(res["suppressed_by_dedupe"])
-        self.assertFalse(res["email_queued"])
+        self.assertFalse(res["email_expected"])
         self.assertIn("Eventhouse alert history query failed", stderr_capture.getvalue())
         self.assertIn("Eventhouse alert history query failed", res.get("boundary_notice", ""))
 
@@ -1022,6 +993,253 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertEqual(70.0, activator_mod.REFLEX_SETTLE_SECONDS)
         self.assertIs(trigger_mod.ACTIVATOR_POLL_INTERVAL_SECONDS, activator_mod.ACTIVATOR_POLL_INTERVAL_SECONDS)
         self.assertIs(trigger_mod.REFLEX_SETTLE_SECONDS, activator_mod.REFLEX_SETTLE_SECONDS)
+
+    def test_history_query_malformed_and_inband_errors_behave_as_uncertain(self):
+        """P1 (R-2): Missing PrimaryResult, empty Rows, malformed timestamp, or Kusto in-band error mark history uncertain."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+
+        test_cases = [
+            ("missing_primary", [{"TableKind": "DataSetHeader"}]),
+            ("empty_rows", [{"TableKind": "PrimaryResult", "Rows": []}]),
+            ("malformed_ts", [{"TableKind": "PrimaryResult", "Rows": [["not_a_valid_timestamp"]]}]),
+            ("inband_error_frame", [{"TableKind": "Error", "ErrorMessage": "Syntax error"}]),
+            ("inband_has_errors", [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:13:20.000Z"]]}, {"HasErrors": True}]),
+        ]
+
+        for case_name, frames in test_cases:
+            with self.subTest(case=case_name):
+                def mock_post(url, **kwargs):
+                    if "servicebus" in url:
+                        return eh_resp
+                    csl = kwargs.get("json", {}).get("csl", "")
+                    resp = MagicMock()
+                    resp.status_code = 200
+                    if "summarize max(todatetime(timestamp))" in csl:
+                        resp.json.return_value = frames
+                    else:
+                        resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
+                    return resp
+
+                with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+                     patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post):
+                    res = trigger_mod.run_trigger(
+                        patient_id="TCGA-G6-A8L6",
+                        email="alerts@example.com",
+                        dry_run=False,
+                        live=True,
+                        eventhub_namespace="ns-test",
+                        resource_group="rg-test",
+                        eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                        sleep_fn=lambda _: None,
+                        time_fn=lambda: 1763000500.0,
+                    )
+                self.assertEqual("UNCERTAIN_BOUNDARY", res["status"])
+                self.assertFalse(res["email_expected"])
+
+    def test_valid_null_aggregate_proves_no_history(self):
+        """P1 (R-2): A one-row null aggregate [[None]] proves no history -> EXPECTED_DISPATCH; with no email seen the status is DISPATCH_NOT_OBSERVED."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+
+        def mock_post(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            resp = MagicMock()
+            resp.status_code = 200
+            if "summarize max(todatetime(timestamp))" in csl:
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+            else:
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
+            return resp
+
+        graph_resp = MagicMock()
+        graph_resp.status_code = 200
+        graph_resp.json.return_value = {"value": []}
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post), \
+             patch("scripts.trigger_spo2_alert.requests.get", return_value=graph_resp):
+            res = trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                sleep_fn=lambda _: None,
+                time_fn=lambda: 1763000500.0,
+            )
+        self.assertEqual("DISPATCH_NOT_OBSERVED", res["status"])
+        self.assertTrue(res["email_expected"])
+        self.assertFalse(res["dispatch_observed"])
+
+    def test_live_history_wpl_boundary_band_edges(self):
+        """P1 (R-1, R-9): Delta classification across both edges of W + P + L window."""
+        # W=600s (10m), P=60s, L=10s. W-L=590s, W+P+L=670s.
+        t_drop = 1763001000.0
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+
+        graph_resp = MagicMock()
+        graph_resp.status_code = 200
+        graph_resp.json.return_value = {"value": []}
+
+        cases = [
+            (589.0, "SUPPRESSED_DEDUPE", True, False),
+            (590.0, "UNCERTAIN_BOUNDARY", False, False),
+            (600.0, "UNCERTAIN_BOUNDARY", False, False),
+            (650.0, "UNCERTAIN_BOUNDARY", False, False),
+            (670.0, "UNCERTAIN_BOUNDARY", False, False),
+            (671.0, "DISPATCH_NOT_OBSERVED", False, True),
+        ]
+
+        for delta, exp_status, exp_suppressed, exp_email in cases:
+            with self.subTest(delta=delta):
+                t_prev = t_drop - delta
+                prev_iso = trigger_mod.format_iso_timestamp(t_prev)
+
+                def mock_post(url, **kwargs):
+                    if "servicebus" in url:
+                        return eh_resp
+                    csl = kwargs.get("json", {}).get("csl", "")
+                    resp = MagicMock()
+                    resp.status_code = 200
+                    if "summarize max(todatetime(timestamp))" in csl:
+                        resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[prev_iso]]}]
+                    else:
+                        resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
+                    return resp
+
+                with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+                     patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post), \
+                     patch("scripts.trigger_spo2_alert.requests.get", return_value=graph_resp):
+                    res = trigger_mod.run_trigger(
+                        patient_id="TCGA-G6-A8L6",
+                        email="alerts@example.com",
+                        dry_run=False,
+                        live=True,
+                        eventhub_namespace="ns-test",
+                        resource_group="rg-test",
+                        eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                        cooldown_minutes=10,
+                        sleep_fn=lambda _: None,
+                        time_fn=lambda: t_drop,
+                    )
+                self.assertEqual(exp_status, res["status"])
+                self.assertEqual(exp_suppressed, res["suppressed_by_dedupe"])
+                self.assertEqual(exp_email, res["email_expected"])
+
+    def test_live_history_pr_critical_predicate(self):
+        """P2 (R-5): History uses the deployed critical PR predicate (pr > 150 or pr < 40, no positivity filter)."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+        captured_csl = []
+
+        def mock_post(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            captured_csl.append(csl)
+            resp = MagicMock()
+            resp.status_code = 200
+            if "summarize max(todatetime(timestamp))" in csl:
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+            else:
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
+            return resp
+
+        graph_resp = MagicMock()
+        graph_resp.status_code = 200
+        graph_resp.json.return_value = {"value": []}
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post), \
+             patch("scripts.trigger_spo2_alert.requests.get", return_value=graph_resp):
+            trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                sleep_fn=lambda _: None,
+                time_fn=lambda: 1763000500.0,
+            )
+
+        hist_query = next((q for q in captured_csl if "summarize max(todatetime(timestamp))" in q), "")
+        self.assertIn("pr > 150 or pr < 40", hist_query)
+
+    def test_stale_row_timing_not_observed(self):
+        """P1 (R-3): Stale row with timestamp older than drop is rejected, resulting in not_observed beat."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+
+        t0_live = 1763000500.0  # drop timestamp
+        stale_ts = "2025-11-13T02:00:00.000Z"  # older than drop
+
+        def mock_post(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            resp = MagicMock()
+            resp.status_code = 200
+            if "summarize max(todatetime(timestamp))" in csl:
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+            elif "TelemetryRaw" in csl:
+                # Return stale row older than t0
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[stale_ts]]}]
+            elif "fn_ClinicalAlerts" in csl:
+                # Return stale alert row older than t0
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[stale_ts]]}]
+            return resp
+
+        # In calculate_stopwatch, stale t1 < t0 produces None, not 0.0
+        sw = trigger_mod.calculate_stopwatch(t0=100.0, t1=90.0, t2=80.0, t3=70.0)
+        self.assertIsNone(sw["t_ingest"])
+        self.assertIsNone(sw["t_detect"])
+        self.assertIsNone(sw["t_action"])
+        self.assertIsNone(sw["t_total"])
+
+        clock_val = [t0_live]
+        def advancing_sleep(secs):
+            clock_val[0] += secs
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post):
+            res = trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                sleep_fn=advancing_sleep,
+                time_fn=lambda: clock_val[0],
+            )
+
+        beats_by_id = {b["id"]: b for b in res["beats"]}
+        self.assertEqual("not_observed", beats_by_id["eventstream_enqueued"]["status"])
+        self.assertEqual("not_observed", beats_by_id["kql_detected"]["status"])
+        self.assertIsNone(res["t_ingest"])
+        self.assertIsNone(res["t_detect"])
+
+    def test_settle_seconds_and_min_tier_validation_exits_fast(self):
+        """P2 (R-6): Invalid settle-seconds or min-tier fails fast with code 2 before external calls."""
+        # Non-finite settle_seconds
+        for bad_val in [float("nan"), float("inf"), -5.0]:
+            with self.assertRaises(SystemExit) as cm:
+                trigger_mod.run_trigger(settle_seconds=bad_val)
+            self.assertEqual(2, cm.exception.code)
+
+        # Invalid min-tier
+        with self.assertRaises(SystemExit) as cm:
+            trigger_mod.run_trigger(min_tier="INVALID_TIER")
+        self.assertEqual(2, cm.exception.code)
 
 if __name__ == "__main__":
     unittest.main()
