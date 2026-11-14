@@ -351,12 +351,19 @@ def _mark_teardown_phase(phases: list[dict], phase_name: str, status: str) -> No
 
 
 def _reconcile_teardown(dep: dict) -> bool:
-    """Refresh interrupted teardown state from live resources in the teardown's pinned subscription."""
+    """Refresh interrupted teardown state from live resources in the teardown's pinned subscription.
+
+    Only worker-less records are reconciled. Reconciliation keeps a record Running only while Azure reports its
+    resource group deleting (an unreachable Azure leaves the record unchanged); once that deletion has ended
+    without finishing the teardown the record becomes Failed, so the estate is free for the advised re-run.
+    """
     cs = dep.get("customStatus") or {}
     if cs.get("runType") != "teardown":
         return False
     if dep.get("runtimeStatus") not in {"Running", "Failed", "Terminated"}:
         return False
+    if _teardown_worker_live(dep.get("instanceId")):
+        return False  # a live worker owns the record and reports the outcome itself
     subscription_id = cs.get("subscriptionId") or ""
     if not subscription_id:
         return False  # unpinned legacy record: never check it against the Azure CLI default subscription
@@ -373,6 +380,11 @@ def _reconcile_teardown(dep: dict) -> bool:
     def add_log(level: str, message: str) -> None:
         logs.append({"timestamp": datetime.now(timezone.utc).isoformat(), "level": level, "message": message})
         cs["logs"] = logs[-200:]
+
+    def fail(detail: str) -> None:
+        dep["runtimeStatus"] = "Failed"
+        cs.update(status="failed", cloudStatus="needs_attention", currentPhase="Teardown Failed", detail=detail)
+        output["status"] = "failed"
 
     if ws_name:
         try:
@@ -402,7 +414,7 @@ def _reconcile_teardown(dep: dict) -> bool:
                 cs["detail"] = f"✓ Azure RG '{rg_name}' fully deleted"
                 output["status"] = "succeeded"
             else:
-                cs["detail"] = f"Azure RG '{rg_name}' is gone, but other teardown phases did not finish; run the teardown again"
+                fail(f"Azure RG '{rg_name}' is gone, but other teardown phases did not finish; run the teardown again")
             changed = True
         elif status == 200:
             state = ((group or {}).get("properties") or {}).get("provisioningState") or "Unknown"
@@ -415,6 +427,14 @@ def _reconcile_teardown(dep: dict) -> bool:
                 cs["detail"] = f"Azure RG '{rg_name}' is still deleting in Azure"
                 output["status"] = "running"
                 changed = True
+            elif dep.get("runtimeStatus") == "Running":
+                _mark_teardown_phase(phases, PHASE_MAIN_GROUP, "failed")
+                fail(f"Azure RG '{rg_name}' is no longer deleting (state {state}); run the teardown again")
+                changed = True
+    elif dep.get("runtimeStatus") == "Running":
+        # Without a resource group no Azure deletion runs on after the worker; the interrupted run is over.
+        fail("The teardown was interrupted before it finished; run the teardown again")
+        changed = True
 
     completed = sum(1 for phase in phases if phase.get("status") in {"succeeded", "skipped"})
     cs["completedPhases"] = completed
@@ -1213,9 +1233,57 @@ def _require_teardown_subscription(jobs: list[TeardownRequest]) -> None:
                                  "teardown never targets the Azure CLI default subscription")
 
 
+_ACTIVE_ESTATE_RUN = "Another deployment or teardown is active for this estate"
+
+# Live teardown worker per record. Cancel cannot interrupt a deletion, so liveness comes from the worker, not the status.
+_teardown_tasks: dict[str, asyncio.Task] = {}
+
+
+def _teardown_worker_live(instance_id: str | None) -> bool:
+    task = _teardown_tasks.get(instance_id or "")
+    return task is not None and not task.done()
+
+
+def _has_live_worker(instance_id: str) -> bool:
+    """True while a teardown or add-on worker of the record still runs, whatever the record's status says."""
+    return _teardown_worker_live(instance_id) or any(not task.done() for task in _addon_tasks.get(instance_id, ()))
+
+
+def _estate_key(name: str | None) -> str:
+    return (name or "").strip().casefold()
+
+
+def _require_estate_idle(workspace_name: str | None, resource_group_name: str | None, exclude: dict | None = None) -> None:
+    """Refuse (409) a new run while another local run targets the same estate.
+
+    A run is active while its record is Running/Pending or while it has a live teardown or add-on worker
+    (add-ons run under a Completed base record; a teardown worker keeps deleting whatever the record says).
+    The estate is the Fabric workspace name or the resource group name; names compare case-insensitively and
+    empty names never match. Imported peer-sandbox history and teardown-batch parent records never block.
+    Callers must not ``await`` between this check and inserting their record into ``deployments``, so the
+    check and the reservation are atomic on the event loop.
+    """
+    workspace, group = _estate_key(workspace_name), _estate_key(resource_group_name)
+    if not (workspace or group):
+        return
+    for instance_id, other in deployments.items():
+        if other is exclude:
+            continue
+        if other.get("runtimeStatus") not in {"Running", "Pending"} and not _has_live_worker(instance_id):
+            continue
+        other_cs = other.get("customStatus") or {}
+        if other_cs.get("importedFrom") or other_cs.get("runType") == "teardownBatch":
+            continue
+        if (workspace and _estate_key(other_cs.get("workspaceName")) == workspace) or (
+            group and _estate_key(other_cs.get("resourceGroupName")) == group
+        ):
+            raise HTTPException(409, _ACTIVE_ESTATE_RUN)
+
+
 @app.post("/api/teardown/start")
 async def start_teardown(req: TeardownRequest):
     _require_teardown_subscription([req])
+    _require_estate_idle(req.fabric_workspace_name, req.resource_group_name)
     now_local = datetime.now()
     timestamp = now_local.strftime("%Y%m%d-%H%M%S")
     import random
@@ -1259,8 +1327,8 @@ async def start_teardown(req: TeardownRequest):
     deployments[instance_id] = deployment
     save_state()
 
-    # Run teardown in background
-    _create_logged_task(_run_teardown(instance_id, req), name=f"teardown:{instance_id}")
+    # Run teardown in background; the estate stays reserved until this worker exits.
+    _teardown_tasks[instance_id] = _create_logged_task(_run_teardown(instance_id, req), name=f"teardown:{instance_id}")
 
     logger.info("Teardown started: %s (workspace=%s, rg=%s)",
                 instance_id, req.fabric_workspace_name, req.resource_group_name)
@@ -1271,6 +1339,16 @@ async def start_teardown(req: TeardownRequest):
 async def start_teardown_batch(req: TeardownBatchRequest):
     batch_id = f"teardownBatch-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
     _require_teardown_subscription(req.jobs)  # reject the whole batch before any job starts
+    workspaces: set[str] = set()
+    groups: set[str] = set()
+    for job in req.jobs:
+        _require_estate_idle(job.fabric_workspace_name, job.resource_group_name)
+        workspace, group = _estate_key(job.fabric_workspace_name), _estate_key(job.resource_group_name)
+        if (workspace and workspace in workspaces) or (group and group in groups):
+            raise HTTPException(409, "Teardown batch jobs must target different workspaces and resource groups")
+        workspaces.add(workspace)
+        groups.add(group)
+    # start_teardown never awaits, so no other request can start a run between these checks and the jobs.
     children = []
     for job in req.jobs:
         result = await start_teardown(job)
@@ -1440,6 +1518,7 @@ async def _run_teardown(instance_id: str, req: TeardownRequest):
     deployment["lastUpdatedTime"] = now_iso()
     save_state()
     logger.info("Teardown %s finished (status=%s, %.1fs)", instance_id, cs["status"], duration)
+    _teardown_tasks.pop(instance_id, None)
 
 
 @app.post("/api/deploy/preflight")
@@ -1563,14 +1642,7 @@ async def start_addons(instance_id: str, body: dict):
     config = dict(cs.get("deployConfig") or {})
     if not config.get("expected_subscription_id") or not config.get("expected_tenant_id"):
         raise HTTPException(409, "This legacy deployment has no pinned tenant/subscription configuration")
-    for other in deployments.values():
-        if other is deployment:
-            continue
-        other_cs = other.get("customStatus") or {}
-        if other.get("runtimeStatus") in {"Running", "Pending"} and (
-            other_cs.get("workspaceName") == cs.get("workspaceName") or other_cs.get("resourceGroupName") == cs.get("resourceGroupName")
-        ):
-            raise HTTPException(409, "Another deployment or teardown is active for this estate")
+    _require_estate_idle(cs.get("workspaceName"), cs.get("resourceGroupName"), exclude=deployment)
     config.update({key: value for key, value in body.items() if key in _ADDON_OPTIONS})
     config.update({flag: name in names for name, flag in ADDON_FLAGS.items()})
     # Base-run phase filters do not constrain add-later execution.
@@ -2031,6 +2103,7 @@ def _apply_prior_success_skips(req: DeployRequest):
 @app.post("/api/deploy/start")
 async def start_deploy(req: DeployRequest):
     from activities.addons import preflight as addon_preflight
+    _require_estate_idle(req.fabric_workspace_name, req.resource_group_name)  # fail fast before slow preflight
     checks = await asyncio.to_thread(addon_preflight, req.model_dump())
     failures = [c["message"] for c in checks if c["status"] == "fail"]
     if failures:
@@ -2140,6 +2213,8 @@ async def start_deploy(req: DeployRequest):
         },
         "output": None,
     }
+    # Re-check after the last await: no await follows until the record is inserted.
+    _require_estate_idle(req.fabric_workspace_name, req.resource_group_name)
     deployments[instance_id] = deployment
     save_state()
     record_deployment_form_history(deployment)
@@ -3236,6 +3311,11 @@ def _get_deployed_resources_sync(ws_name: str, rg_name: str) -> dict:
 async def cancel(instance_id: str):
     if instance_id in deployments:
         dep = deployments[instance_id]
+        cs = dep.get("customStatus") or {}
+        # Teardown deletion cannot be interrupted: claiming a cancel would free the estate while it still deletes.
+        if cs.get("runType") == "teardown" and (_teardown_worker_live(instance_id) or (
+                dep.get("runtimeStatus") == "Running" and cs.get("cloudStatus") == "deleting")):
+            raise HTTPException(409, "A teardown cannot be cancelled: its resource deletion keeps running until it finishes")
         dep["runtimeStatus"] = "Terminated"
         dep["customStatus"]["status"] = "cancelled"
         dep["customStatus"]["detail"] = "Cancelled by user"
