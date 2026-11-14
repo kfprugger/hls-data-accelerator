@@ -1104,7 +1104,8 @@ class SealLockAndSignOutTests(unittest.TestCase):
         self.assertNotIn(self.seal, replaced)
 
     def test_sign_out_is_final_against_seal_write_stuck_in_io(self):
-        # A seal write that is still in flight when sign-out gives up waiting for it is removed once it lands.
+        # A seal write still in flight when sign-out gives up waiting for it makes sign-out report failure; the
+        # seal is already gone, and the write removes its own file once it lands.
         writing, resume = threading.Event(), threading.Event()
         real_replace = hosted._replace_private
 
@@ -1118,7 +1119,8 @@ class SealLockAndSignOutTests(unittest.TestCase):
             sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
             sealer.start()
             self.assertTrue(writing.wait(5))
-            self._sign_out()
+            with self.assertRaises(hosted.SealWriteInProgress):
+                self._sign_out()
             resume.set()
             sealer.join(15)
         self.assertEqual(results, [False])
@@ -1140,7 +1142,8 @@ class SealLockAndSignOutTests(unittest.TestCase):
             sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
             sealer.start()
             self.assertTrue(writing.wait(5))
-            self._sign_out()
+            with self.assertRaises(hosted.SealWriteInProgress):
+                self._sign_out()
             resume.set()
             sealer.join(15)
         self.assertEqual(results, [False])
@@ -1548,6 +1551,76 @@ class SealEventLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(gap, 0.25)
         self.assertFalse(self.seal.exists())
         self.assertEqual(list(self.cli.iterdir()), [])
+
+    def _logout_route(self):
+        app = FastAPI()
+        hosted.install_hosted_routes(app, lambda: 0, lambda: None)
+        return next(route.endpoint for route in app.routes if route.path == "/api/auth/logout")
+
+    async def _start_stalled_seal_write(self):
+        """Start an auth-status sealer whose seal write stalls in SMB I/O until ``resume`` is set."""
+        writing, resume = threading.Event(), threading.Event()
+        real_replace = hosted._replace_private
+
+        def stalled_replace(files):
+            writing.set()
+            resume.wait(30)
+            return real_replace(files)
+
+        stall = patch.object(hosted, "_replace_private", stalled_replace)
+        stall.start()
+        self.addCleanup(stall.stop)
+        results = []
+        sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
+        sealer.start()
+        self.addCleanup(sealer.join, 15)
+        self.addCleanup(resume.set)
+        self.assertTrue(await asyncio.to_thread(writing.wait, 5))
+        return sealer, results, resume
+
+    async def test_sign_out_fails_while_an_earlier_seal_write_is_stalled_and_succeeds_on_retry(self):
+        self.assertTrue(hosted.seal_azure_auth_cache())  # the user's existing seal
+        logout = self._logout_route()
+        sealer, results, resume = await self._start_stalled_seal_write()
+        with patch.object(hosted, "_run", AsyncMock(return_value="")), patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.5):
+            # The writer holds the seal lock and the write guard: sign-out waits for both, then gives up.
+            response, gap = await self._max_loop_gap_while(logout())
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.headers["retry-after"], "10")
+            body = json.loads(response.body)
+            self.assertNotIn("status", body)
+            self.assertTrue(body["error"] and body["error_hint"])
+            self.assertLess(gap, 0.25)
+            self.assertTrue(sealer.is_alive(), "the seal write was no longer stalled when sign-out answered")
+            self.assertFalse(self.seal.exists())
+            self.assertEqual(list(self.cli.iterdir()), [])
+
+            resume.set()  # the stalled write lands after sign-out answered
+            await asyncio.to_thread(sealer.join, 15)
+            self.assertEqual(results, [False])
+            self.assertFalse(self.seal.exists(), "seal write that landed after the failed sign-out was kept")
+
+            self.assertEqual(await logout(), {"status": "signed_out"})
+        self.assertFalse(self.seal.exists())
+        self.assertFalse(self.lock.exists())
+
+    async def test_sign_out_that_breaks_a_stalled_writers_lock_waits_once_for_its_write(self):
+        # A writer stalled past the 60 s lease loses the seal lock but still holds the write guard. Sign-out
+        # takes the lock, waits for the guard once and reports failure; it never repeats the wait without the lock.
+        logout = self._logout_route()
+        sealer, results, resume = await self._start_stalled_seal_write()
+        _age(self.lock, 120)
+        with patch.object(hosted, "_run", AsyncMock(return_value="")), patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 1.0):
+            started = time.monotonic()
+            response = await logout()
+            elapsed = time.monotonic() - started
+        self.assertEqual(response.status_code, 503)
+        self.assertGreaterEqual(elapsed, 0.9)
+        self.assertLess(elapsed, 1.8, "sign-out waited for the write guard again")
+        resume.set()
+        await asyncio.to_thread(sealer.join, 15)
+        self.assertEqual(results, [False])
+        self.assertFalse(self.seal.exists())
 
 
 if __name__ == "__main__":

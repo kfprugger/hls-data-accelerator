@@ -108,6 +108,8 @@ _LOCK_TOKEN = re.compile(rb"[0-9a-f]{32}")
 # the generation and unlinks the seal, holding the guard when it can get it within the lock timeout. A sealer
 # reads the CLI files under the seal lock, writes only while holding the guard and only if no sign-out
 # happened since before it read them, and removes its own write if a sign-out ran while it was writing.
+# A sign-out that cannot get the guard still bumps and unlinks, then raises SealWriteInProgress: it is not
+# final until that write lands and removes itself, so the route reports failure and the user retries.
 _seal_write_guard = threading.Lock()
 _seal_generation_lock = threading.Lock()
 _seal_clear_generation = 0
@@ -116,6 +118,14 @@ _seal_clear_generation = 0
 def _seal_path(data_dir: Path | None = None) -> Path | None:
     root = data_dir or (Path(os.environ["HLS_DATA_DIR"]) if os.environ.get("HLS_DATA_DIR") else None)
     return (root / _SEAL_FILENAME) if root else None
+
+
+class SealWriteInProgress(RuntimeError):
+    """Sign-out invalidated and unlinked the seal, but a seal write of this sandbox was still in flight after
+    the guard wait. That write deletes its own file when it lands; until then sign-out is not final.
+
+    Deliberately not an OSError, so it is never handled as a busy or missing seal lock.
+    """
 
 
 def _lock_instance(path: Path) -> tuple[str, float] | None:
@@ -467,39 +477,46 @@ def restore_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None 
         return False
 
 def _unlink_seal_for_sign_out(seal_file: Path) -> None:
-    """Invalidate in-flight sealers of this sandbox, then delete the seal, serialized with their writes."""
+    """Invalidate in-flight sealers of this sandbox, then delete the seal, serialized with their writes.
+
+    Raises SealWriteInProgress after invalidating and unlinking when a write still held the guard at timeout.
+    """
     global _seal_clear_generation
     guarded = _seal_write_guard.acquire(timeout=_SEAL_LOCK_TIMEOUT_SECONDS)
     try:
         with _seal_generation_lock:
             _seal_clear_generation += 1
-        if not guarded:
-            # A writer stuck in I/O holds the guard; it re-checks the generation after writing and removes its seal.
-            _log.warning("Clearing Azure auth seal at %s while a seal write is still in progress", seal_file)
         seal_file.unlink(missing_ok=True)
     finally:
         if guarded:
             _seal_write_guard.release()
+    if not guarded:
+        # The writer re-checks the generation after its write lands and removes its seal; this sign-out cannot
+        # report success before that.
+        _log.warning("Azure auth seal at %s cleared while a seal write is still in progress", seal_file)
+        raise SealWriteInProgress(f"Azure auth seal write at {seal_file} is still in progress")
 
 
 def clear_azure_auth_seal(data_dir: Path | None = None) -> None:
     """Sign-out: delete this sandbox's seal so no sealer can re-create it from earlier credentials.
 
-    Callers remove the active CLI files first. Blocking: async callers must use ``asyncio.to_thread``.
+    Callers remove the active CLI files first. At most two bounded waits run in sequence: the seal lock, then
+    the write guard. Raises SealWriteInProgress when a seal write is still in flight after the guard wait; the
+    caller must not report sign-out as done. Blocking: async callers must use ``asyncio.to_thread``.
     """
     seal_file = _seal_path(data_dir)
     if not seal_file:
         return
-    try:
-        with _seal_lock(seal_file):
-            _unlink_seal_for_sign_out(seal_file)
-            return
-    except FileNotFoundError:
-        pass  # data directory itself is gone: nothing on disk to clear, but in-flight sealers still must stop
-    except OSError as exc:
-        # Sign-out must still remove the user's own seal even when the lock is wedged.
-        _log.warning("Clearing Azure auth seal at %s without its lock: %s", seal_file, type(exc).__name__)
-    _unlink_seal_for_sign_out(seal_file)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(_seal_lock(seal_file))
+        except FileNotFoundError:
+            pass  # data directory itself is gone: nothing on disk to clear, but in-flight sealers still must stop
+        except OSError as exc:
+            # Sign-out must still remove the user's own seal even when the lock is wedged.
+            _log.warning("Clearing Azure auth seal at %s without its lock: %s", seal_file, type(exc).__name__)
+        # Outside the lock-acquisition handlers: a guard timeout or unlink failure here is never retried.
+        _unlink_seal_for_sign_out(seal_file)
 
 def _sweep_seal_locked(seal_file: Path) -> str:
     """Classify and maybe delete one seal; caller holds its lock. Returns the stats key to count."""
@@ -653,7 +670,7 @@ async def _device_login(session: dict, req: DeviceLoginRequest, invalidate, on_t
 
 def _clear_local_azure_credentials() -> None:
     """Remove the active Azure CLI / Az PowerShell caches, then the seal; that order lets a concurrent sealer
-    that reads after the seal is cleared find nothing to seal."""
+    that reads after the seal is cleared find nothing to seal. Propagates SealWriteInProgress."""
     # Az.Accounts token caches are local to HOME, never the mounted history.
     shutil.rmtree(Path.home() / ".Azure", ignore_errors=False) if (Path.home() / ".Azure").exists() else None
     cli_dir = Path(os.environ.get("AZURE_CONFIG_DIR") or Path.home() / ".azure")
@@ -763,10 +780,20 @@ def install_hosted_routes(app, active_runs, invalidate, on_target_authenticated=
                 await _run(*args)
             except Exception as exc:
                 errors.append(str(exc))
-        # File I/O and the seal lock wait (up to its timeout) must not block the event loop.
-        await asyncio.to_thread(_clear_local_azure_credentials)
+        # File I/O and the seal waits (two bounded waits at most) must not block the event loop.
+        try:
+            await asyncio.to_thread(_clear_local_azure_credentials)
+            seal_write_pending = False
+        except SealWriteInProgress:
+            seal_write_pending = True
         _sessions.clear()
         invalidate()
+        if seal_write_pending:
+            # The CLI files and seal are gone, but an earlier sign-in save is still writing; it removes itself
+            # when it lands. Sign-out is idempotent, so retrying is safe and reports success once that is done.
+            return JSONResponse({"error": "; ".join(["Sign-out is not finished: a sign-in save that started before it is still writing", *errors]),
+                                 "error_hint": "Wait 10 seconds, then sign out again. Do not treat this sandbox as signed out until sign-out succeeds."},
+                                status_code=503, headers={"Retry-After": "10"})
         if errors:
             return JSONResponse({"error": "; ".join(errors)}, status_code=502)
         return {"status": "signed_out"}
