@@ -43,6 +43,27 @@ def get_hermetic_home() -> str:
     return _FAKE_HOME.name
 
 
+def make_synthetic_profile_file() -> Path:
+    fd, path_str = tempfile.mkstemp(suffix=".psd1", prefix="synth-profile-")
+    os.close(fd)
+    path = Path(path_str)
+    path.write_text("""@{
+    SubscriptionId = '11111111-2222-3333-4444-555555555555'
+    TenantId       = '22222222-3333-4444-5555-666666666666'
+    ResourceGroup  = 'rg-hls-deployer'
+    Location       = 'westus2'
+    CustomDomain   = 'hls.example.com'
+    DnsZone        = 'example.com'
+    AllowedDomains = @('example.com')
+    AllowedUsers   = '22222222-3333-4444-5555-666666666666:admin@example.com'
+    AllowedTenants = '22222222-3333-4444-5555-666666666666'
+    GitHubRepo     = 'example-org/hls-data-accelerator'
+    Storage        = 'sthlsdeployer'
+    Registry       = 'acrhlsdeployer'
+    Vault          = 'kv-hls-deployer'
+}""", encoding="utf-8")
+    return path
+
 def get_clean_env() -> dict[str, str]:
     env = os.environ.copy()
     for k in [
@@ -172,9 +193,14 @@ def run_deploy_script(
         return "'" + arg.replace("'", "''") + "'"
 
     call_args = list(cli_args)
+    temp_profile_to_clean: Path | None = None
+    for i, a in enumerate(call_args):
+        if a == "-DeploymentProfile" and i + 1 < len(call_args):
+            if call_args[i + 1] == "jbatl":
+                temp_profile_to_clean = make_synthetic_profile_file()
+                call_args[i + 1] = str(temp_profile_to_clean)
     if "-SubscriptionId" not in call_args and "-DeploymentProfile" not in call_args:
         call_args.extend(["-SubscriptionId", sub_id, "-TenantId", tenant_id])
-
     args_str = " ".join(format_cli_arg(a) for a in call_args)
 
     pwsh_code = f"""
@@ -400,7 +426,8 @@ Write-Output ($meta | ConvertTo-Json -Compress -Depth 10)
                 bicep_params = json.load(f).get("parameters")
     finally:
         Path(bicep_out_file).unlink(missing_ok=True)
-
+        if temp_profile_to_clean:
+            temp_profile_to_clean.unlink(missing_ok=True)
     return result, bicep_params
 
 
@@ -552,28 +579,40 @@ Resolve-AllowedDomain -Domain 'bad.com' -HttpFetcher $mockFetch
 
 class TestDnsZoneValidation:
     def test_dns_zone_subdomain_mismatch_refused(self):
-        script = 'Test-CustomDomainDnsZone -CustomDomain "hls.other.com" -DnsZone "jbatl.dev"'
+        script = 'Test-CustomDomainDnsZone -CustomDomain "hls.other.com" -DnsZone "example.com"'
         res = run_pwsh(script, check=False)
         assert res.returncode != 0
         combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
         assert "must be a subdomain of dnszone" in combined
 
     def test_dns_zone_apex_refused(self):
-        script = 'Test-CustomDomainDnsZone -CustomDomain "jbatl.dev" -DnsZone "jbatl.dev"'
+        script = 'Test-CustomDomainDnsZone -CustomDomain "example.com" -DnsZone "example.com"'
         res = run_pwsh(script, check=False)
         assert res.returncode != 0
         combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
         assert "must be a subdomain of dnszone" in combined
 
     def test_dns_zone_matching_subdomain_accepted(self):
-        script = 'Test-CustomDomainDnsZone -CustomDomain "hls.jbatl.dev" -DnsZone "jbatl.dev"'
+        script = 'Test-CustomDomainDnsZone -CustomDomain "hls.example.com" -DnsZone "example.com"'
         res = run_pwsh(script, check=True)
         assert res.returncode == 0
 
 class TestProfileLoadingAndPrecedence:
-    def test_jbatl_profile_loads_and_contains_expected_keys(self):
+    def test_synthetic_profile_loads_and_contains_expected_keys(self, tmp_path: Path):
+        prof = tmp_path / "custom.psd1"
+        prof.write_text("""@{
+    SubscriptionId = '11111111-2222-3333-4444-555555555555'
+    TenantId       = '22222222-3333-4444-5555-666666666666'
+    ResourceGroup  = 'rg-hls-deployer'
+    Location       = 'westus2'
+    CustomDomain   = 'hls.example.com'
+    DnsZone        = 'example.com'
+    AllowedDomains = @('example.com')
+    AllowedUsers   = '22222222-3333-4444-5555-666666666666:admin@example.com'
+    AllowedTenants = '22222222-3333-4444-5555-666666666666'
+}""", encoding="utf-8")
         script = f"""
-$p = Import-DeploymentProfile -Name 'jbatl' -ProfilesDir '{PROFILES_DIR}'
+$p = Import-DeploymentProfile -Name 'custom' -ProfilesDir '{tmp_path}'
 $p | ConvertTo-Json -Compress
 """
         res = run_pwsh(script, check=True)
@@ -591,6 +630,28 @@ $p | ConvertTo-Json -Compress
             assert len(parts) == 2
             assert guid_re.match(parts[0])
             assert ("@" in parts[1]) or guid_re.match(parts[1])
+
+    def test_deployment_profile_path_form_works(self, tmp_path: Path):
+        prof = tmp_path / "external-profile.psd1"
+        prof.write_text("""@{
+    SubscriptionId = '11111111-2222-3333-4444-555555555555'
+    TenantId       = '22222222-3333-4444-5555-666666666666'
+    ResourceGroup  = 'rg-hls-deployer'
+    Location       = 'westus2'
+    CustomDomain   = 'hls.example.com'
+    DnsZone        = 'example.com'
+    AllowedDomains = @('example.com')
+    AllowedUsers   = '22222222-3333-4444-5555-666666666666:admin@example.com'
+    AllowedTenants = '22222222-3333-4444-5555-666666666666'
+}""", encoding="utf-8")
+        script = f"""
+$p = Import-DeploymentProfile -Name '{prof}'
+$p | ConvertTo-Json -Compress
+"""
+        res = run_pwsh(script, check=True)
+        data = json.loads(res.stdout.strip())
+        assert data["CustomDomain"] == "hls.example.com"
+        assert data["SubscriptionId"] == "11111111-2222-3333-4444-555555555555"
 
     def test_example_profile_loads_cleanly(self):
         script = f"""
@@ -782,7 +843,7 @@ class TestFreshDeployAllowlistRefusal:
         assert "consumer" in combined and "microsoft-account tenant" in combined
 
 class TestDeployScriptScenarios:
-    def test_jbatl_profile_reproduces_exact_live_allowlist_and_names(self):
+    def test_profile_reproduces_exact_live_allowlist_and_names(self):
         existing_app = {
             "name": "hls-gateway",
             "properties": {
@@ -808,7 +869,7 @@ class TestDeployScriptScenarios:
                     "registries": [{"server": "acrhlsdeployer.azurecr.io"}],
                     "secrets": [{"name": "sec1", "keyVaultUrl": "https://kv-mock.vault.azure.net/secrets/sec1"}],
                     "ingress": {
-                        "customDomains": [{"name": "hls.jbatl.dev", "bindingType": "SniEnabled"}],
+                        "customDomains": [{"name": "hls.example.com", "bindingType": "SniEnabled"}],
                         "fqdn": "hls-gateway.mock.azurecontainerapps.io",
                     },
                 },
@@ -828,7 +889,7 @@ class TestDeployScriptScenarios:
         assert params["registryName"]["value"] == "acrhlsdeployer"
         assert params["keyVaultName"]["value"] == "kv-hls-deployer"
         assert params["storageAccountName"]["value"] == "sthlsdeployer"
-        assert params["customDomain"]["value"] == "hls.jbatl.dev"
+        assert params["customDomain"]["value"] == "hls.example.com"
         assert params["enableManagedCertificate"]["value"] is True
 
     def test_wardflow_path_check_only_when_bundle_or_images_needed(self):

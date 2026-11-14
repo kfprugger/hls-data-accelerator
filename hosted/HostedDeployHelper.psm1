@@ -175,19 +175,25 @@ function Import-DeploymentProfile {
     )
 
     $profilePath = if ($PSCmdlet.ParameterSetName -eq 'ByPath') {
-        $Path
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     } else {
-        if (-not $ProfilesDir) {
-            $ProfilesDir = Join-Path $PSScriptRoot 'profiles'
-        }
-        $fileName = if ($ProfileName.EndsWith('.psd1', [StringComparison]::OrdinalIgnoreCase)) {
-            $ProfileName
+        $pathCandidate = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfileName)
+        if (Test-Path -LiteralPath $pathCandidate) {
+            $pathCandidate
+        } elseif ($ProfileName -match '[/\\~]') {
+            $pathCandidate
         } else {
-            "$ProfileName.psd1"
+            if (-not $ProfilesDir) {
+                $ProfilesDir = Join-Path $PSScriptRoot 'profiles'
+            }
+            $fileName = if ($ProfileName.EndsWith('.psd1', [StringComparison]::OrdinalIgnoreCase)) {
+                $ProfileName
+            } else {
+                "$ProfileName.psd1"
+            }
+            Join-Path $ProfilesDir $fileName
         }
-        Join-Path $ProfilesDir $fileName
     }
-
     if (-not (Test-Path -LiteralPath $profilePath)) {
         throw "Deployment profile not found at '$profilePath'."
     }

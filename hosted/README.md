@@ -6,7 +6,7 @@ The hosted deployer runs the same FastAPI backend, React UI and deployment scrip
 
 Admission to any hosted deployment evaluates the gateway's boolean access rule (`hosted/gateway/policy.py:104-105`): a user is admitted iff `((tid, oid) in HLS_ALLOWED_USERS or (tid, email) in HLS_ALLOWED_USERS or tid in HLS_ALLOWED_TENANTS)`. Because `tid` is the user's home tenant, B2B guest accounts are not admitted by a tenant entry.
 
-The reference deployment at **https://hls.jbatl.dev** admits accounts whose home tenant is the Microsoft corporate tenant `72f988bf-86f1-41af-91ab-2d7cd011db47` (`microsoft.com` work accounts) plus three named operator accounts (`joey@brakekat.com`, `joey@jbatl.dev`, and `jbrakefield@microsoft.com` via `HLS_ALLOWED_USERS`).
+The reference deployment at **https://hls.jbatl.dev** admits accounts whose home tenant is the Microsoft corporate tenant `72f988bf-86f1-41af-91ab-2d7cd011db47` (`microsoft.com` work accounts) plus three named operator accounts via `HLS_ALLOWED_USERS`.
 
 Anyone who deploys their own orchestrator from this repository approves their own domains, tenants, or users:
 - **Whole-tenant approval via `-AllowedDomains <domain>` or `-AllowedTenants <tenantId>`**: `-AllowedDomains` resolves each domain at deploy time through Microsoft OpenID discovery (`https://login.microsoftonline.com/<domain>/v2.0/.well-known/openid-configuration`) and admits all accounts authenticated within that Entra tenant. Consumer Microsoft-account tenants (`9188040d-6c67-4c5b-b112-36a304b66dad` and `f8cdef31-a31e-4b4a-93e4-5f571e91255a`) are refused by design. The gateway itself maintains only tenant GUID and user allowlists; it evaluates no runtime domain rules.
@@ -86,21 +86,20 @@ az account set --subscription <your-subscription-guid>
 
 Without a custom domain or Cloudflare token, the gateway is accessible via its default Azure Container Apps FQDN (`https://<app>.<defaultDomain>`).
 
-## JBATL reference deployment
+## Operator deployment profiles
 
-Joey's live reference deployment uses the checked-in profile `hosted/profiles/jbatl.psd1`:
+Each operator keeps their deployment profile outside Git (copy `hosted/profiles/example.psd1` to a local file, such as `~/.config/hls-hosted/profiles/<name>.psd1`, or pass the path directly to `-DeploymentProfile`):
 
 ```powershell
 az login --use-device-code --tenant <tenant-id>
 az account set --subscription <subscription-id>
 
 # Full redeployment with bootstrap and WardFlow bundling
-./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile jbatl -BootstrapEntra -PublishWardflowBundle
+./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile ~/.config/hls-hosted/profiles/operator.psd1 -BootstrapEntra -PublishWardflowBundle
 
 # Image-only release (e.g. after code changes without infra changes)
-./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile jbatl -SkipInfra
+./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile ~/.config/hls-hosted/profiles/operator.psd1 -SkipInfra
 ```
-
 ## Safe allowlist operations
 
 `HLS_ALLOWED_USERS` is a comma-separated list of `<tenant GUID>:<email>` or `<tenant GUID>:<object GUID>` pairs. Both tenant ID and user identifier must match; email matching is case-insensitive.
@@ -113,7 +112,7 @@ Re-running the script with `-SkipImages` preserves existing live settings while 
 
 ```powershell
 # Add another domain to the allowed tenants without touching images or clearing existing tenants
-./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile jbatl -SkipImages -AllowedDomains 'contoso.com'
+./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile ~/.config/hls-hosted/profiles/operator.psd1 -SkipImages -AllowedDomains 'contoso.com'
 ```
 
 When you omit `-ImageTag`, `-SkipImages` reuses the live gateway image and live sandbox image from Container Apps. It does not rebuild or change images. If you supply an explicit `-ImageTag`, that image tag must already exist in the container registry.
