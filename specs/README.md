@@ -386,7 +386,7 @@ Measurable verification criteria:
      Cross-sandbox isolation relies on application code: peer SQLite databases are opened read-only, import requires matching tenant and subscription, and Azure credentials are encrypted per user with AES-256-GCM. The shared mutable volume is documented as an open architectural question (see [DataShare](#datashare)).
   5. SQLite resilience: Operates locally with WAL mode in container temp storage to eliminate SMB locks; atomically snapshots database to `/data/orchestrator.db`.
 - **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests).
-- **Known Limits**: Single deployment run per sandbox at a time; concurrent runs in the same sandbox are rejected.
+- **Known Limits**: One active run per estate (Fabric workspace name or resource group name, compared case-insensitively). A deployment, teardown or add-on run on an estate that already has a Running or Pending run, a live add-on worker under a Completed deployment, or a live teardown worker is rejected with HTTP 409; runs on different estates in the same sandbox proceed concurrently. A running teardown cannot be cancelled, because its deletion cannot be interrupted.
 - **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests). Open: DataShare (shared mutable /data-share volume trade-off; see [DataShare](#datashare)).
 
 ---

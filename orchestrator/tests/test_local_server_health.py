@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import os
 
@@ -625,27 +626,69 @@ class LocalServerHealthTests(unittest.TestCase):
         self.assertFalse(self.local_server._reconcile_teardown(record))
         self.assertEqual(record["runtimeStatus"], "Running")
 
-    def test_reconciliation_does_not_complete_a_teardown_with_unfinished_phases(self) -> None:
-        class GoneGroup:
+    def test_reconciled_teardown_holds_its_estate_only_while_azure_still_deletes(self) -> None:
+        from fastapi import HTTPException
+
+        group = {"status": 200, "body": {"properties": {"provisioningState": "Deleting"}}}
+
+        class Azure:
             def __init__(self, tokens):
                 pass
 
             def call(self, method, url, resource, body=None):
-                return 404, None
+                return group["status"], group["body"]
 
-        record = {
-            "runtimeStatus": "Running",
-            "customStatus": {"runType": "teardown", "resourceGroupName": "rg-a", "subscriptionId": "sub-a"},
-            "output": {"status": "running", "resources": {}, "phases": [
-                {"phase": "Preflight", "status": "succeeded"},
-                {"phase": "Front-End Resource Groups", "status": "running"},
-            ]},
-        }
-        with patch("shared.full_teardown.Rest", GoneGroup):
-            self.assertTrue(self.local_server._reconcile_teardown(record))
+        started = self._record_started_tasks()
+        for end_status, end_body in ((404, None), (200, {"properties": {"provisioningState": "Succeeded"}})):
+            with self.subTest(azure_after_deleting=end_status):
+                group.update(status=200, body={"properties": {"provisioningState": "Deleting"}})
+                started.clear()
+                # A restart leaves the interrupted teardown Terminated with no worker.
+                record = self._active_record("teardownFull-interrupted", group="rg-a", status="Terminated",
+                                             runType="teardown", subscriptionId=self._SUBSCRIPTION)
+                record["output"] = {"status": "running", "resources": {}, "phases": [
+                    {"phase": "Preflight", "status": "succeeded"},
+                    {"phase": "Front-End Resource Groups", "status": "running"},
+                ]}
+                with patch("shared.full_teardown.Rest", Azure):
+                    self.assertEqual(asyncio.run(self.local_server.reconcile_teardowns_endpoint()), {"reconciled": 1})
+                    self.assertEqual(record["runtimeStatus"], "Running")
+                    # Azure is still deleting the group: no new run and no claimed cancel.
+                    self._assert_refused(lambda: asyncio.run(self.local_server.start_teardown(self._teardown(group="rg-a"))))
+                    with self.assertRaises(HTTPException) as cancelled:
+                        asyncio.run(self.local_server.cancel("teardownFull-interrupted"))
+                    self.assertEqual(cancelled.exception.status_code, 409)
+                    self.assertEqual(record["runtimeStatus"], "Running")
 
-        self.assertEqual(record["runtimeStatus"], "Running")
-        self.assertNotEqual(record["customStatus"].get("status"), "succeeded")
+                    group.update(status=end_status, body=end_body)
+                    asyncio.run(self.local_server.reconcile_teardowns_endpoint())
+
+                self.assertEqual(record["runtimeStatus"], "Failed")
+                self.assertNotEqual(record["customStatus"]["status"], "succeeded")
+                self.assertIn("run the teardown again", record["customStatus"]["detail"])
+                rerun = asyncio.run(self.local_server.start_teardown(self._teardown(group="rg-a")))
+                self.assertEqual(started, [f"teardown:{rerun['instanceId']}"])
+                self.local_server.deployments.clear()
+
+    def test_reconciled_workspace_only_teardown_without_a_worker_frees_its_estate(self) -> None:
+        class Fabric:
+            def __init__(self, tokens):
+                pass
+
+            def pages(self, url, resource, key="value"):
+                return iter([])
+
+        started = self._record_started_tasks()
+        # A restart left a workspace-only teardown Running; no Azure deletion can still be in flight.
+        record = self._active_record("teardownPartial-interrupted", workspace="ws-a", runType="teardown",
+                                     subscriptionId=self._SUBSCRIPTION)
+        with patch("shared.full_teardown.Rest", Fabric):
+            self.assertEqual(asyncio.run(self.local_server.reconcile_teardowns_endpoint()), {"reconciled": 1})
+
+        self.assertEqual(record["runtimeStatus"], "Failed")
+        self.assertIn("run the teardown again", record["customStatus"]["detail"])
+        rerun = asyncio.run(self.local_server.start_teardown(self._teardown(workspace="WS-A")))
+        self.assertEqual(started, [f"teardown:{rerun['instanceId']}"])
 
     def test_teardown_with_failures_is_reported_failed_with_its_phases(self) -> None:
         class FailingTeardown:
@@ -947,13 +990,26 @@ class LocalServerHealthTests(unittest.TestCase):
         return self.local_server.DeployRequest(fabric_workspace_name=workspace, resource_group_name=group,
                                                expected_tenant_id=self._TENANT, expected_subscription_id=self._SUBSCRIPTION)
 
-    def _start_deploy(self, request, preflight=None):
+    @contextlib.contextmanager
+    def _deploy_gates(self, preflight=None):
+        async def no_deploy_run(*args, **kwargs):
+            return None
+
         with (
             patch("activities.addons.preflight", side_effect=preflight or (lambda config: [])),
             patch.object(self.local_server, "_apply_prior_success_skips"),
             patch.object(self.local_server, "_get_auth_context_sync", return_value={"ready": True}),
+            patch.object(self.local_server, "_run_deploy", no_deploy_run),
         ):
+            yield
+
+    def _start_deploy(self, request, preflight=None):
+        with self._deploy_gates(preflight):
             return asyncio.run(self.local_server.start_deploy(request))
+
+    @staticmethod
+    def _slow_preflight(config):
+        raise AssertionError("a conflicting deploy must be refused before its slow preflight runs")
 
     def _assert_refused(self, call) -> None:
         from fastapi import HTTPException
@@ -969,7 +1025,7 @@ class LocalServerHealthTests(unittest.TestCase):
         started = self._record_started_tasks()
         self._active_record("P1-running", workspace="ws-a", group="rg-a")
 
-        self._assert_refused(lambda: self._start_deploy(self._deploy_request("ws-a", "rg-other")))
+        self._assert_refused(lambda: self._start_deploy(self._deploy_request("ws-a", "rg-other"), preflight=self._slow_preflight))
         self.assertEqual(started, [])
 
     def test_deploy_rechecks_the_estate_after_its_last_await(self) -> None:
@@ -1103,6 +1159,116 @@ class LocalServerHealthTests(unittest.TestCase):
         deployment["customStatus"]["addons"]["rayfin"]["status"] = "failed"
         self._active_record("P1-other", workspace="ws-a", group="rg-other")
         self._assert_refused(lambda: self._start_addons("P1-paused", ["rayfin"]))
+
+    def _assert_estate_conflict(self, raised) -> None:
+        self.assertEqual(raised.status_code, 409)
+        self.assertEqual(raised.detail, "Another deployment or teardown is active for this estate")
+
+    def test_live_addon_worker_under_a_completed_deployment_holds_its_estate(self) -> None:
+        from fastapi import HTTPException
+
+        started = self._record_started_tasks()
+        # _run_deploy marks the base Completed, then runs the requested add-ons as a tracked worker.
+        deployment = self._addon_deployment("P1-chained", "ws-a", "rg-a", addons={"databricks": {"status": "running"}})
+        release: asyncio.Event | None = None
+
+        class AwaitingAddons:
+            def __init__(self, *args):
+                pass
+
+            async def run(self, names, fresh_export=False):
+                await release.wait()
+
+        async def refused(start) -> None:
+            before = dict(self.local_server.deployments)
+            with self.assertRaises(HTTPException) as raised:
+                await start
+            self._assert_estate_conflict(raised.exception)
+            self.assertEqual(self.local_server.deployments, before)
+
+        async def scenario():
+            nonlocal release
+            release = asyncio.Event()
+            worker = asyncio.create_task(self.local_server._run_later_addons(
+                "P1-chained", deployment["customStatus"]["deployConfig"], ["databricks"], fresh_export=False))
+            self.local_server._track_addon_task("P1-chained", worker)
+            await asyncio.sleep(0)
+            self.assertEqual(deployment["runtimeStatus"], "Completed")
+
+            await refused(self.local_server.start_teardown(self._teardown(group="RG-A")))
+            await refused(self.local_server.start_teardown_batch(self.local_server.TeardownBatchRequest(
+                jobs=[self._teardown("ws-x", "rg-x"), self._teardown(workspace="WS-A")])))
+            await refused(self.local_server.start_deploy(self._deploy_request("ws-a", "rg-other")))
+            self.assertEqual(started, [])
+            unrelated = await self.local_server.start_teardown(self._teardown("ws-b", "rg-b"))
+
+            release.set()
+            await worker
+            self.assertEqual(deployment["runtimeStatus"], "Completed")
+            freed = await self.local_server.start_teardown(self._teardown("ws-a", "rg-a"))
+            self.assertEqual(started, [f"teardown:{unrelated['instanceId']}", f"teardown:{freed['instanceId']}"])
+
+        with self._deploy_gates(self._slow_preflight), patch("activities.addons.AddonRunner", AwaitingAddons):
+            asyncio.run(scenario())
+
+    def test_teardown_worker_holds_its_estate_until_its_deletion_ends(self) -> None:
+        from fastapi import HTTPException
+
+        deleting, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(self.local_server.deployments.clear)
+
+        class SlowDeletion:
+            def __init__(self, spec, tokens, report):
+                self.report = report
+
+            def run(self):
+                self.report.phase("Azure Resource Group", "running")
+                deleting.set()
+                release.wait(10)
+                self.report.phase("Azure Resource Group", "failed")
+                return {"status": "failed", "failures": ["Azure Resource Group: still deleting"], "deleted": {}, "skipped": []}
+
+        class NoAzure:
+            def __init__(self, tokens):
+                raise AssertionError("a teardown with a live worker must not be reconciled")
+
+        def preflight(config):
+            return [] if release.is_set() else self._slow_preflight(config)
+
+        async def scenario():
+            teardown_id = (await self.local_server.start_teardown(self._teardown("ws-a", "rg-a")))["instanceId"]
+            record = self.local_server.deployments[teardown_id]
+            self.assertTrue(await asyncio.to_thread(deleting.wait, 10))
+
+            # Deletion cannot be interrupted, so cancel must not claim success or free the estate.
+            with self.assertRaises(HTTPException) as cancelled:
+                await self.local_server.cancel(teardown_id)
+            self.assertEqual(cancelled.exception.status_code, 409)
+            self.assertEqual(await self.local_server.reconcile_teardowns_endpoint(), {"reconciled": 0})
+            self.assertEqual(record["runtimeStatus"], "Running")
+            with self.assertRaises(HTTPException) as refused:
+                await self.local_server.start_deploy(self._deploy_request("WS-A", "rg-other"))
+            self._assert_estate_conflict(refused.exception)
+            self.assertEqual(list(self.local_server.deployments), [teardown_id])
+
+            release.set()
+
+            async def settled():
+                while record["runtimeStatus"] == "Running":
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(settled(), 10)
+            self.assertEqual(record["runtimeStatus"], "Failed")
+            deploy = await self.local_server.start_deploy(self._deploy_request("ws-a", "rg-a"))
+            self.assertEqual(self.local_server.deployments[deploy["instanceId"]]["runtimeStatus"], "Running")
+
+        with (
+            self._deploy_gates(preflight),
+            patch("shared.full_teardown.DeploymentTeardown", SlowDeletion),
+            patch("shared.full_teardown.Rest", NoAzure),
+        ):
+            asyncio.run(scenario())
 
 
 if __name__ == "__main__":
