@@ -56,10 +56,12 @@ def resolve_wardflow_root(
     """Resolve the WardFlow repository root.
 
     Order:
-    (a) WARDFLOW_ROOT env var when set (if set but missing on disk, raises RuntimeError
-        naming the variable and path);
+    (a) WARDFLOW_ROOT env var when set (if set but empty or missing on disk, raises
+        RuntimeError naming the variable and path);
     (b) a sibling checkout ``../wardflow`` next to the HLS repo root;
-    (c) the legacy developer path ``~/git/.worktrees/wardflow-jb-dev``.
+    (c) when the HLS repo root sits in a ``.worktrees`` directory, a ``wardflow``
+        checkout beside that ``.worktrees`` directory;
+    (d) the legacy developer path ``~/git/.worktrees/wardflow-jb-dev``.
     Returns None when nothing exists.
     """
     environ = os.environ if env is None else env
