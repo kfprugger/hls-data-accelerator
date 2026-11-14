@@ -1403,6 +1403,133 @@ class LocalServerHealthTests(unittest.TestCase):
         self.assertEqual(self.local_server.deployments, {})
         self.assertEqual(store, {})
 
+    def _imported_peer_record(self, instance_id: str, workspace: str, status: str = "Completed") -> dict:
+        return {"instanceId": instance_id, "runtimeStatus": status,
+                "customStatus": {"workspaceName": workspace, "resourceGroupName": "", "importedFrom": "peer-sandbox"}}
+
+    def test_local_addons_on_imported_history_hold_its_estate_from_preflight_until_the_worker_ends(self) -> None:
+        from fastapi import HTTPException
+
+        started = self._record_started_tasks()
+        server = self.local_server
+        base = self._addon_deployment("P1-imported", "ws-a", "rg-a", importedFrom="peer-sandbox")
+        store = self._history_store(base, self._imported_peer_record("P1-peer-old", "ws-p"))
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        gate: asyncio.Event | None = None
+
+        def slow_preflight(config):
+            entered.set()
+            release.wait(10)
+            return []
+
+        class AwaitingAddons:
+            def __init__(self, *args):
+                pass
+
+            async def run(self, names, fresh_export=False):
+                await gate.wait()
+
+        async def estate_held() -> None:
+            for workspace, group in (("WS-A", ""), ("", "rg-a")):
+                with self.assertRaises(HTTPException) as raised:
+                    await server.start_teardown(self._teardown(workspace, group))
+                self._assert_estate_conflict(raised.exception)
+            with self.assertRaises(HTTPException) as raised:
+                await server.delete_deployment_endpoint("P1-imported")
+            self.assertEqual(raised.exception.status_code, 409)
+            await server.clear_all_deployments_endpoint()
+            self.assertIs(server.deployments.get("P1-imported"), base)
+            self.assertIn("P1-imported", store)
+
+        async def scenario():
+            nonlocal gate
+            gate = asyncio.Event()
+            start = asyncio.create_task(server.start_addons("P1-imported", {"addons": ["rayfin"]}))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 10))
+            self.assertEqual(base["runtimeStatus"], "Pending")
+            await estate_held()
+            self.assertNotIn("P1-peer-old", store)  # Imported history with no local work stays removable.
+
+            release.set()
+            self.assertEqual(await start, {"instanceId": "P1-imported", "addons": ["rayfin"]})
+            (worker,) = server._addon_tasks["P1-imported"]
+            await estate_held()
+            # A later peer import must not swap the locally owned run back to read-only history.
+            server._merge_imported_deployments([self._imported_peer_record("P1-imported", "ws-a")])
+            self.assertIs(server.deployments["P1-imported"], base)
+            await estate_held()
+            self.assertEqual(started, [])
+
+            gate.set()
+            await worker
+            self.assertEqual(base["runtimeStatus"], "Completed")
+            self.assertEqual(await server.delete_deployment_endpoint("P1-imported"), {"message": "Deleted"})
+            freed = await server.start_teardown(self._teardown("ws-a", "rg-a"))
+            self.assertEqual(started, [f"teardown:{freed['instanceId']}"])
+
+        with (
+            patch("activities.addons.preflight", side_effect=slow_preflight),
+            patch("activities.addons.AddonRunner", AwaitingAddons),
+        ):
+            asyncio.run(scenario())
+
+    def test_failed_addon_preflight_leaves_imported_history_removable_and_non_blocking(self) -> None:
+        from fastapi import HTTPException
+
+        started = self._record_started_tasks()
+        server = self.local_server
+        base = self._addon_deployment("P1-imported", "ws-a", "rg-a", importedFrom="peer-sandbox")
+        store = self._history_store(base)
+
+        with patch("activities.addons.preflight", return_value=[{"status": "fail", "message": "capacity paused"}]):
+            with self.assertRaises(HTTPException) as raised:
+                asyncio.run(server.start_addons("P1-imported", {"addons": ["rayfin"]}))
+        self.assertEqual(raised.exception.status_code, 422)
+        self.assertEqual(base["runtimeStatus"], "Completed")
+        self.assertEqual(base["customStatus"]["importedFrom"], "peer-sandbox")
+
+        asyncio.run(server.start_teardown(self._teardown("ws-a", "rg-a")))
+        self.assertEqual(len(started), 1)
+        self.assertEqual(asyncio.run(server.delete_deployment_endpoint("P1-imported")), {"message": "Deleted"})
+        self.assertNotIn("P1-imported", store)
+
+    def test_live_local_worker_outranks_imported_provenance(self) -> None:
+        from fastapi import HTTPException
+
+        started = self._record_started_tasks()
+        server = self.local_server
+        # A worker started under a record that still carries peer provenance (created before adoption).
+        record = self._active_record("P1-pre-adoption", workspace="ws-a", group="rg-a", status="Completed",
+                                     importedFrom="peer-sandbox")
+        store = self._history_store(record)
+
+        async def scenario():
+            gate = asyncio.Event()
+            worker = asyncio.create_task(gate.wait())
+            server._track_addon_task("P1-pre-adoption", worker)
+            await asyncio.sleep(0)
+
+            with self.assertRaises(HTTPException) as raised:
+                await server.start_teardown(self._teardown("", "RG-A"))
+            self._assert_estate_conflict(raised.exception)
+            with self.assertRaises(HTTPException) as raised:
+                await server.delete_deployment_endpoint("P1-pre-adoption")
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertEqual(await server.clear_all_deployments_endpoint(), {"message": "Cleared 0 deployments"})
+            server._merge_imported_deployments([self._imported_peer_record("P1-pre-adoption", "ws-other")])
+            self.assertIs(server.deployments["P1-pre-adoption"], record)
+            self.assertEqual(started, [])
+
+            gate.set()
+            await worker
+            await server.start_teardown(self._teardown("ws-a", "rg-a"))
+            self.assertEqual(len(started), 1)
+            self.assertEqual(await server.delete_deployment_endpoint("P1-pre-adoption"), {"message": "Deleted"})
+            self.assertNotIn("P1-pre-adoption", store)
+
+        asyncio.run(scenario())
+
 
 if __name__ == "__main__":
     unittest.main()

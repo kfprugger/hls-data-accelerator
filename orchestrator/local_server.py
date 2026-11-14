@@ -1268,10 +1268,12 @@ def _estate_key(name: str | None) -> str:
 def _require_estate_idle(workspace_name: str | None, resource_group_name: str | None, exclude: dict | None = None) -> None:
     """Refuse (409) a new run while another local run targets the same estate.
 
-    A run is active while its record is Running/Pending or while it has a live teardown or add-on worker
-    (add-ons run under a Completed base record; a teardown worker keeps deleting whatever the record says).
+    A run is active while ``_holds_local_work`` says so: its record is a local Running/Pending run, or it has a
+    live teardown or add-on worker whatever the record's status or provenance says (add-ons run under a
+    Completed base record; a teardown worker keeps deleting whatever the record says).
     The estate is the Fabric workspace name or the resource group name; names compare case-insensitively and
-    empty names never match. Imported peer-sandbox history and teardown-batch parent records never block.
+    empty names never match. Imported peer-sandbox history without local work and teardown-batch parent
+    records never block.
     Callers must not ``await`` between this check and inserting their record into ``deployments``, so the
     check and the reservation are atomic on the event loop.
     """
@@ -1279,12 +1281,10 @@ def _require_estate_idle(workspace_name: str | None, resource_group_name: str | 
     if not (workspace or group):
         return
     for instance_id, other in deployments.items():
-        if other is exclude:
-            continue
-        if other.get("runtimeStatus") not in {"Running", "Pending"} and not _has_live_worker(instance_id):
+        if other is exclude or not _holds_local_work(instance_id, other):
             continue
         other_cs = other.get("customStatus") or {}
-        if other_cs.get("importedFrom") or other_cs.get("runType") == "teardownBatch":
+        if other_cs.get("runType") == "teardownBatch":
             continue
         if (workspace and _estate_key(other_cs.get("workspaceName")) == workspace) or (
             group and _estate_key(other_cs.get("resourceGroupName")) == group
@@ -1667,6 +1667,9 @@ async def start_addons(instance_id: str, body: dict):
     cs["addonRunBaseCompleted"] = True
     # A paused Databricks sibling keeps the run Running; it may finish (and settle Completed) meanwhile.
     status_before = deployment["runtimeStatus"]
+    # Running local add-ons adopts imported peer history: this sandbox now owns the run, so the estate guard,
+    # history deletion and peer re-imports must treat it as local from the Pending reservation onward.
+    imported_from = cs.pop("importedFrom", None)
     deployment["runtimeStatus"] = "Pending"
     save_state()
     try:
@@ -1676,6 +1679,8 @@ async def start_addons(instance_id: str, body: dict):
             raise HTTPException(422, "; ".join(failures))
     except BaseException:
         deployment["runtimeStatus"] = status_before if instance_id in _addon_tasks else "Completed"
+        if imported_from and instance_id not in _addon_tasks:
+            cs["importedFrom"] = imported_from  # Nothing ran locally: the record stays the peer's history.
         save_state()
         raise
     cs.setdefault("addons", {}).update({name: {**({} if not isinstance(cs.get("addons", {}).get(name), dict) else {k: v for k, v in cs["addons"][name].items() if k == "resources" and v}), "status": "pending"} for name in names})
@@ -4361,13 +4366,15 @@ _MAIN_LOOP: asyncio.AbstractEventLoop | None = None
 def _merge_imported_deployments(records: list[dict]) -> int:
     """Add imported history to the live registry on the event loop thread.
 
-    Only unknown IDs, or entries that are themselves imported read-only history, are (re)placed: a run
-    this process owns is a live object other coroutines mutate and must never be swapped out.
+    Only unknown IDs, or entries that are themselves imported read-only history with no live local worker,
+    are (re)placed: a run this process owns is a live object other coroutines mutate and must never be
+    swapped out.
     """
     merged = 0
     for dep in records:
         current = deployments.get(dep["instanceId"])
-        if current is not None and not (current.get("customStatus") or {}).get("importedFrom"):
+        if current is not None and (not (current.get("customStatus") or {}).get("importedFrom")
+                                    or _has_live_worker(dep["instanceId"])):
             continue
         deployments[dep["instanceId"]] = dep
         merged += 1
