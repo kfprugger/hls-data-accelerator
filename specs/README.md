@@ -3,7 +3,7 @@
 Status: Needs decision · Date: 2026-11-13
 Repo roots: `.` (this repository)
 
-Hosted access policy: `https://hls.jbatl.dev` admits `microsoft.com` accounts plus operator accounts set in `HLS_ALLOWED_USERS`; self-hosters approve their own domains via `-AllowedDomains` (see [Component 12](#component-12-hosted-orchestrator-gateway-architecture-hostedgateway-hostedsandbox-hostedinfra-hosteddeploy-hostedorchestratorps1)).
+Hosted access policy: `https://hls.jbatl.dev` admits `microsoft.com` accounts plus operator accounts set in `HLS_ALLOWED_USERS`; self-hosters approve their own domains via `-AllowedDomains` (see [Component 12](#component-12-hosted-orchestrator--gateway-architecture-hostedgateway-hostedsandbox-hostedinfra-hosteddeploy-hostedorchestratorps1)).
 
 ## This revision
 
@@ -101,7 +101,7 @@ Measurable verification criteria:
 ### Journey 3: Hosted Sandbox Lifecycle and Authentication
 - **Given** an approved user navigating to `https://hls.jbatl.dev`.
 - **When** the user authenticates via Microsoft Entra ID OIDC through `hls-gateway` with authority `https://login.microsoftonline.com/organizations`.
-- **Then** the gateway evaluates the boolean admission rule: admitted iff `(tid, oid)` or `(tid, email)` is in `HLS_ALLOWED_USERS`, or home `tid` is in `HLS_ALLOWED_TENANTS`. Because authority is `/organizations`, `tid` is the authenticating home tenant. Reference deployment access admits accounts whose home tenant is the Microsoft corporate tenant `72f988bf-86f1-41af-91ab-2d7cd011db47` (`microsoft.com` accounts), plus operator accounts set in `HLS_ALLOWED_USERS`. B2B guest accounts are not admitted through a tenant entry. Self-hosters approve domains with `-AllowedDomains` (domain resolves to a tenant via OpenID discovery at deploy time; approving a domain admits that whole tenant; consumer Microsoft-account tenants are refused). An unreachable sandbox records `unreachable_since`; it is evicted only after `unreachable_since` exceeds `HLS_IDLE_MINUTES` (`policy.py:154-156`). Known limit: a deployment run inside a sandbox that remains unreachable for that duration is lost. See [Component 12](#component-12-hosted-orchestrator-gateway-architecture-hostedgateway-hostedsandbox-hostedinfra-hosteddeploy-hostedorchestratorps1) for canonical admission rules.
+- **Then** the gateway evaluates the boolean admission rule: admitted iff `(tid, oid)` or `(tid, email)` is in `HLS_ALLOWED_USERS`, or home `tid` is in `HLS_ALLOWED_TENANTS`. Because authority is `/organizations`, `tid` is the authenticating home tenant. Reference deployment access admits accounts whose home tenant is the Microsoft corporate tenant `72f988bf-86f1-41af-91ab-2d7cd011db47` (`microsoft.com` accounts), plus operator accounts set in `HLS_ALLOWED_USERS`. B2B guest accounts are not admitted through a tenant entry. Self-hosters approve domains with `-AllowedDomains` (domain resolves to a tenant via OpenID discovery at deploy time; approving a domain admits that whole tenant; consumer Microsoft-account tenants are refused). An unreachable sandbox records `unreachable_since`; it is evicted only after `unreachable_since` exceeds `HLS_IDLE_MINUTES` (`policy.py:154-156`). Known limit: a deployment run inside a sandbox that remains unreachable for that duration is lost. See [Component 12](#component-12-hosted-orchestrator--gateway-architecture-hostedgateway-hostedsandbox-hostedinfra-hosteddeploy-hostedorchestratorps1) for canonical admission rules.
 
 ---
 
@@ -177,9 +177,9 @@ Measurable verification criteria:
      - CLI switch `-Phase5` executes Phase 6 CMS Quality & Claims, skipping Phases 1–5 and 7.
   6. **Evaluation Alignment**: Opt-in switch `-RunEval` executes `eval/deployment_eval_harness.py`. Evaluation passes `--expected-device-associations` (`$expectedDeviceAssociations` in `Deploy-All.ps1:154`, which evaluates to 115 when `-SeedTcgaCohort` is `$true` and 100 when `$false`), `--resource-group`, and `--subscription`. Evaluation failure emits a warning and does not block deployment completion.
   7. **Teardown Delegation**: `-Teardown` delegates directly to `Teardown-All.ps1` with `-FabricWorkspaceName`, `-ResourceGroupName`, `-SubscriptionId $ExpectedSubscriptionId`, and `-ExpectedTenantId $ExpectedTenantId -Force`.
-- **Verification Commands**: See [Verification §1](#1-powershell-script-ast-checks-deployment-logic).
+- **Verification Commands**: See [Verification §1](#1-powershell-syntax-parallel-execution--retry-classification).
 - **Known Limits**: Requires an active Fabric capacity (F2 or higher); capacity pausing blocks pipeline execution.
-- **Status**: Implemented. Verified by [Verification §1](#1-powershell-script-ast-checks-deployment-logic). Open: none.
+- **Status**: Implemented. Verified by [Verification §1](#1-powershell-syntax-parallel-execution--retry-classification). Open: none.
 
 ---
 
@@ -199,9 +199,9 @@ Measurable verification criteria:
   2. Emits a deterministic JSON result `{passed, checks, failures, warnings}` to stdout; exits with code 0 on pass, code 1 on failure. This JSON payload and exit code form the machine-readable contract consumed by the UI and local server (`run_preflight`). Note that `Deploy-All.ps1` preflight calls `exit 1` directly without emitting machine-readable JSON.
   3. **FabricDicomCohortingToolkit Auto-Clone Rule**: When Phase 3 imaging is required (`-not $SkipImaging -and ($Phase2 -or $Phase3 -or (-not $Phase4 -and -not $Phase5 -and -not $Phase7))`), `Preflight-Check.ps1` checks for `Deploy-DataAgent.ps1` at `../FabricDicomCohortingToolkit`. If absent, it clones repository `https://github.com/kfprugger/FabricDicomCohortingToolkit.git` (default branch, unpinned, as required by repository instruction). If the target directory already exists with content but lacks `Deploy-DataAgent.ps1`, preflight refuses to clone and records a failure. Any git clone failure records a failure, causing preflight to exit 1. If imaging is skipped, the toolkit repo is neither checked nor cloned.
   4. Pre-push hook: Configures `.githooks/pre-push` to run `utilities/check_repository_data.py`, blocking commits containing staged Parquet, Delta, or Synthea files.
-- **Verification Commands**: See [Verification §1](#1-powershell-script-ast-checks-deployment-logic).
+- **Verification Commands**: See [Verification §1](#1-powershell-syntax-parallel-execution--retry-classification).
 - **Known Limits**: Windows on ARM64 requires Python 3.13 x64 under emulation due to pre-compiled `cryptography` wheel constraints.
-- **Status**: Implemented. Verified by [Verification §1](#1-powershell-script-ast-checks-deployment-logic). Open: none.
+- **Status**: Implemented. Verified by [Verification §1](#1-powershell-syntax-parallel-execution--retry-classification). Open: none.
 
 ---
 
@@ -219,9 +219,9 @@ Measurable verification criteria:
   2. **Resilient HTTP Loader**: `fhir-loader/load_fhir.py` loads Synthea transaction bundles using `requests.Session` configured with `urllib3.util.retry.Retry`, retrying HTTP status codes `[429, 500, 502, 503, 504]` and transient connection errors with exponential backoff.
   3. **Enriched Synthetic Appointments**: `synthea/apply_demo_enrichment.py` seeds deterministic payer coverage, appointments, care encounters, conditions, and medication requests. All synthetic appointments carry a valid `Location` participant/reference to guarantee non-null `LocationKey` in downstream Healthcare Data Solutions (HDS) Provider Organization Analytics (POA) models.
   4. **Device Associations**: `./create-device-associations.py` (at repository root) associates all 100 base devices (`DEVICE_COUNT = 100`) with Masimo Radius-7 pulse-oximeters (`MASIMO-RADIUS7-0001` through `MASIMO-RADIUS7-0100`), cycling existing patients if needed so that no telemetry device is orphaned. When `-SeedTcgaCohort $true` is supplied, 15 additional devices (`MASIMO-RADIUS7-0101` through `MASIMO-RADIUS7-0115`) are provisioned and linked via `synthea/seed_tcga_cohort.py` (`generate_cohort_resources` and `build_device_association`), pairing Marcus Vance (`TCGA-G6-A8L6`) with `MASIMO-RADIUS7-0101` and subsequent patients with `0102`..`0115`, yielding 115 total device associations. In `Deploy-All.ps1`, `$expectedDeviceAssociations` evaluates to 115 when `-SeedTcgaCohort` is `$true` (100 otherwise), and `$effectiveDeviceCount` uses `$DeviceCount` when greater than 0, else 115 when `-SeedTcgaCohort` is `$true`, else 100.
-- **Verification Commands**: See [Verification §4, §5](#4-orchestrator-backend-add-on-quality-model-tests).
+- **Verification Commands**: See [Verification §4, §5](#4-orchestrator-backend-add-on--quality-model-tests).
 - **Known Limits**: Server-side `$export` from FHIR service requires ADLS Gen2 storage with Storage Blob Data Contributor RBAC.
-- **Status**: Implemented. Verified by [Verification §4, §5](#4-orchestrator-backend-add-on-quality-model-tests). Open: none.
+- **Status**: Implemented. Verified by [Verification §4, §5](#4-orchestrator-backend-add-on--quality-model-tests). Open: none.
 
 ---
 
@@ -243,9 +243,9 @@ Measurable verification criteria:
   2. **Direct Lake CMA Deployment**: CMA semantic model and report deploy directly from tokenized TMDL/PBIR (`phase-2/cma-report/`), substituting `__SQL_ENDPOINT__` and `__DATABASE_NAME__` with connection properties of `healthcare1_msft_gold_cma`, the dedicated Microsoft HDS CMA Gold lakehouse (distinct from the platform reporting lakehouse `healthcare1_reporting_gold`), bypassing deprecated vendor deployers.
   3. **Relational SDOH Seeding**: Seeds SDOH demographic tables into Gold lakehouse with one row per county/measure and subcategory key in `category_id`.
   4. Direct Lake shortcuts expose raw DICOM `.dcm` files and FHIR NDJSON files directly into Bronze Lakehouse without copying.
-- **Verification Commands**: See [Verification §4, §5](#4-orchestrator-backend-add-on-quality-model-tests).
+- **Verification Commands**: See [Verification §4, §5](#4-orchestrator-backend-add-on--quality-model-tests).
 - **Known Limits**: Fabric workspace must use Fabric Spark Runtime 1.3; Runtime 2.0 requires explicit downgrade.
-- **Status**: Implemented. Verified by [Verification §4, §5](#4-orchestrator-backend-add-on-quality-model-tests). Open: none.
+- **Status**: Implemented. Verified by [Verification §4, §5](#4-orchestrator-backend-add-on--quality-model-tests). Open: none.
 
 ---
 
@@ -262,9 +262,9 @@ Measurable verification criteria:
   3. Entities specify `backingTable`, `keyProperty`, and typed properties with deterministic UUIDv5 lineage tags.
   4. `ClinicalDeviceOntology` defines clinical core entities (Patient, Device, Encounter, Condition, MedicationRequest, Observation, ImagingStudy, DeviceAssociation). `DevicePayerOntology` adds Gold claims and payer entities (Claim, Payer, Diagnosis, PatientDiagnosis, MedAdherence, CareGap, PatientRisk, HighCostClaimant).
   5. `phase-4/deploy-ontology.ps1` publishes items via Fabric REST API (`/v1/workspaces/{id}/items`) with base64-encoded TMDL parts. This replaces the deprecated Fabric IQ v1 JSON ontology schema with declarative TMDL items and Direct Lake partition bindings.
-- **Verification Commands**: See [Verification §1, §4](#1-powershell-script-ast-checks-deployment-logic).
+- **Verification Commands**: See [Verification §1, §4](#1-powershell-syntax-parallel-execution--retry-classification).
 - **Known Limits**: Graph visualization in Fabric portal preview depends on tenant-level preview enablement.
-- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests). Open: none.
+- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests). Open: none.
 
 ---
 
@@ -284,9 +284,9 @@ Measurable verification criteria:
   2. Protocol Compliance: Data Agent evaluation queries agents via standard Fabric Model Context Protocol (MCP) JSON-RPC (`tools/list` and `tools/call`), avoiding deprecated OpenAI Assistants endpoints.
   3. Dynamic Capacity Resolution: Derives capacity ARM ID via Azure Resource Graph and auto-resumes paused capacity before evaluation unless `--no-capacity-resume` is supplied. The capacity check is SKU-agnostic (supporting any paid F-SKU F2 or higher), resuming whichever capacity backs the workspace.
   4. Surface Probes: Probes DAX expressions against Direct Lake models, checks Eventstream node status and event freshness in `TelemetryRaw` and `claims_events`, and verifies device association counts.
-- **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests).
+- **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests).
 - **Known Limits**: Agent polling can take up to 4 minutes per question during cold start on F2 capacities.
-- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests). Open: none.
+- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests). Open: none.
 
 ---
 
@@ -307,9 +307,9 @@ Measurable verification criteria:
      - `dim_patient` is materialized by `phase-5/materialize_claims_quality.py` as the distinct union of non-empty patient IDs across seven patient-level tables (`agg_quality_measures`, `care_gaps`, `agg_medication_adherence`, `agg_risk_scores`, `readmission_risk_scores`, `agg_high_cost_claimants`, and `fact_claim`). Only an absent optional source in `ALLOW_EMPTY_TABLES` is skipped and named. A missing required source, a source without `patient_id` or `patient_ref`, or any other read or count failure stops the run before the dimension is written. The run also fails before the write when no patient source is available or no source yields a patient ID, so the existing `dim_patient` table stays unchanged. The summary step creates a declared empty schema only for a genuinely absent optional table, using non-overwriting writes. Read/count failures and missing required tables never trigger empty-table replacement.
      - Gold steps: every recomputed Gold table (and `FactDiagnosisOntology`) is written by `overwrite_gold_table` with `mode("overwrite")` and `overwriteSchema`, so the produced schema replaces a declared placeholder schema and real rows land over an empty placeholder from an earlier run. Step sources are read through `read_step_source`; a missing table raises `MissingSourceTableError`. `handle_gold_step_error` skips a step only when its source is missing and every output is in `ALLOW_EMPTY_TABLES`, and it names the step and the tables left unrefreshed. A missing source for a step with a required output, and any other read, transform or write failure, fails the run with the step and table names. Because every Silver source also feeds a step with a required output, a missing Silver table fails the run; the optional skip completes a run only when an optional Gold input is missing.
      - `dim_hcc` contains exactly one unique row per `hcc_code` (19 codes) built via `build_dim_hcc_rows(HCC_MAPPINGS, HCC_CANONICAL_NAMES)` with canonical names, coefficients, and hierarchy groups.
-- **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests).
+- **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests).
 - **Known Limits**: Requires clinical Synthea and claim emulator tables populated prior to running materialization.
-- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests). Open: none.
+- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests). Open: none.
 
 ---
 
@@ -328,9 +328,9 @@ Measurable verification criteria:
   2. Deploys Fabric Eventstream `ClaimsRTIStream` isolated from device telemetry stream (each topology owns its own `DefaultStream`).
   3. Ingests claims into Eventhouse KQL database, computing rolling utilization, readmission likelihood, and fraud flags.
   4. Backfills claim grounding summaries for Healthcare Operations Agent via `phase-7/agent-grounding-backfills.ps1`.
-- **Verification Commands**: See [Verification §1, §5](#1-powershell-script-ast-checks-deployment-logic).
+- **Verification Commands**: See [Verification §1, §5](#1-powershell-syntax-parallel-execution--retry-classification).
 - **Known Limits**: Continuous claim streaming accrues Event Hub and Eventhouse capacity consumption; stop emulator when demo concludes.
-- **Status**: Implemented. Verified by [Verification §1, §5](#1-powershell-script-ast-checks-deployment-logic). Open: none.
+- **Status**: Implemented. Verified by [Verification §1, §5](#1-powershell-syntax-parallel-execution--retry-classification). Open: none.
 
 ---
 
@@ -356,9 +356,9 @@ Measurable verification criteria:
      The drop is always transmitted to Eventstream regardless of deduplication state so downstream tables receive continuous telemetry. Before injecting a drop, the script checks `TelemetryRaw` for recent telemetry on the device within 55 minutes (`ago(55m)`). If absent, it seeds a normal baseline reading (`spo2` 97.0%, `pr` 80, with its own probe id) via Event Hub (15s timeout; exits 1 on failure), polls KQL up to a 30s deadline for that probe's row, and pauses 70 seconds ($P + L$) before the SpO2 drop. In live mode, the script exits 0 if T1 and T2 were observed, or 1 if either was not; a T3 that was not seen is reported as `DISPATCH_NOT_OBSERVED` and does not change the exit code. The Rayfin add-on runs the Reflex deploy and the live trigger (passing `--min-tier` and `--cooldown-minutes` from the run config) without catching their errors, so a failed lookup or a non-zero exit fails the add-on (ticket 012 FR-4).
   3. Execution boundary: Bedside activator is deployed during full platform runs or as the terminal step of standalone `-Phase4` only. It does not run under `-Phase2`, `-Phase3`, `-Phase5`, or `-Phase7`.
   4. **Databricks Alert Path**: An alternative clinical alert path exists in `azure-databricks/implementation/bundle/resources/sql.yml` and `azure-databricks/implementation/bundle/src/silver_realtime.py`. It creates a Databricks SQL alert evaluating `clinical_alert_candidates` every 5 minutes (`0 0/5 * * * ?`) over a 15-minute lookback window, with 900s (`retrigger_seconds: 900`) re-notification interval. Cooldown is enforced per device, per tier, per 15-minute tumbling window in `silver_realtime.py:149-160` (`clinical_alert_candidates`). Because gradual desaturation crosses WARNING first, per-tier cooldown isolates WARNING from URGENT/CRITICAL alerts, ensuring an escalating patient is not silenced by an earlier WARNING. The SQL alert deploys paused (`pause_status: PAUSED` in `sql.yml`). `05-deploy-bundle.sh` unpauses it only when `ALERT_EMAIL` is set (:42, :141-145), and the recipient must be a registered Databricks workspace user (D7).
-- **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests).
+- **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests).
 - **Known Limits**: Email dispatch requires that the recipient email domain accepts external mail and that the tenant Exchange Online connector has required dispatch permissions.
-- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests). Open: AlertEngine (see [AlertEngine](#alertengine)).
+- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests). Open: AlertEngine (see [AlertEngine](#alertengine)).
 
 ---
 
@@ -385,9 +385,9 @@ Measurable verification criteria:
      - Hosted Rayfin seed cache: owner decision Q8 (accelerate image conversions across ephemeral sandboxes).
      Cross-sandbox isolation relies on application code: peer SQLite databases are opened read-only, import requires matching tenant and subscription, and Azure credentials are encrypted per user with AES-256-GCM. The shared mutable volume is documented as an open architectural question (see [DataShare](#datashare)).
   5. SQLite resilience: Operates locally with WAL mode in container temp storage to eliminate SMB locks; atomically snapshots database to `/data/orchestrator.db`.
-- **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests).
+- **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests).
 - **Known Limits**: Single deployment run per sandbox at a time; concurrent runs in the same sandbox are rejected.
-- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests). Open: DataShare (shared mutable /data-share volume trade-off; see [DataShare](#datashare)).
+- **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests). Open: DataShare (shared mutable /data-share volume trade-off; see [DataShare](#datashare)).
 
 ---
 
@@ -406,9 +406,9 @@ Measurable verification criteria:
   2. **Device Sign-in Control**: Displays "Next: Copy code & open Microsoft sign-in" as a primary button that copies the user code and opens Microsoft sign-in in a new tab, with a separate "Copy code" button, an outlined warning-colored "Request new token" button to restart pending sign-in if the code is rejected, "Refresh sign-in status", and "Sign out of Azure tools".
   3. Preflight errors: Displays clean error messages extracted from FastAPI 422 bodies via `errorMessageFromBody` rather than `[object Object]`.
   4. Stage progress: Consumes SSE stream (`/api/deploy/{id}/logs/stream`) rendering real-time phase markers `@@PHASE|<Phase>|<Label>|<StepCount>@@` and stage ETAs.
-- **Verification Commands**: See [Verification §6](#6-frontend-web-ui-app-verifications).
+- **Verification Commands**: See [Verification §6](#6-frontend-web-ui--app-verifications).
 - **Known Limits**: Build requires Node.js 18+; UI dist is served statically by FastAPI.
-- **Status**: Implemented. Verified by [Verification §6](#6-frontend-web-ui-app-verifications). Open: none.
+- **Status**: Implemented. Verified by [Verification §6](#6-frontend-web-ui--app-verifications). Open: none.
 
 ---
 
@@ -495,9 +495,9 @@ Measurable verification criteria:
   4. Rayfin imaging cache: Non-hosted runs (`HLS_HOSTED=0`) always download and convert imaging slides on the fly; hosted runs (`HLS_HOSTED=1`) read from the shared cache on `/data-share`.
   5. Rayfin publishable keys: Client-side keys (`publishable_key` in `rayfin.yml`) are stripped for fresh deployments.
   6. **Rayfin Imaging Lint**: `rayfin-imaging` uses an ESLint 9 flat configuration (`rayfin-imaging/eslint.config.js`) with `@eslint/js` and `typescript-eslint`.
-- **Verification Commands**: See [Verification §4, §5, §6](#4-orchestrator-backend-add-on-quality-model-tests).
+- **Verification Commands**: See [Verification §4, §5, §6](#4-orchestrator-backend-add-on--quality-model-tests).
 - **Known Limits**: Total runtime is cumulative (15–25 minutes); cardiology requires private WardFlow source repository.
-- **Status**: Implemented. Verified by [Verification §4, §5, §6](#4-orchestrator-backend-add-on-quality-model-tests). Open: none.
+- **Status**: Implemented. Verified by [Verification §4, §5, §6](#4-orchestrator-backend-add-on--quality-model-tests). Open: none.
 
 ---
 
@@ -528,9 +528,9 @@ Measurable verification criteria:
   2. Ordered teardown: Front-end Rayfin apps -> Databricks Unity Catalog objects -> Fabric connections -> Workspace identity -> Fabric workspace -> Front-end RGs -> Main RG.
   3. **Orphaned Companion Cleanup**: Deletes orphaned companion items (`UserDataFunction` and `SQLDatabase`) for all known Rayfin apps (`KNOWN_RAYFIN_APPS`) even if the parent `AppBackend` was deleted previously.
   4. Capacity preservation: Teardown cleans items but does not pause or delete the shared Fabric capacity.
-- **Verification Commands**: See [Verification §1, §4](#1-powershell-script-ast-checks-deployment-logic).
+- **Verification Commands**: See [Verification §1, §4](#1-powershell-syntax-parallel-execution--retry-classification).
 - **Known Limits**: Lakehouse/Eventhouse endpoints must be reachable to discover TDS/Eventhouse-only front ends; provide explicit `-FrontEndResourceGroup` if capacity is paused during teardown.
-- **Status**: Implemented. Verified by [Verification §1, §4](#1-powershell-script-ast-checks-deployment-logic). Open: ESC-4 (opt-in capacity pause on teardown; see [ESC-4](#esc-4)).
+- **Status**: Implemented. Verified by [Verification §1, §4](#1-powershell-syntax-parallel-execution--retry-classification). Open: ESC-4 (opt-in capacity pause on teardown; see [ESC-4](#esc-4)).
 
 ---
 
@@ -556,7 +556,7 @@ Measurable verification criteria:
   | `011-demo-packaging` | Demo packaging | Unshipped | Presentation assets and collateral pending final recording. |
   | `012-orchestrator-wiring` | Orchestrator add-on wiring | Unshipped | CLI demonstration tools wired into add-ons runner; pending UI integration. |
   | `013-data-agent-live-fix` | Data agent live fix | Unshipped | Migration of Data Agent evaluation to standard Fabric MCP JSON-RPC protocol in progress. |
-- **Verification Commands**: See [Verification §4, §5](#4-orchestrator-backend-add-on-quality-model-tests).
+- **Verification Commands**: See [Verification §4, §5](#4-orchestrator-backend-add-on--quality-model-tests).
 - **Status**: Reviewed. Open: none.
 
 ---
@@ -613,12 +613,12 @@ Columns: ID, Decision or assumption, Why, By (`human` = recorded owner instructi
 
 ### AlertEngine
 Keep both alert engines: Fabric Activator for the core path, and the Databricks SQL alert only inside the opt-in Databricks add-on (paused unless its recipient is a workspace user)?
-- *Status*: Open architectural question (see [Component 9](#component-9-real-time-alerts-data-activator-reflexes-scriptsdeploy_clinical_activatorpy-scriptstrigger_spo2_alertpy)).
+- *Status*: Open architectural question (see [Component 9](#component-9-real-time-alerts--data-activator-reflexes-scriptsdeploy_clinical_activatorpy-scriptstrigger_spo2_alertpy)).
 - *Recommendation*: Yes. Each platform needs its own engine, and the add-on is opt-in.
 
 ### DataShare
 Accept the shared `/data-share` mount for the reference deployment (every sandbox can read the share; isolation is application code plus sealed credentials) while access stays limited to `microsoft.com` accounts?
-- *Status*: Open architectural question (see [Component 10](#component-10-local-orchestrator-backend-process-engine-orchestratorlocal_serverpy-orchestratoractivities)).
+- *Status*: Open architectural question (see [Component 10](#component-10-local-orchestrator-backend--process-engine-orchestratorlocal_serverpy-orchestratoractivities)).
 - *Recommendation*: Yes, and revisit before admitting other tenants. It carries three owner-requested features; per-sandbox shares would drop ETA pooling and peer-history import.
 
 ### ESC-4
