@@ -85,12 +85,14 @@ GRAPH_POLL_INTERVAL_SECONDS = 10.0
 GRAPH_OBSERVATION_DEADLINE_SECONDS = 180.0
 GRAPH_PAGE_SIZE = 25
 GRAPH_MAX_PAGES = 4
+# High-risk condition codes that make the enriched fn_ClinicalAlerts (deploy-fabric-rti.ps1 Phase 2b) escalate a tier.
+HIGH_RISK_CONDITION_CODES = ("13645005", "84114007", "195967001", "233604007", "59621000")
 
 
 def kql_primary_rows(resp: Any) -> Tuple[Optional[List[Any]], Optional[str]]:
     """Return PrimaryResult rows from a Kusto v2 response, or (None, error) when the response is unusable."""
     if resp.status_code != 200:
-        return None, f"HTTP {resp.status_code}"
+        return None, f"HTTP {resp.status_code}: {str(getattr(resp, 'text', ''))[:500]}"
     try:
         frames = resp.json()
     except Exception as exc:
@@ -457,6 +459,9 @@ def run_trigger(
     baseline_seeded = False
     history_query_failed = False
     history_query_error: Optional[str] = None
+    history_high_risk: Optional[bool] = None
+    # Last Eventhouse query error for each polled beat; None when no poll of that beat failed.
+    poll_errors: Dict[str, Optional[str]] = {"baseline": None, "t1": None, "t2": None}
 
     planned_epoch = current_time_epoch if current_time_epoch is not None else clock()
     t0_str = format_iso_timestamp(planned_epoch)
@@ -573,12 +578,20 @@ def run_trigger(
                 f"| project ingestion_time(), timestamp, device_id\n"
                 f"| take 1"
             )
-            base_found = poll_until(
-                clock, sleeper, KQL_OBSERVATION_DEADLINE_SECONDS, KQL_POLL_INTERVAL_SECONDS,
-                lambda: True if kql_rows(csl_base_poll)[0] else None,
-            )
+
+            def observe_baseline() -> Optional[bool]:
+                rows, error = kql_rows(csl_base_poll)
+                if error:
+                    poll_errors["baseline"] = error
+                return True if rows else None
+
+            base_found = poll_until(clock, sleeper, KQL_OBSERVATION_DEADLINE_SECONDS, KQL_POLL_INTERVAL_SECONDS, observe_baseline)
             if not base_found:
-                sys.stderr.write(f"ERROR: Baseline telemetry row with timestamp {base_timestamp} not queryable in TelemetryRaw after {KQL_OBSERVATION_DEADLINE_SECONDS:.0f}s deadline for device {device_id}\n")
+                sys.stderr.write(
+                    f"ERROR: Baseline telemetry row with timestamp {base_timestamp} not queryable in TelemetryRaw after "
+                    f"{KQL_OBSERVATION_DEADLINE_SECONDS:.0f}s deadline for device {device_id}; "
+                    f"last query error: {poll_errors['baseline'] or 'none'}\n"
+                )
                 sys.exit(1)
 
             # Wait one Activator evaluation interval plus ingestion latency before drop (P + L)
@@ -587,11 +600,37 @@ def run_trigger(
         # Query previous qualifying reading from Eventhouse if not explicitly provided
         if previous_alert_epoch is None:
             lookback_seconds = int(cooldown_minutes * 60 + REFLEX_SETTLE_SECONDS)
-            # Per-reading form of the deployed fn_SpO2Alerts / fn_PulseRateAlerts (inlined identically in
-            # deploy-fabric-rti.ps1 and utilities/run-kql-scripts.ps1; these are what fn_ClinicalAlerts and the
-            # Reflex evaluate). SpO2 counts only non-null readings with 0 < spo2 < 100 and is compared unrounded;
-            # pulse is compared as toint(pr) with no positivity filter (a 0 bpm reading is CRITICAL bradycardia).
+            # The Reflex reads fn_ClinicalAlerts(cooldown) | where alert_tier in (...). The enriched fn_ClinicalAlerts
+            # (deploy-fabric-rti.ps1 Phase 2b) rates each device over a window that ends at now(), so it cannot answer
+            # for a past time. This query repeats its tier logic for each reading in the lookback:
+            # - Base tier: the fn_SpO2Alerts / fn_PulseRateAlerts thresholds (inlined identically in deploy-fabric-rti.ps1
+            #   and utilities/run-kql-scripts.ps1). SpO2 counts only non-null readings with 0 < spo2 < 100 and is compared
+            #   unrounded. Pulse is compared as toint(pr) with no positivity filter (a 0 bpm reading is CRITICAL bradycardia).
+            # - Escalation: WARNING becomes URGENT and URGENT becomes CRITICAL when a patient linked to the device has a
+            #   high-risk condition. The device-to-patient link and the condition codes come from the same Silver
+            #   external tables, filters, and codes that fn_ClinicalAlerts uses.
+            # The query returns the last qualifying reading time and the high-risk flag. If the query fails or the flag
+            # is missing, the escalation is unknown and the outcome is UNCERTAIN_BOUNDARY.
+            patient_ref = (
+                "coalesce(tostring(subject.idOrig), replace_string(tostring(subject.msftSourceReference), 'Patient/', ''), "
+                "tostring(subject.identifier.value))"
+            )
             csl_prev = (
+                f"let device_patients = external_table('SilverBasic')\n"
+                f"    | where tostring(code.coding[0].code) in ('device-assoc', 'ASSIGNED')\n"
+                f"    | extend ext = parse_json(extension)\n"
+                f"    | mv-expand ext\n"
+                f"    | where tostring(ext.url) has 'associated-device' or tostring(ext.url) has 'device-association-device'\n"
+                f"    | where replace_string(tostring(ext.valueReference.reference), 'Device/', '') == '{device_id}'\n"
+                f"    | project patient_orig_id = {patient_ref};\n"
+                f"let high_risk_patients = external_table('SilverCondition')\n"
+                f"    | mv-expand coding = code.coding\n"
+                f"    | where tostring(coding.code) in ({', '.join(repr(code) for code in HIGH_RISK_CONDITION_CODES)})\n"
+                f"    | extend patient_orig_id = {patient_ref}\n"
+                f"    | where isnotempty(patient_orig_id)\n"
+                f"    | summarize conditions = make_set(tostring(coding.display)) by patient_orig_id\n"
+                f"    | where isnotempty(strcat_array(conditions, ', '));\n"
+                f"let device_high_risk = toscalar(device_patients | join kind=inner high_risk_patients on patient_orig_id | count) > 0;\n"
                 f"TelemetryRaw\n"
                 f"| where todatetime(timestamp) > ago({lookback_seconds}s)\n"
                 f"| where tostring(device_id) == '{device_id}'\n"
@@ -599,9 +638,11 @@ def run_trigger(
                 f"| extend spo2 = iff(spo2 > 0 and spo2 < 100, spo2, real(null))\n"
                 f"| extend spo2_tier = case(spo2 < 85, 'CRITICAL', spo2 < 90, 'URGENT', spo2 < 94, 'WARNING', '')\n"
                 f"| extend pr_tier = case(pr > 150 or pr < 40, 'CRITICAL', pr > 130 or pr < 45, 'URGENT', pr > 110 or pr < 50, 'WARNING', '')\n"
-                f"| extend alert_tier = case(spo2_tier == 'CRITICAL' or pr_tier == 'CRITICAL', 'CRITICAL', spo2_tier == 'URGENT' or pr_tier == 'URGENT', 'URGENT', spo2_tier == 'WARNING' or pr_tier == 'WARNING', 'WARNING', 'NORMAL')\n"
+                f"| extend base_tier = case(spo2_tier == 'CRITICAL' or pr_tier == 'CRITICAL', 'CRITICAL', spo2_tier == 'URGENT' or pr_tier == 'URGENT', 'URGENT', spo2_tier == 'WARNING' or pr_tier == 'WARNING', 'WARNING', 'NORMAL')\n"
+                f"| extend alert_tier = case(base_tier == 'URGENT' and device_high_risk, 'CRITICAL', base_tier == 'WARNING' and device_high_risk, 'URGENT', base_tier)\n"
                 f"| where alert_tier in ({tier_filter})\n"
-                f"| summarize max(todatetime(timestamp))"
+                f"| summarize max(todatetime(timestamp))\n"
+                f"| extend has_high_risk = device_high_risk"
             )
             rows, history_query_error = kql_rows(csl_prev)
             if rows is None:
@@ -609,12 +650,17 @@ def run_trigger(
             elif len(rows) != 1 or not isinstance(rows[0], list) or len(rows[0]) < 1:
                 history_query_failed = True
                 history_query_error = f"Expected exactly 1 aggregate row in PrimaryResult, got {rows!r:.200}"
-            elif rows[0][0] is not None:
-                # A one-row null aggregate proves there is no qualifying history.
-                previous_alert_epoch = parse_kql_timestamp(rows[0][0])
-                if previous_alert_epoch is None:
-                    history_query_failed = True
-                    history_query_error = f"Malformed timestamp in history result: {rows[0][0]!r}"
+            elif len(rows[0]) < 2 or not isinstance(rows[0][1], bool):
+                history_query_failed = True
+                history_query_error = f"Missing patient high-risk flag in history result: {rows[0]!r:.200}"
+            else:
+                history_high_risk = rows[0][1]
+                if rows[0][0] is not None:
+                    # A one-row null aggregate proves there is no qualifying history.
+                    previous_alert_epoch = parse_kql_timestamp(rows[0][0])
+                    if previous_alert_epoch is None:
+                        history_query_failed = True
+                        history_query_error = f"Malformed timestamp in history result: {rows[0][0]!r}"
 
             if history_query_failed:
                 sys.stderr.write(f"WARNING: Eventhouse alert history query failed: {history_query_error}\n")
@@ -637,7 +683,9 @@ def run_trigger(
 
         def observe_t1() -> Optional[Tuple[float, str]]:
             nonlocal kql_telemetry_raw
-            rows, _ = kql_rows(csl_t1)
+            rows, error = kql_rows(csl_t1)
+            if error:
+                poll_errors["t1"] = error
             if not rows or not isinstance(rows[0], list) or not rows[0]:
                 return None
             kql_telemetry_raw = rows[0]
@@ -668,7 +716,9 @@ def run_trigger(
 
         def observe_t2() -> Optional[Tuple[float, str]]:
             nonlocal kql_alert_row
-            rows, _ = kql_rows(csl_t2)
+            rows, error = kql_rows(csl_t2)
+            if error:
+                poll_errors["t2"] = error
             if not rows or not isinstance(rows[0], list) or len(rows[0]) < 2:
                 return None
             kql_alert_row = rows[0]
@@ -825,6 +875,8 @@ def run_trigger(
         "baseline_seeded": baseline_seeded,
         "cooldown_minutes": cooldown_minutes,
         "min_tier": min_tier,
+        "history_patient_high_risk": history_high_risk,
+        "poll_errors": poll_errors,
         "mode": "LIVE" if observed else "DRY RUN (no live network writes)",
         "t_ingest": latencies["t_ingest"],
         "t_detect": latencies["t_detect"],
@@ -906,9 +958,18 @@ def main() -> int:
     t1_observed = bool(t1_beat and t1_beat.get("status") == "completed")
     t2_observed = bool(t2_beat and t2_beat.get("status") == "completed")
     live_run = res.get("mode") == "LIVE"
+    failure: Optional[str] = None
+    if live_run and not (t1_observed and t2_observed):
+        poll_errors = res.get("poll_errors") or {}
+        failure = (
+            f"ERROR: Live alert verification failed: "
+            f"T1 observed={t1_observed} (last query error: {poll_errors.get('t1') or 'none'}), "
+            f"T2 observed={t2_observed} (last query error: {poll_errors.get('t2') or 'none'})\n"
+        )
     if args.json:
         print(json.dumps(res, indent=2))
-        if live_run and not (t1_observed and t2_observed):
+        if failure:
+            sys.stderr.write(failure)
             return 1
         return 0
     print("==================================================================")
@@ -937,8 +998,8 @@ def main() -> int:
     if res.get("boundary_notice"):
         print(f"Notice: {res['boundary_notice']}")
 
-    if live_run and not (t1_observed and t2_observed):
-        sys.stderr.write(f"ERROR: Live alert verification failed: T1 observed={t1_observed}, T2 observed={t2_observed}\n")
+    if failure:
+        sys.stderr.write(failure)
         return 1
 
     return 0

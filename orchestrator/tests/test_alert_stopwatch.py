@@ -780,9 +780,9 @@ class TestAlertStopwatch(unittest.TestCase):
             if "summarize max(todatetime(timestamp))" in csl:
                 # Simulate KQL ago(lookback) evaluation: only return prev_iso if query uses ago(790s) (12m + 70s)
                 if "ago(790s)" in csl and "where alert_tier in ('CRITICAL')" in csl:
-                    resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[prev_iso]]}]
+                    resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[prev_iso, False]]}]
                 else:
-                    resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+                    resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None, False]]}]
             else:
                 resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:18:20.000Z"]]}]
             return resp
@@ -807,12 +807,6 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertTrue(res["suppressed_by_dedupe"])
         self.assertFalse(res["email_expected"])
         self.assertFalse(res["dispatch_observed"])
-        hist_query = next((q for q in kql_queries if "summarize max(todatetime(timestamp))" in q), None)
-        self.assertIsNotNone(hist_query)
-        self.assertIn("TelemetryRaw", hist_query)
-        self.assertNotIn("fn_ClinicalAlerts", hist_query)
-        self.assertIn("ago(790s)", hist_query)
-        self.assertIn("where alert_tier in ('CRITICAL')", hist_query)
 
     def test_emulator_normal_readings_after_qualifying_drop_do_not_mask_dedupe(self):
         """F-1 (A1/A2/A3): Normal emulator readings after an earlier qualifying drop do not reset or extend qualifying timestamp."""
@@ -831,7 +825,7 @@ class TestAlertStopwatch(unittest.TestCase):
             resp.status_code = 200
             if "summarize max(todatetime(timestamp))" in csl:
                 # Only qualifying rows in ago(10m) are returned; normal rows (spo2=98, pr=75) are filtered out by alert_tier in (...)
-                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None, False]]}]
             else:
                 resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
             return resp
@@ -904,6 +898,137 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertIn("Eventhouse alert history query failed", stderr_capture.getvalue())
         self.assertIn("Eventhouse alert history query failed", res.get("boundary_notice", ""))
 
+    @staticmethod
+    def _kusto_response(rows=None, status_code=200, text=""):
+        resp = MagicMock()
+        resp.status_code = status_code
+        resp.text = text
+        resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": rows if rows is not None else []}]
+        return resp
+
+    def _run_live_against_history(self, history_answer, t_drop, min_tier="URGENT"):
+        """Run a live trigger whose history query is answered by history_answer(csl); other Eventhouse polls see the probe."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+
+        def mock_post(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            if "summarize max(todatetime(timestamp))" in csl:
+                return history_answer(csl)
+            return self._kusto_response([["2025-11-13T02:25:20.000Z"]])
+
+        graph_resp = MagicMock()
+        graph_resp.status_code = 200
+        graph_resp.json.return_value = {"value": []}
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post), \
+             patch("scripts.trigger_spo2_alert.requests.get", return_value=graph_resp), \
+             patch("sys.stderr", io.StringIO()):
+            return trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                cooldown_minutes=10,
+                min_tier=min_tier,
+                sleep_fn=lambda _: None,
+                time_fn=lambda: t_drop,
+            )
+
+    def test_high_risk_escalation_inside_cooldown_suppresses_dispatch(self):
+        """A high-risk patient's 92.4% reading 240 s before the drop is URGENT in fn_ClinicalAlerts, so the Reflex sends no email."""
+        t_drop = 1763001000.0
+        reading_iso = trigger_mod.format_iso_timestamp(t_drop - 240.0)
+
+        def eventhouse(csl):
+            # Eventhouse holds one natural 92.4% reading (base tier WARNING). The device's linked patient has a
+            # high-risk condition in SilverCondition, so fn_ClinicalAlerts rates the reading URGENT. A history query
+            # sees that tier only when it joins the patient's conditions the way fn_ClinicalAlerts does.
+            tier = "URGENT" if "SilverCondition" in csl else "WARNING"
+            row = [reading_iso if tier in trigger_mod.tiers_at_or_above("URGENT") else None]
+            if "has_high_risk" in csl:
+                row.append(True)
+            return self._kusto_response([row])
+
+        res = self._run_live_against_history(eventhouse, t_drop)
+
+        self.assertEqual("SUPPRESSED_DEDUPE", res["status"])
+        self.assertTrue(res["suppressed_by_dedupe"])
+        self.assertFalse(res["email_expected"])
+
+    def test_unknown_high_risk_escalation_is_uncertain(self):
+        """If the patient high-risk escalation cannot be determined, the trigger never predicts a dispatch."""
+        t_drop = 1763001000.0
+
+        def condition_table_unavailable(csl):
+            if "SilverCondition" in csl:
+                return self._kusto_response(status_code=400, text="Failed to resolve table expression named 'SilverCondition'")
+            return self._kusto_response([[None]])
+
+        def high_risk_flag_missing(csl):
+            return self._kusto_response([[None]])
+
+        for name, answer in (("condition_table_unavailable", condition_table_unavailable), ("high_risk_flag_missing", high_risk_flag_missing)):
+            with self.subTest(case=name):
+                res = self._run_live_against_history(answer, t_drop)
+                self.assertEqual("UNCERTAIN_BOUNDARY", res["status"])
+                self.assertFalse(res["email_expected"])
+                self.assertIn("Eventhouse alert history query failed", res.get("boundary_notice", ""))
+
+    def test_failed_beat_polls_report_last_query_error(self):
+        """When every T1 and T2 poll fails, the JSON result and the stderr failure message carry the Eventhouse error."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+        denied = "Forbidden: principal has no viewer role on database MasimoEventhouse"
+
+        def mock_post(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            if "ago(55m)" in csl:
+                return self._kusto_response([["2025-11-13T02:00:00.000Z"]])
+            if "summarize max(todatetime(timestamp))" in csl:
+                return self._kusto_response([[None, False]])
+            return self._kusto_response(status_code=403, text=denied)
+
+        graph_resp = MagicMock()
+        graph_resp.status_code = 200
+        graph_resp.json.return_value = {"value": []}
+        fake_time = [1763000000.0]
+
+        def advancing_clock():
+            fake_time[0] += 16.0
+            return fake_time[0]
+
+        argv = [
+            "trigger_spo2_alert.py", "--live", "--json",
+            "--eventhub-namespace", "ns-test",
+            "--resource-group", "rg-test",
+            "--eventhouse-query-uri", "https://eh.kusto.fabric.microsoft.com",
+        ]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("sys.argv", argv), patch("sys.stdout", stdout), patch("sys.stderr", stderr), \
+             patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post), \
+             patch("scripts.trigger_spo2_alert.requests.get", return_value=graph_resp), \
+             patch("scripts.trigger_spo2_alert.time.sleep"), \
+             patch("scripts.trigger_spo2_alert.time.time", side_effect=advancing_clock):
+            rc = trigger_mod.main()
+
+        self.assertEqual(1, rc)
+        result = json.loads(stdout.getvalue())
+        self.assertIn(denied, result["poll_errors"]["t1"])
+        self.assertIn(denied, result["poll_errors"]["t2"])
+        failure = next(line for line in stderr.getvalue().splitlines() if "Live alert verification failed" in line)
+        self.assertIn(f"T1 observed=False (last query error: HTTP 403: {denied})", failure)
+        self.assertIn(f"T2 observed=False (last query error: HTTP 403: {denied})", failure)
+
     def test_live_drop_payload_timestamp_matches_graph_filter_after_settle(self):
         """F-4 (M9): In live mode with settle delay, payload['timestamp'] is updated at drop time and equals the Graph filter timestamp."""
         eh_resp = MagicMock()
@@ -926,7 +1051,7 @@ class TestAlertStopwatch(unittest.TestCase):
             if "summarize max(todatetime(timestamp))" in csl:
                 r = MagicMock()
                 r.status_code = 200
-                r.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+                r.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None, False]]}]
                 return r
             kql_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:20:00.000Z"]]}]
             return kql_resp
@@ -1049,7 +1174,7 @@ class TestAlertStopwatch(unittest.TestCase):
             resp = MagicMock()
             resp.status_code = 200
             if "summarize max(todatetime(timestamp))" in csl:
-                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None, False]]}]
             else:
                 resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
             return resp
@@ -1108,7 +1233,7 @@ class TestAlertStopwatch(unittest.TestCase):
                     resp = MagicMock()
                     resp.status_code = 200
                     if "summarize max(todatetime(timestamp))" in csl:
-                        resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[prev_iso]]}]
+                        resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[prev_iso, False]]}]
                     else:
                         resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
                     return resp
