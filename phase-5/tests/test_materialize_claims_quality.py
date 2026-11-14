@@ -34,9 +34,10 @@ class MaterializeDimPatientTests(unittest.TestCase):
     def test_missing_table_is_skipped_and_listed(self) -> None:
         """Case (a): A missing table is skipped and listed in output, and dim_patient is built from other tables."""
         mock_spark = MagicMock()
-        mock_spark.catalog.tableExists.side_effect = (
-            lambda name, *args: "agg_quality_measures" not in name
-        )
+
+        class FakeAnalysisException(Exception):
+            def getErrorClass(self):
+                return "TABLE_OR_VIEW_NOT_FOUND"
 
         mock_care_gaps = MagicMock()
         mock_care_gaps.columns = ["patient_id"]
@@ -46,6 +47,8 @@ class MaterializeDimPatientTests(unittest.TestCase):
         ]
 
         def fake_table(table_name):
+            if "agg_quality_measures" in table_name:
+                raise FakeAnalysisException("Table not found: agg_quality_measures")
             if "care_gaps" in table_name:
                 return mock_care_gaps
             return MagicMock(columns=[])
@@ -67,6 +70,7 @@ class MaterializeDimPatientTests(unittest.TestCase):
         output = stdout.getvalue()
         self.assertIn("agg_quality_measures", output)
         self.assertIn("Skipping missing table", output)
+        self.assertIn("Skipped missing patient source tables: agg_quality_measures", output)
         self.assertEqual(rows, [("patient_1",), ("patient_2",)])
         mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_called_once_with(
             "gold.dim_patient"
@@ -75,7 +79,6 @@ class MaterializeDimPatientTests(unittest.TestCase):
     def test_read_error_on_existing_table_fails_and_names_table(self) -> None:
         """Case (b): A read error on an existing table fails the run and names the table."""
         mock_spark = MagicMock()
-        mock_spark.catalog.tableExists.return_value = True
 
         mock_spark.read.format.return_value.table.side_effect = RuntimeError(
             "Simulated I/O disk failure reading delta log"
@@ -94,7 +97,6 @@ class MaterializeDimPatientTests(unittest.TestCase):
     def test_count_error_fails_the_run(self) -> None:
         """Case (c): A count error fails the run and names the table."""
         mock_spark = MagicMock()
-        mock_spark.catalog.tableExists.return_value = True
 
         mock_df = MagicMock()
         mock_df.columns = ["patient_id"]
@@ -117,7 +119,6 @@ class MaterializeDimPatientTests(unittest.TestCase):
     def test_missing_table_error_class_is_skipped(self) -> None:
         """Spark AnalysisException with TABLE_OR_VIEW_NOT_FOUND error class is skipped."""
         mock_spark = MagicMock()
-        mock_spark.catalog.tableExists.return_value = True
 
         class FakeAnalysisException(Exception):
             def getErrorClass(self):
@@ -133,8 +134,6 @@ class MaterializeDimPatientTests(unittest.TestCase):
 
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
-            # When fact_has_rows check runs, catalog reports missing table
-            mock_spark.catalog.tableExists.return_value = False
             rows = self.mod.materialize_dim_patient(
                 mock_spark,
                 "gold",
@@ -144,17 +143,18 @@ class MaterializeDimPatientTests(unittest.TestCase):
         output = stdout.getvalue()
         self.assertIn("agg_quality_measures", output)
         self.assertIn("Skipping missing table", output)
+        self.assertIn("Skipped missing patient source tables: agg_quality_measures", output)
         self.assertEqual(rows, [])
 
-    def test_table_exists_non_missing_error_fails_and_no_table_written(self) -> None:
-        """tableExists non-missing error raises RuntimeError naming table and writes no table."""
+    def test_read_non_missing_error_fails_and_no_table_written(self) -> None:
+        """Read non-missing error raises RuntimeError naming table and writes no table."""
         mock_spark = MagicMock()
 
         class FakePermissionException(Exception):
             def getErrorClass(self):
                 return "INSUFFICIENT_PERMISSIONS"
 
-        mock_spark.catalog.tableExists.side_effect = FakePermissionException(
+        mock_spark.read.format.return_value.table.side_effect = FakePermissionException(
             "User does not have permission on table"
         )
         mock_df = MagicMock()
@@ -170,6 +170,7 @@ class MaterializeDimPatientTests(unittest.TestCase):
 
         self.assertIn("agg_quality_measures", str(ctx.exception))
         mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

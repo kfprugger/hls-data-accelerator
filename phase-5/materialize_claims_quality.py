@@ -230,16 +230,6 @@ def is_missing_table_error(exc: Exception) -> bool:
     return error_class in ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND")
 
 
-def check_table_exists(spark, table_name: str, lakehouse: str = "") -> bool:
-    """Check if a table exists by using spark.catalog.tableExists."""
-    table_ident = f"{lakehouse}.{table_name}" if lakehouse else table_name
-    try:
-        return bool(spark.catalog.tableExists(table_ident))
-    except Exception as e:
-        if is_missing_table_error(e):
-            return False
-        raise RuntimeError(f"Failed to check existence for table '{table_name}': {e}") from e
-
 def materialize_dim_patient(
     spark,
     gold_lakehouse: str,
@@ -255,12 +245,9 @@ def materialize_dim_patient(
         patient_source_tables = PATIENT_SOURCE_TABLES
 
     patient_sources = []
+    skipped_tables = []
     for tbl in patient_source_tables:
         table_ident = f"{gold_lakehouse}.{tbl}" if gold_lakehouse else tbl
-        if not check_table_exists(spark, tbl, gold_lakehouse):
-            print(f"  ℹ Skipping missing table for dim_patient: {tbl}")
-            continue
-
         try:
             tbl_df = spark.read.format("delta").table(table_ident)
             if "patient_id" in tbl_df.columns:
@@ -283,9 +270,13 @@ def materialize_dim_patient(
                 patient_sources.append(p_rows)
         except Exception as e:
             if is_missing_table_error(e):
+                skipped_tables.append(tbl)
                 print(f"  ℹ Skipping missing table for dim_patient: {tbl}")
                 continue
             raise RuntimeError(f"Failed to read patient source table '{tbl}' for dim_patient: {e}") from e
+
+    skipped_summary = ", ".join(skipped_tables) if skipped_tables else "none"
+    print(f"  ℹ Skipped missing patient source tables: {skipped_summary}")
 
     patient_rows = build_dim_patient_rows(*patient_sources)
 
@@ -293,23 +284,17 @@ def materialize_dim_patient(
         fact_has_rows = False
         for tbl in patient_source_tables:
             table_ident = f"{gold_lakehouse}.{tbl}" if gold_lakehouse else tbl
-            if not check_table_exists(spark, tbl, gold_lakehouse):
-                print(f"  ℹ Skipping missing table for count check: {tbl}")
-                continue
-
             try:
                 if spark.read.format("delta").table(table_ident).count() > 0:
                     fact_has_rows = True
                     break
             except Exception as e:
                 if is_missing_table_error(e):
-                    print(f"  ℹ Skipping missing table for count check: {tbl}")
                     continue
                 raise RuntimeError(f"Failed to count rows in patient source table '{tbl}': {e}") from e
 
         if fact_has_rows:
             raise RuntimeError("dim_patient is empty despite non-empty patient-level fact tables")
-
     dim_patient_schema = StructType([
         StructField("patient_id", StringType(), False),
     ])
