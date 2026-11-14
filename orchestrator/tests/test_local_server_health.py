@@ -916,5 +916,194 @@ class LocalServerHealthTests(unittest.TestCase):
         # Child should still be alive
         self.assertIsNone(child.poll())
 
+    # ── Concurrent-run guard: one active run per estate (workspace or resource group) ──
+
+    _TENANT = "00000000-0000-0000-0000-000000000001"
+    _SUBSCRIPTION = "00000000-0000-0000-0000-000000000002"
+
+    def _active_record(self, instance_id: str, workspace: str = "", group: str = "", status: str = "Running", **custom) -> dict:
+        record = {"instanceId": instance_id, "runtimeStatus": status, "createdTime": "2026-11-14T00:00:00+00:00",
+                  "customStatus": {"workspaceName": workspace, "resourceGroupName": group, "logs": [], **custom},
+                  "output": None}
+        self.local_server.deployments[instance_id] = record
+        return record
+
+    def _record_started_tasks(self) -> list[str]:
+        started: list[str] = []
+
+        def record_task(coro, name):
+            started.append(name)
+            coro.close()
+
+        self.local_server._create_logged_task = record_task
+        self.addCleanup(self.local_server.deployments.clear)
+        return started
+
+    def _teardown(self, workspace: str = "", group: str = ""):
+        return self.local_server.TeardownRequest(fabric_workspace_name=workspace, resource_group_name=group,
+                                                 subscription_id=self._SUBSCRIPTION)
+
+    def _deploy_request(self, workspace: str, group: str):
+        return self.local_server.DeployRequest(fabric_workspace_name=workspace, resource_group_name=group,
+                                               expected_tenant_id=self._TENANT, expected_subscription_id=self._SUBSCRIPTION)
+
+    def _start_deploy(self, request, preflight=None):
+        with (
+            patch("activities.addons.preflight", side_effect=preflight or (lambda config: [])),
+            patch.object(self.local_server, "_apply_prior_success_skips"),
+            patch.object(self.local_server, "_get_auth_context_sync", return_value={"ready": True}),
+        ):
+            return asyncio.run(self.local_server.start_deploy(request))
+
+    def _assert_refused(self, call) -> None:
+        from fastapi import HTTPException
+
+        before = dict(self.local_server.deployments)
+        with self.assertRaises(HTTPException) as raised:
+            call()
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(raised.exception.detail, "Another deployment or teardown is active for this estate")
+        self.assertEqual(self.local_server.deployments, before)
+
+    def test_deploy_is_refused_while_another_run_targets_the_same_workspace(self) -> None:
+        started = self._record_started_tasks()
+        self._active_record("P1-running", workspace="ws-a", group="rg-a")
+
+        self._assert_refused(lambda: self._start_deploy(self._deploy_request("ws-a", "rg-other")))
+        self.assertEqual(started, [])
+
+    def test_deploy_rechecks_the_estate_after_its_last_await(self) -> None:
+        started = self._record_started_tasks()
+
+        def concurrent_start(config):
+            # Another request reserves the estate while this one awaits its preflight.
+            self._active_record("teardownFull-concurrent", workspace="ws-a", group="rg-a", runType="teardown")
+            return []
+
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as raised:
+            self._start_deploy(self._deploy_request("ws-a", "rg-a"), preflight=concurrent_start)
+        self.assertEqual(raised.exception.status_code, 409)
+        self.assertEqual(list(self.local_server.deployments), ["teardownFull-concurrent"])
+        self.assertEqual(started, [])
+
+    def test_teardown_is_refused_while_a_deploy_runs_on_the_same_resource_group(self) -> None:
+        started = self._record_started_tasks()
+        self._active_record("P1-running", workspace="ws-a", group="rg-a", status="Pending")
+
+        self._assert_refused(lambda: asyncio.run(self.local_server.start_teardown(self._teardown(group="rg-a"))))
+        self.assertEqual(started, [])
+
+    def test_runs_for_different_estates_start_concurrently(self) -> None:
+        started = self._record_started_tasks()
+        self._active_record("P1-running", workspace="ws-a", group="rg-a")
+
+        deploy = self._start_deploy(self._deploy_request("ws-b", "rg-b"))
+        teardown = asyncio.run(self.local_server.start_teardown(self._teardown("ws-c", "rg-c")))
+
+        self.assertEqual(self.local_server.deployments[deploy["instanceId"]]["runtimeStatus"], "Running")
+        self.assertEqual(self.local_server.deployments[teardown["instanceId"]]["runtimeStatus"], "Running")
+        self.assertEqual(len(started), 2)
+        self._assert_refused(lambda: asyncio.run(self.local_server.start_teardown(self._teardown(group="rg-b"))))
+
+    def test_estate_names_compare_case_insensitively(self) -> None:
+        self._record_started_tasks()
+        self._active_record("P1-running", workspace="Med-Estate", group="RG-Med-Estate")
+
+        self._assert_refused(lambda: asyncio.run(self.local_server.start_teardown(self._teardown(workspace="med-estate"))))
+        self._assert_refused(lambda: asyncio.run(self.local_server.start_teardown(self._teardown(group="rg-med-estate"))))
+
+    def test_empty_estate_names_never_match(self) -> None:
+        started = self._record_started_tasks()
+        self._active_record("teardownPartial-ws-only", workspace="ws-a", group="", runType="teardown")
+
+        asyncio.run(self.local_server.start_teardown(self._teardown(workspace="ws-b", group="")))
+        self.assertEqual(len(started), 1)
+        self._assert_refused(lambda: asyncio.run(self.local_server.start_teardown(self._teardown(workspace="WS-A"))))
+
+    def test_imported_peer_history_never_blocks(self) -> None:
+        started = self._record_started_tasks()
+        self._active_record("P1-peer", workspace="ws-a", group="rg-a", importedFrom="peer-sandbox")
+
+        asyncio.run(self.local_server.start_teardown(self._teardown("ws-a", "rg-a")))
+        self.assertEqual(len(started), 1)
+        self._assert_refused(lambda: self._start_deploy(self._deploy_request("ws-a", "rg-a")))
+
+    def test_teardown_batch_parent_never_blocks(self) -> None:
+        started = self._record_started_tasks()
+        self._active_record("teardownBatch-parent", workspace="ws-a", group="rg-a", runType="teardownBatch")
+
+        deploy = self._start_deploy(self._deploy_request("ws-a", "rg-a"))
+        self.assertEqual(len(started), 1)
+        self.assertIn(deploy["instanceId"], self.local_server.deployments)
+        self._assert_refused(lambda: asyncio.run(self.local_server.start_teardown(self._teardown(group="rg-a"))))
+
+    def test_teardown_batch_with_a_colliding_job_starts_nothing(self) -> None:
+        started = self._record_started_tasks()
+        self._active_record("P1-running", workspace="ws-a", group="rg-a")
+        batch = self.local_server.TeardownBatchRequest(jobs=[self._teardown("ws-x", "rg-x"), self._teardown(group="RG-A")])
+
+        self._assert_refused(lambda: asyncio.run(self.local_server.start_teardown_batch(batch)))
+        self.assertEqual(started, [])
+
+    def test_teardown_batch_with_duplicate_jobs_starts_nothing(self) -> None:
+        from fastapi import HTTPException
+
+        started = self._record_started_tasks()
+        for jobs in ([self._teardown("ws-x", "rg-x"), self._teardown(group="RG-X")],
+                     [self._teardown("ws-x", ""), self._teardown("WS-X", "rg-y")]):
+            with self.subTest(jobs=[(j.fabric_workspace_name, j.resource_group_name) for j in jobs]):
+                with self.assertRaises(HTTPException) as raised:
+                    asyncio.run(self.local_server.start_teardown_batch(self.local_server.TeardownBatchRequest(jobs=jobs)))
+                self.assertEqual(raised.exception.status_code, 409)
+                self.assertEqual(started, [])
+                self.assertEqual(self.local_server.deployments, {})
+        # Jobs with only empty names in common are distinct estates.
+        result = asyncio.run(self.local_server.start_teardown_batch(self.local_server.TeardownBatchRequest(
+            jobs=[self._teardown("ws-x", ""), self._teardown("", "rg-y")])))
+        self.assertEqual(len(result["instanceIds"]), 2)
+
+    def _addon_deployment(self, instance_id: str, workspace: str, group: str, status: str = "Completed", **custom) -> dict:
+        record = self._active_record(instance_id, workspace=workspace, group=group, status=status, **custom)
+        record["customStatus"]["deployConfig"] = self._deploy_request(workspace, group).model_dump()
+        return record
+
+    def _start_addons(self, instance_id: str, names: list[str]):
+        async def no_addon_run(*args, **kwargs):
+            return None
+
+        with (
+            patch("activities.addons.preflight", return_value=[]),
+            patch.object(self.local_server, "_run_later_addons", no_addon_run),
+        ):
+            return asyncio.run(self.local_server.start_addons(instance_id, {"addons": names}))
+
+    def test_addon_run_is_refused_while_another_run_targets_the_estate(self) -> None:
+        self._record_started_tasks()
+        deployment = self._addon_deployment("P1-done", "ws-a", "rg-a")
+        self._active_record("teardownFull-running", workspace="", group="RG-A", runType="teardown")
+
+        self._assert_refused(lambda: self._start_addons("P1-done", ["rayfin"]))
+        self.assertEqual(deployment["runtimeStatus"], "Completed")
+
+    def test_addon_guard_excludes_the_deployment_itself(self) -> None:
+        self._record_started_tasks()
+        # A paused Databricks add-on keeps this deployment Running; it must not block its own sibling add-on.
+        deployment = self._addon_deployment("P1-paused", "ws-a", "rg-a", status="Running",
+                                            addons={"databricks": {"status": "paused"}})
+        self.local_server._addon_tasks["P1-paused"] = set()
+        self.addCleanup(self.local_server._addon_tasks.pop, "P1-paused", None)
+
+        result = self._start_addons("P1-paused", ["rayfin"])
+
+        self.assertEqual(result["addons"], ["rayfin"])
+        self.assertEqual(deployment["customStatus"]["addons"]["rayfin"]["status"], "pending")
+        self.local_server._addon_tasks["P1-paused"] = set()
+        deployment["customStatus"]["addons"]["rayfin"]["status"] = "failed"
+        self._active_record("P1-other", workspace="ws-a", group="rg-other")
+        self._assert_refused(lambda: self._start_addons("P1-paused", ["rayfin"]))
+
+
 if __name__ == "__main__":
     unittest.main()

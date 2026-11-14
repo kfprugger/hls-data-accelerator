@@ -206,7 +206,6 @@ def record_stage_sample(
 def get_stage_etas(
     data_dir: Path | None = None,
     shared_data_dir: Path | None = None,
-    min_samples: int = 3,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Aggregate own samples plus peer sandboxes if HLS_SHARED_DATA_DIR is set.

@@ -550,16 +550,12 @@ export function TeardownView() {
                 setLoading(false);
                 navigate(`/teardown/batch/${encodeURIComponent(result.batchId)}`);
             }
-            return;
         }
-        catch {
-            setError("Backend teardown API unavailable. Running mock teardown monitor.");
-            for (const candidate of selected) {
-                startMockTeardown(candidate);
-            }
+        catch (e) {
+            // Show the backend refusal (for example a 409 for an active run on the same estate).
+            setError(e instanceof Error ? e.message : "Unable to start teardown");
+            setLoading(false);
         }
-        setLoading(false);
-        navigate("/teardown/monitor");
     };
     const renderCandidate = (c: TeardownCandidate) => {
         const isSelected = selectedIds.has(c.id);

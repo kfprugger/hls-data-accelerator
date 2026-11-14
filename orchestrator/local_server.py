@@ -1213,9 +1213,40 @@ def _require_teardown_subscription(jobs: list[TeardownRequest]) -> None:
                                  "teardown never targets the Azure CLI default subscription")
 
 
+_ACTIVE_ESTATE_RUN = "Another deployment or teardown is active for this estate"
+
+
+def _estate_key(name: str | None) -> str:
+    return (name or "").strip().casefold()
+
+
+def _require_estate_idle(workspace_name: str | None, resource_group_name: str | None, exclude: dict | None = None) -> None:
+    """Refuse (409) a new run while another local Running/Pending run targets the same estate.
+
+    The estate is the Fabric workspace name or the resource group name; names compare case-insensitively and
+    empty names never match. Imported peer-sandbox history and teardown-batch parent records never block.
+    Callers must not ``await`` between this check and inserting their record into ``deployments``, so the
+    check and the reservation are atomic on the event loop.
+    """
+    workspace, group = _estate_key(workspace_name), _estate_key(resource_group_name)
+    if not (workspace or group):
+        return
+    for other in deployments.values():
+        if other is exclude or other.get("runtimeStatus") not in {"Running", "Pending"}:
+            continue
+        other_cs = other.get("customStatus") or {}
+        if other_cs.get("importedFrom") or other_cs.get("runType") == "teardownBatch":
+            continue
+        if (workspace and _estate_key(other_cs.get("workspaceName")) == workspace) or (
+            group and _estate_key(other_cs.get("resourceGroupName")) == group
+        ):
+            raise HTTPException(409, _ACTIVE_ESTATE_RUN)
+
+
 @app.post("/api/teardown/start")
 async def start_teardown(req: TeardownRequest):
     _require_teardown_subscription([req])
+    _require_estate_idle(req.fabric_workspace_name, req.resource_group_name)
     now_local = datetime.now()
     timestamp = now_local.strftime("%Y%m%d-%H%M%S")
     import random
@@ -1271,6 +1302,16 @@ async def start_teardown(req: TeardownRequest):
 async def start_teardown_batch(req: TeardownBatchRequest):
     batch_id = f"teardownBatch-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
     _require_teardown_subscription(req.jobs)  # reject the whole batch before any job starts
+    workspaces: set[str] = set()
+    groups: set[str] = set()
+    for job in req.jobs:
+        _require_estate_idle(job.fabric_workspace_name, job.resource_group_name)
+        workspace, group = _estate_key(job.fabric_workspace_name), _estate_key(job.resource_group_name)
+        if (workspace and workspace in workspaces) or (group and group in groups):
+            raise HTTPException(409, "Teardown batch jobs must target different workspaces and resource groups")
+        workspaces.add(workspace)
+        groups.add(group)
+    # start_teardown never awaits, so no other request can start a run between these checks and the jobs.
     children = []
     for job in req.jobs:
         result = await start_teardown(job)
@@ -1563,14 +1604,7 @@ async def start_addons(instance_id: str, body: dict):
     config = dict(cs.get("deployConfig") or {})
     if not config.get("expected_subscription_id") or not config.get("expected_tenant_id"):
         raise HTTPException(409, "This legacy deployment has no pinned tenant/subscription configuration")
-    for other in deployments.values():
-        if other is deployment:
-            continue
-        other_cs = other.get("customStatus") or {}
-        if other.get("runtimeStatus") in {"Running", "Pending"} and (
-            other_cs.get("workspaceName") == cs.get("workspaceName") or other_cs.get("resourceGroupName") == cs.get("resourceGroupName")
-        ):
-            raise HTTPException(409, "Another deployment or teardown is active for this estate")
+    _require_estate_idle(cs.get("workspaceName"), cs.get("resourceGroupName"), exclude=deployment)
     config.update({key: value for key, value in body.items() if key in _ADDON_OPTIONS})
     config.update({flag: name in names for name, flag in ADDON_FLAGS.items()})
     # Base-run phase filters do not constrain add-later execution.
@@ -2031,6 +2065,7 @@ def _apply_prior_success_skips(req: DeployRequest):
 @app.post("/api/deploy/start")
 async def start_deploy(req: DeployRequest):
     from activities.addons import preflight as addon_preflight
+    _require_estate_idle(req.fabric_workspace_name, req.resource_group_name)  # fail fast before slow preflight
     checks = await asyncio.to_thread(addon_preflight, req.model_dump())
     failures = [c["message"] for c in checks if c["status"] == "fail"]
     if failures:
@@ -2140,6 +2175,8 @@ async def start_deploy(req: DeployRequest):
         },
         "output": None,
     }
+    # Re-check after the last await: no await follows until the record is inserted.
+    _require_estate_idle(req.fabric_workspace_name, req.resource_group_name)
     deployments[instance_id] = deployment
     save_state()
     record_deployment_form_history(deployment)
