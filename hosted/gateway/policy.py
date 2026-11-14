@@ -147,7 +147,7 @@ def proxy_headers(headers: list[tuple[bytes, bytes]], user: User, gateway_key: s
 
 def reaper_decision(*, now: datetime, last_seen: datetime, idle_minutes: int,
                     activity: dict | None, unreachable_since: datetime | None) -> tuple[bool, str]:
-    """Only stale traffic AND stale work permit eviction; unknown work fails closed."""
+    """Only stale traffic and stale work permit eviction. Unknown activity retains the sandbox until unreachable longer than idle_minutes."""
     cutoff = now - timedelta(minutes=idle_minutes)
     if last_seen >= cutoff:
         return False, "recent gateway activity"
