@@ -128,20 +128,7 @@ class TestClinicalAlertCooldown(unittest.TestCase):
     def _run_pipeline(self, telemetry_df=None, devices_df=None):
         t_df = telemetry_df if telemetry_df is not None else self.telemetry_df
         d_df = devices_df if devices_df is not None else self.devices_df
-
-        if hasattr(self.silver_realtime, "compute_clinical_alert_candidates"):
-            return self.silver_realtime.compute_clinical_alert_candidates(t_df, d_df)
-
-        # Pre-fix 4d949db fallback to run existing clinical_alert_candidates logic
-        def mock_table(reader_self, name):
-            if "telemetry" in name:
-                return t_df
-            elif "device_association" in name:
-                return self.assoc_raw_df
-            raise ValueError(f"Unexpected table: {name}")
-
-        with patch.object(DataFrameReader, "table", mock_table):
-            return self.silver_realtime.clinical_alert_candidates()
+        return self.silver_realtime.compute_clinical_alert_candidates(t_df, d_df)
 
     def test_missing_hls_catalog_fails_loudly(self):
         """Test that importing silver_realtime fails loudly if hls.catalog is not configured."""
