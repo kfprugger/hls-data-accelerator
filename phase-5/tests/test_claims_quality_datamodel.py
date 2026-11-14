@@ -1,7 +1,9 @@
 """Tests for Phase 5 Population Health & Quality data model, dimensions, and relationships."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
 import sys
 import unittest
@@ -157,7 +159,21 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
         self.assertIn("dim_patient", self.mcq.EXPECTED_TABLE_SCHEMAS)
 
 
-    def _build_pipeline_mocks(self, saved_tables):
+    def _build_pipeline_mocks(self, saved_tables, missing_tables=(), failing_writes=()):
+        """Mock Spark/Fabric for run_pipeline.
+
+        Gold and Silver reads go through the DataFrameReader.table patch that
+        run_pipeline installs, so every read ends in the OneLake ``load`` path.
+        ``missing_tables`` holds bare table names whose path does not exist (the load
+        raises PATH_NOT_FOUND) until a write creates them. ``failing_writes`` holds
+        bare table names whose save raises.
+        """
+        missing_tables = set(missing_tables)
+
+        class FakePathNotFound(Exception):
+            def getErrorClass(self):
+                return "PATH_NOT_FOUND"
+
         class ColumnMock:
             def __getattr__(self, name): return lambda *a, **k: ColumnMock()
             def __ge__(self, o): return ColumnMock()
@@ -205,11 +221,15 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
                 self._options[k] = v
                 return self
             def saveAsTable(self, table_name):
+                bare_name = table_name.split(".")[-1]
+                if bare_name in failing_writes:
+                    raise RuntimeError(f"Simulated Delta commit failure for {table_name}")
                 saved_tables[table_name] = {
                     "mode": self._mode,
                     "options": dict(self._options),
                     "rows": getattr(self.parent_df, "rows", None)
                 }
+                missing_tables.discard(bare_name)
 
         class DFMock:
             columns = ["patient_id", "patient_ref", "claim_id", "icd_code"]
@@ -245,9 +265,19 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
 
         mock_spark = MagicMock()
         pyspark_sql = MagicMock()
+        readwriter = MagicMock()
         pyspark_sql.SparkSession.builder.getOrCreate.return_value = mock_spark
-        mock_spark.read.format.return_value.load.side_effect = lambda *a, **k: DFMock()
-        mock_spark.read.format.return_value.table.side_effect = lambda *a, **k: DFMock()
+
+        def load(path, *a, **k):
+            if path.rstrip("/").split("/")[-1] in missing_tables:
+                raise FakePathNotFound(f"[PATH_NOT_FOUND] Path does not exist: {path}.")
+            return DFMock()
+
+        mock_spark.read.format.return_value.load.side_effect = load
+        # Route spark.read.format("delta").table(...) through run_pipeline's own patch.
+        mock_spark.read.format.return_value.table.side_effect = (
+            lambda name: readwriter.DataFrameReader.table(None, name)
+        )
         mock_spark.createDataFrame.side_effect = lambda rows, schema=None: DFMock(rows)
 
         mock_notebookutils = MagicMock()
@@ -294,7 +324,7 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
             "pyspark": MagicMock(),
             "pyspark.sql": pyspark_sql,
             "pyspark.sql.types": MagicMock(),
-            "pyspark.sql.readwriter": MagicMock(),
+            "pyspark.sql.readwriter": readwriter,
             "pyspark.sql.functions": SparkFunctions(),
             "sklearn": MagicMock(),
             "sklearn.linear_model": MagicMock(),
@@ -335,6 +365,81 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx:
                     mod.run_pipeline()
                 self.assertIn("dim_patient is empty despite non-empty patient-level fact tables", str(ctx.exception))
+
+    def _run_pipeline(self, saved_tables, missing_tables=(), failing_writes=(), unwritten_tables=()):
+        """Run run_pipeline on the mocks; ``unwritten_tables`` are tables no step writes this run."""
+        modules_patch, mock_resp = self._build_pipeline_mocks(saved_tables, missing_tables, failing_writes)
+        output = io.StringIO()
+        with patch.dict(sys.modules, modules_patch), patch("requests.get", return_value=mock_resp), \
+                contextlib.redirect_stdout(output):
+            mod = _load_materialize_module()
+            mod.F = modules_patch["pyspark.sql.functions"]
+            real_overwrite = mod.overwrite_gold_table
+
+            def overwrite_unless_unwritten(df, gold_lakehouse, table_name):
+                if table_name not in unwritten_tables:
+                    real_overwrite(df, gold_lakehouse, table_name)
+
+            with patch.object(mod, "overwrite_gold_table", side_effect=overwrite_unless_unwritten):
+                try:
+                    mod.run_pipeline()
+                except Exception as error:
+                    return error, output.getvalue()
+        return None, output.getvalue()
+
+    def test_run_pipeline_creates_absent_optional_table_and_fails_absent_required_table(self):
+        """Summary: absent optional table -> empty placeholder (mode error); absent required table -> failure, no write."""
+        saved_tables = {}
+        absent = {"readmission_model_performance", "agg_cost_by_category"}
+        error, output = self._run_pipeline(saved_tables, missing_tables=absent, unwritten_tables=absent)
+
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("materialization incomplete", str(error))
+        placeholder = saved_tables.get("healthcare1_reporting_gold.readmission_model_performance")
+        self.assertIsNotNone(placeholder, "absent optional table was not created as a placeholder")
+        self.assertEqual(placeholder["mode"], "error")
+        self.assertEqual(placeholder["rows"], [])
+        self.assertNotIn("healthcare1_reporting_gold.agg_cost_by_category", saved_tables)
+        self.assertIn("Required gold table 'agg_cost_by_category' is missing", output)
+        # Validation failed, so the post-validation projection was not written.
+        self.assertNotIn("healthcare1_reporting_gold.FactDiagnosisOntology", saved_tables)
+
+    def test_run_pipeline_fails_and_names_table_when_present_source_write_fails(self):
+        """A failed write of a step whose sources are present fails the run and names the table."""
+        saved_tables = {}
+        error, _ = self._run_pipeline(saved_tables, failing_writes={"agg_medication_adherence"})
+
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("Step 6: Medication Adherence", str(error))
+        self.assertIn("agg_medication_adherence", str(error))
+        self.assertNotIn("healthcare1_reporting_gold.agg_medication_adherence", saved_tables)
+        # The run stopped at Step 6: later steps and dim_patient were not written.
+        self.assertNotIn("healthcare1_reporting_gold.star_rating_detail", saved_tables)
+        self.assertNotIn("healthcare1_reporting_gold.dim_patient", saved_tables)
+
+    def test_run_pipeline_fails_when_required_step_source_is_missing(self):
+        """A missing Silver source for a step with required outputs fails the run and names the step."""
+        saved_tables = {}
+        error, _ = self._run_pipeline(saved_tables, missing_tables={"ExplanationOfBenefit"})
+
+        self.assertIsInstance(error, RuntimeError)
+        self.assertIn("Step 3: fact_claim", str(error))
+        self.assertIn("ExplanationOfBenefit", str(error))
+        self.assertNotIn("healthcare1_reporting_gold.fact_claim", saved_tables)
+
+    def test_run_pipeline_star_rating_runs_when_optional_adherence_table_is_absent(self):
+        """Step 8 uses an empty adherence placeholder when Step 6 produced no table; the run completes."""
+        saved_tables = {}
+        error, _ = self._run_pipeline(
+            saved_tables,
+            missing_tables={"agg_medication_adherence"},
+            unwritten_tables={"agg_medication_adherence"},
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual(saved_tables["healthcare1_reporting_gold.agg_medication_adherence"]["mode"], "error")
+        self.assertEqual(saved_tables["healthcare1_reporting_gold.star_rating_detail"]["mode"], "overwrite")
+        self.assertIn("healthcare1_reporting_gold.dim_patient", saved_tables)
 
 if __name__ == "__main__":
     unittest.main()

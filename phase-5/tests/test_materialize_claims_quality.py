@@ -496,5 +496,90 @@ class CountOrCreateGoldTableTests(unittest.TestCase):
             "gold.agg_medication_adherence"
         )
 
+    def test_placeholder_create_failure_names_create_and_table(self) -> None:
+        """Only an attempted create is reported as a create failure, naming the table."""
+        mock_spark = MagicMock()
+
+        class FakePathNotFoundException(Exception):
+            def getErrorClass(self):
+                return "PATH_NOT_FOUND"
+
+        mock_spark.read.format.return_value.table.side_effect = FakePathNotFoundException(
+            "[PATH_NOT_FOUND] abfss://.../agg_condition_pmpm"
+        )
+        mock_spark.createDataFrame.return_value.write.format.return_value.mode.return_value.saveAsTable.side_effect = (
+            RuntimeError("[DELTA_TABLE_ALREADY_EXISTS] concurrent writer")
+        )
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.count_or_create_gold_table(mock_spark, "gold", "agg_condition_pmpm")
+
+        self.assertIn(
+            "Failed to create empty placeholder for optional gold table 'agg_condition_pmpm'", str(ctx.exception)
+        )
+        self.assertIn("DELTA_TABLE_ALREADY_EXISTS", str(ctx.exception))
+
+
+class FakeMissing(Exception):
+    def getErrorClass(self):
+        return "PATH_NOT_FOUND"
+
+
+class GoldStepErrorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_materialize_module()
+        self.addCleanup(sys.modules.pop, "materialize_claims_quality_under_test", None)
+
+    def test_read_step_source_missing_table_is_typed(self) -> None:
+        def read(_):
+            raise FakeMissing("[PATH_NOT_FOUND] silver/MedicationRequest")
+
+        with self.assertRaises(self.mod.MissingSourceTableError) as ctx:
+            self.mod.read_step_source(read, "silver.MedicationRequest")
+        self.assertEqual(ctx.exception.table_ident, "silver.MedicationRequest")
+
+    def test_read_step_source_other_failure_is_not_missing(self) -> None:
+        def read(_):
+            raise RuntimeError("AccessDenied")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.read_step_source(read, "silver.Coverage")
+        self.assertNotIsInstance(ctx.exception, self.mod.MissingSourceTableError)
+        self.assertIn("Failed to read source table 'silver.Coverage'", str(ctx.exception))
+
+    def test_missing_source_for_optional_step_is_skipped_and_named(self) -> None:
+        error = self.mod.MissingSourceTableError("silver.MedicationRequest", FakeMissing("gone"))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.mod.handle_gold_step_error("Step 6: Medication Adherence", ["agg_medication_adherence"], error)
+        self.assertIn("Step 6: Medication Adherence skipped", output.getvalue())
+        self.assertIn("agg_medication_adherence", output.getvalue())
+
+    def test_missing_source_for_step_with_required_output_fails(self) -> None:
+        error = self.mod.MissingSourceTableError("silver.Condition", FakeMissing("gone"))
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.handle_gold_step_error("Step 9: HCC", ["dim_hcc", "fact_patient_hcc"], error)
+        self.assertIn("required Gold tables not refreshed: dim_hcc", str(ctx.exception))
+        self.assertNotIn("fact_patient_hcc", str(ctx.exception).split("not refreshed:")[1])
+
+    def test_write_failure_for_optional_step_fails_and_names_tables(self) -> None:
+        """With the source present, a failed write of an optional table still fails the run."""
+        error = RuntimeError("Failed to write gold table 'agg_medication_adherence': DELTA_FAILED_TO_MERGE_FIELDS")
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.handle_gold_step_error("Step 6: Medication Adherence", ["agg_medication_adherence"], error)
+        self.assertIn("Step 6: Medication Adherence failed", str(ctx.exception))
+        self.assertIn("agg_medication_adherence", str(ctx.exception))
+        self.assertIs(ctx.exception.__cause__, error)
+
+    def test_overwrite_failure_names_table(self) -> None:
+        df = MagicMock()
+        df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.side_effect = (
+            RuntimeError("commit conflict")
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.overwrite_gold_table(df, "gold", "care_gaps")
+        self.assertIn("Failed to write gold table 'care_gaps': commit conflict", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
