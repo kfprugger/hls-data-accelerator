@@ -1,6 +1,7 @@
 """Gateway-only sandbox access and ephemeral, in-container Azure device sign-in."""
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -87,11 +88,104 @@ def _saved_target() -> dict | None:
 
 
 _SEAL_FILENAME = ".encrypted-azure-auth.bin"
+# Seal writers, restorers and cross-sandbox sweepers serialize on an O_EXCL lock file beside the seal.
+# Azure Files is mounted with ``nobrl``, so fcntl/flock locks are not shared between sandboxes; exclusive
+# create is atomic on SMB and on local filesystems. Critical sections are a few KB of I/O, so a lock older
+# than the stale limit belongs to a crashed holder and is broken.
+_SEAL_LOCK_STALE_SECONDS = 60.0
+_SEAL_LOCK_TIMEOUT_SECONDS = 10.0
+_SWEEP_LOCK_TIMEOUT_SECONDS = 2.0
 
 
 def _seal_path(data_dir: Path | None = None) -> Path | None:
     root = data_dir or (Path(os.environ["HLS_DATA_DIR"]) if os.environ.get("HLS_DATA_DIR") else None)
     return (root / _SEAL_FILENAME) if root else None
+
+
+@contextlib.contextmanager
+def _seal_lock(seal_file: Path, timeout: float = _SEAL_LOCK_TIMEOUT_SECONDS):
+    """Hold the per-directory seal lock. Raises TimeoutError (an OSError) when it cannot be acquired.
+
+    Not re-entrant: callers take it once and do all seal-file reads, replaces and unlinks inside.
+    """
+    lock = seal_file.with_name(seal_file.name + ".lock")
+    token = uuid.uuid4().hex.encode()
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except (FileExistsError, PermissionError):
+            # PermissionError covers SMB delete-pending locks; a truly unwritable directory times out.
+            try:
+                if time.time() - lock.stat().st_mtime > _SEAL_LOCK_STALE_SECONDS:
+                    _log.warning("Breaking stale Azure auth seal lock at %s", lock)
+                    lock.unlink(missing_ok=True)
+                    continue
+            except FileNotFoundError:
+                pass  # Released between attempts, or creation is denied outright; retry only until the deadline.
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Azure auth seal lock busy at {lock}")
+            time.sleep(0.05)
+            continue
+        try:
+            os.write(fd, token)
+        finally:
+            os.close(fd)
+        break
+    try:
+        yield
+    finally:
+        try:
+            # Only release our own lock; a holder that outlived the stale limit must not drop a successor's.
+            if lock.read_bytes() == token:
+                lock.unlink(missing_ok=True)
+        except OSError as exc:
+            _log.warning("Failed to release Azure auth seal lock at %s: %s", lock, exc)
+
+
+def _valid_auth_payload(prof, msal) -> bool:
+    """Return True when the profile and MSAL cache can actually restore an Azure CLI sign-in.
+
+    Requires the Azure CLI shapes: ``azureProfile.json`` with a ``subscriptions`` list and an MSAL cache
+    whose ``RefreshToken`` section is non-empty and holds only entries with a non-empty ``secret``.
+    """
+    if not isinstance(prof, dict) or not isinstance(prof.get("subscriptions"), list):
+        return False
+    if not all(isinstance(sub, dict) for sub in prof["subscriptions"]):
+        return False
+    if not isinstance(msal, dict) or not all(isinstance(msal.get(k, {}), dict) for k in ("Account", "AppMetadata")):
+        return False
+    tokens = msal.get("RefreshToken")
+    return isinstance(tokens, dict) and bool(tokens) and all(
+        isinstance(entry, dict) and isinstance(entry.get("secret"), str) and entry["secret"].strip()
+        for entry in tokens.values()
+    )
+
+
+def _stage_private(path: Path, data: bytes) -> Path:
+    """Write ``data`` to an owner-only temporary sibling of ``path``; the caller os.replace()s it."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def _replace_private(files: dict[Path, bytes]) -> None:
+    """Stage every file first, then replace, so a failed write never leaves a half-updated set."""
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for path, data in files.items():
+            staged.append((_stage_private(path, data), path))
+        for tmp, path in staged:
+            os.replace(tmp, path)
+    finally:
+        for tmp, _ in staged:
+            tmp.unlink(missing_ok=True)
 
 
 def _hkdf(material: bytes, salt: bytes, info: bytes) -> bytes:
@@ -117,7 +211,10 @@ def _derive_seal_keys() -> list[bytes]:
 
 
 def seal_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None = None) -> bool:
-    """Encrypt and persist the Azure CLI MSAL refresh token cache and profile to HLS_DATA_DIR."""
+    """Encrypt and persist the Azure CLI MSAL refresh token cache and profile to HLS_DATA_DIR.
+
+    Incomplete CLI state (no usable refresh token, malformed profile) never replaces an existing seal.
+    """
     keys = _derive_seal_keys()
     seal_file = _seal_path(data_dir)
     if not keys or not seal_file:
@@ -131,11 +228,14 @@ def seal_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None = N
     try:
         prof = json.loads(prof_path.read_bytes().decode("utf-8-sig"))
         msal = json.loads(msal_path.read_bytes().decode("utf-8-sig"))
+        if not _valid_auth_payload(prof, msal):
+            _log.warning("Not sealing Azure CLI credentials from %s: profile or refresh-token cache is incomplete", cfg_dir)
+            return False
         # Strip short-lived access/ID tokens so only refresh tokens and account metadata are sealed
         msal_compact = {
             "AccessToken": {},
             "IdToken": {},
-            "RefreshToken": msal.get("RefreshToken", {}),
+            "RefreshToken": msal["RefreshToken"],
             "Account": msal.get("Account", {}),
             "AppMetadata": msal.get("AppMetadata", {}),
         }
@@ -148,24 +248,29 @@ def seal_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None = N
         azps_path = cfg_dir / "azps-context.json"
         if azps_path.is_file():
             try:
-                payload_obj["azpsContext"] = json.loads(azps_path.read_bytes().decode("utf-8-sig"))
+                azps = json.loads(azps_path.read_bytes().decode("utf-8-sig"))
+                if isinstance(azps, dict):
+                    payload_obj["azpsContext"] = azps
             except Exception:
                 pass
         plaintext = zlib.compress(json.dumps(payload_obj, sort_keys=True).encode("utf-8"))
         nonce = os.urandom(12)
         ciphertext = AESGCM(key).encrypt(nonce, plaintext, b"hls-azure-auth-v2")
         seal_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp_file = seal_file.with_suffix(".bin.tmp")
-        tmp_file.write_bytes(b"HLS2" + nonce + ciphertext)
-        tmp_file.chmod(0o600)
-        os.replace(tmp_file, seal_file)
+        with _seal_lock(seal_file):
+            _replace_private({seal_file: b"HLS2" + nonce + ciphertext})
         return True
-    except Exception:
+    except Exception as exc:
+        _log.warning("Failed to seal Azure CLI credentials to %s: %s", seal_file, type(exc).__name__)
         return False
 
 
 def restore_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None = None) -> bool:
-    """Restore encrypted Azure CLI MSAL refresh token cache from HLS_DATA_DIR into ephemeral HOME."""
+    """Restore encrypted Azure CLI MSAL refresh token cache from HLS_DATA_DIR into ephemeral HOME.
+
+    Verified-bad seals (wrong envelope, foreign key, incomplete payload) are deleted under the seal lock.
+    Read or lock failures preserve the seal. Active CLI files are only replaced by a complete payload.
+    """
     seal_file = _seal_path(data_dir)
     if not seal_file or not seal_file.is_file():
         return False
@@ -179,7 +284,8 @@ def restore_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None 
         return True
 
     def _delete_and_fail(reason: str) -> bool:
-        _log.warning("Removing invalid or unreadable Azure auth seal at %s: %s", seal_file, reason)
+        # Caller holds the seal lock, so no writer can have replaced the seal that was just verified bad.
+        _log.warning("Removing invalid Azure auth seal at %s: %s", seal_file, reason)
         try:
             seal_file.unlink(missing_ok=True)
         except Exception as exc:
@@ -187,65 +293,104 @@ def restore_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None 
         return False
 
     try:
-        blob = seal_file.read_bytes()
-    except Exception as exc:
-        return _delete_and_fail(f"read failure: {exc}")
+        with _seal_lock(seal_file):
+            try:
+                blob = seal_file.read_bytes()
+            except FileNotFoundError:
+                return False
+            except Exception as exc:
+                _log.warning("Failed to read Azure auth seal at %s: %s", seal_file, exc)
+                return False
 
-    if len(blob) < 32 or blob[:4] != b"HLS2":
-        return _delete_and_fail("unsupported seal version or corrupt envelope")
+            if len(blob) < 32 or blob[:4] != b"HLS2":
+                return _delete_and_fail("unsupported seal version or corrupt envelope")
 
-    nonce, ciphertext = blob[4:16], blob[16:]
-    plaintext = None
-    for key in keys:
-        try:
-            plaintext = zlib.decompress(AESGCM(key).decrypt(nonce, ciphertext, b"hls-azure-auth-v2"))
-            break
-        except Exception:
-            continue
-    if plaintext is None:
-        return _delete_and_fail("decryption failed under available keys")
+            nonce, ciphertext = blob[4:16], blob[16:]
+            plaintext = None
+            for key in keys:
+                try:
+                    plaintext = zlib.decompress(AESGCM(key).decrypt(nonce, ciphertext, b"hls-azure-auth-v2"))
+                    break
+                except Exception:
+                    continue
+            if plaintext is None:
+                return _delete_and_fail("decryption failed under available keys")
 
-    try:
-        payload_obj = json.loads(plaintext.decode("utf-8"))
-    except Exception as exc:
-        return _delete_and_fail(f"payload JSON decode failed: {exc}")
+            try:
+                payload_obj = json.loads(plaintext.decode("utf-8"))
+            except Exception as exc:
+                return _delete_and_fail(f"payload JSON decode failed: {type(exc).__name__}")
 
-    if not isinstance(payload_obj, dict) or payload_obj.get("version") != 2:
-        return _delete_and_fail(f"unsupported payload version ({payload_obj.get('version') if isinstance(payload_obj, dict) else 'non-dict'})")
+            if not isinstance(payload_obj, dict) or payload_obj.get("version") != 2:
+                return _delete_and_fail(f"unsupported payload version ({payload_obj.get('version') if isinstance(payload_obj, dict) else 'non-dict'})")
 
-    prof = payload_obj.get("azureProfile")
-    msal = payload_obj.get("msalTokenCache")
-    if not isinstance(prof, dict) or not isinstance(msal, dict):
-        return _delete_and_fail("payload missing required profile or token cache dictionary")
+            prof = payload_obj.get("azureProfile")
+            msal = payload_obj.get("msalTokenCache")
+            if not _valid_auth_payload(prof, msal):
+                return _delete_and_fail("payload profile or refresh-token cache is incomplete")
 
-    try:
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-        prof_file = cfg_dir / "azureProfile.json"
-        msal_file = cfg_dir / "msal_token_cache.json"
-        prof_file.write_text(json.dumps(prof), encoding="utf-8")
-        msal_file.write_text(json.dumps(msal), encoding="utf-8")
-        prof_file.chmod(0o600)
-        msal_file.chmod(0o600)
-        azps = payload_obj.get("azpsContext")
-        if isinstance(azps, dict):
-            azps_file = cfg_dir / "azps-context.json"
-            azps_file.write_text(json.dumps(azps), encoding="utf-8")
-            azps_file.chmod(0o600)
-        return True
-    except Exception as exc:
-        _log.warning("Failed to write restored credentials to %s: %s", cfg_dir, exc)
+            files = {
+                cfg_dir / "azureProfile.json": json.dumps(prof).encode("utf-8"),
+                cfg_dir / "msal_token_cache.json": json.dumps(msal).encode("utf-8"),
+            }
+            azps = payload_obj.get("azpsContext")
+            if isinstance(azps, dict):
+                files[cfg_dir / "azps-context.json"] = json.dumps(azps).encode("utf-8")
+            try:
+                cfg_dir.mkdir(parents=True, exist_ok=True)
+                _replace_private(files)
+            except Exception as exc:
+                _log.warning("Failed to write restored credentials to %s: %s", cfg_dir, exc)
+                return False
+            return True
+    except OSError as exc:
+        _log.warning("Azure auth seal at %s left in place; lock unavailable: %s", seal_file, exc)
         return False
 
 def clear_azure_auth_seal(data_dir: Path | None = None) -> None:
     seal_file = _seal_path(data_dir)
-    if seal_file:
+    if not seal_file:
+        return
+    try:
+        with _seal_lock(seal_file):
+            seal_file.unlink(missing_ok=True)
+            return
+    except FileNotFoundError:
+        pass  # data directory itself is gone: nothing to clear
+    except OSError as exc:
+        # Sign-out must still remove the user's own seal even when the lock is wedged.
+        _log.warning("Clearing Azure auth seal at %s without its lock: %s", seal_file, exc)
+    seal_file.unlink(missing_ok=True)
+
+def _sweep_seal_locked(seal_file: Path) -> str:
+    """Classify and maybe delete one seal; caller holds its lock. Returns the stats key to count."""
+    try:
+        with seal_file.open("rb") as f:
+            header = f.read(4)
+    except Exception as read_exc:
+        _log.warning("Cannot read seal header at %s: %s", seal_file, read_exc)
+        return "errors"
+    if len(header) < 4:
+        _log.warning("Incomplete seal header at %s: read %d bytes, expected 4", seal_file, len(header))
+        return "errors"
+    if header == b"HLS2":
+        return "kept"
+    try:
         seal_file.unlink(missing_ok=True)
+    except Exception as del_exc:
+        _log.warning("Failed to delete legacy Azure auth seal at %s: %s", seal_file, del_exc)
+        return "errors"
+    _log.info("Deleted legacy Azure auth seal at %s (header=%r)", seal_file, header)
+    return "deleted"
+
 
 def sweep_legacy_azure_auth_seals(shared_root: Path | None = None) -> dict[str, int]:
-    """Startup sweep: delete legacy (version != 2 or unreadable) seals across all sandbox directories.
+    """Startup sweep: delete legacy (version != 2) seals across all sandbox directories.
 
     Scans only one level deep (<root>/*/<seal file name>). Never recurse further.
     Never reads contents beyond the 4-byte version header.
+    Header check and unlink happen under the peer's seal lock so a concurrent re-seal is never deleted;
+    a busy lock or unreadable header leaves the seal in place.
     Never raises out of startup.
     """
     stats = {"scanned": 0, "kept": 0, "deleted": 0, "errors": 0}
@@ -262,22 +407,12 @@ def sweep_legacy_azure_auth_seals(shared_root: Path | None = None) -> dict[str, 
                     continue
                 stats["scanned"] += 1
                 try:
-                    with seal_file.open("rb") as f:
-                        header = f.read(4)
-                except Exception as read_exc:
-                    _log.warning("Cannot read seal header at %s: %s", seal_file, read_exc)
-                    header = b""
-
-                if header == b"HLS2":
-                    stats["kept"] += 1
-                else:
-                    try:
-                        seal_file.unlink(missing_ok=True)
-                        stats["deleted"] += 1
-                        _log.info("Deleted legacy or unreadable Azure auth seal at %s (header=%r)", seal_file, header)
-                    except Exception as del_exc:
-                        stats["errors"] += 1
-                        _log.warning("Failed to delete legacy Azure auth seal at %s: %s", seal_file, del_exc)
+                    with _seal_lock(seal_file, _SWEEP_LOCK_TIMEOUT_SECONDS):
+                        outcome = _sweep_seal_locked(seal_file)
+                except OSError as lock_exc:
+                    _log.warning("Skipping seal at %s; lock unavailable: %s", seal_file, lock_exc)
+                    outcome = "errors"
+                stats[outcome] += 1
             except Exception as child_exc:
                 stats["errors"] += 1
                 _log.warning("Error inspecting sandbox directory %s: %s", child, child_exc)

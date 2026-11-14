@@ -494,6 +494,299 @@ class PersistentDatabaseTests(unittest.TestCase):
                     self.assertFalse((peer_legacy / ".encrypted-azure-auth.bin").exists())
                     self.assertFalse((peer_corrupt / ".encrypted-azure-auth.bin").exists())
                     self.assertTrue((peer_v2 / ".encrypted-azure-auth.bin").exists())
+
+    def test_seal_read_failure_preserves_cache_and_protects_peers(self):
+        with tempfile.TemporaryDirectory() as data_dir_str, tempfile.TemporaryDirectory() as cli_dir_str:
+            data_dir = Path(data_dir_str)
+            cli_dir = Path(cli_dir_str)
+            tid = "33333333-3333-4333-8333-333333333333"
+            oid = "55555555-5555-4555-8555-555555555555"
+            env = {
+                "HLS_DATA_DIR": data_dir_str,
+                "AZURE_CONFIG_DIR": cli_dir_str,
+                "HLS_GATEWAY_KEY": "gateway-secret-key-for-user",
+                "HLS_SANDBOX_USER_TID": tid,
+                "HLS_SANDBOX_USER_OID": oid,
+            }
+            with patch.dict(os.environ, env):
+                (cli_dir / "azureProfile.json").write_text(json.dumps({
+                    "subscriptions": [{"id": "11111111-2222-3333-4444-555555555555", "tenantId": tid, "isDefault": True}]
+                }))
+                (cli_dir / "msal_token_cache.json").write_text(json.dumps({
+                    "AccessToken": {},
+                    "IdToken": {},
+                    "RefreshToken": {"rt-1": {"secret": "v2-refresh-secret"}},
+                    "Account": {"acct-1": {"username": "user@example.com"}},
+                    "AppMetadata": {},
+                }))
+                self.assertTrue(hosted.seal_azure_auth_cache())
+                seal_file = data_dir / ".encrypted-azure-auth.bin"
+                self.assertTrue(seal_file.is_file())
+                original_seal_bytes = seal_file.read_bytes()
+
+                # 1. Own read failure: restore_azure_auth_cache must warn and return False,
+                # leaving the seal file intact and CLI credentials unrestored.
+                for f in cli_dir.iterdir():
+                    f.unlink()
+                self.assertFalse((cli_dir / "msal_token_cache.json").exists())
+
+                real_read_bytes = Path.read_bytes
+                def mock_read_bytes(path_obj, *args, **kwargs):
+                    if path_obj.resolve() == seal_file.resolve():
+                        raise OSError("SMB transient read failure")
+                    return real_read_bytes(path_obj, *args, **kwargs)
+
+                with patch.object(Path, "read_bytes", mock_read_bytes):
+                    self.assertFalse(hosted.restore_azure_auth_cache())
+
+                # Seal survived unchanged
+                self.assertTrue(seal_file.exists())
+                self.assertEqual(seal_file.read_bytes(), original_seal_bytes)
+                # CLI credentials not restored
+                self.assertFalse((cli_dir / "msal_token_cache.json").exists())
+                self.assertFalse((cli_dir / "azureProfile.json").exists())
+
+                # After transient read error clears, restore succeeds and restores credentials
+                self.assertTrue(hosted.restore_azure_auth_cache())
+                self.assertTrue((cli_dir / "msal_token_cache.json").exists())
+                restored = json.loads((cli_dir / "msal_token_cache.json").read_text())
+                self.assertEqual(restored["RefreshToken"]["rt-1"]["secret"], "v2-refresh-secret")
+
+                # 2. Peer read failures and sweep behavior
+                with tempfile.TemporaryDirectory() as shared_root_str:
+                    shared_root = Path(shared_root_str)
+
+                    # Peer with valid HLS2 seal that hits a transient read failure
+                    peer_transient = shared_root / "peer_transient"
+                    peer_transient.mkdir()
+                    seal_transient = peer_transient / ".encrypted-azure-auth.bin"
+                    seal_transient.write_bytes(original_seal_bytes)
+
+                    # Peer with verified legacy header (HLS1)
+                    peer_legacy = shared_root / "peer_legacy"
+                    peer_legacy.mkdir()
+                    seal_legacy = peer_legacy / ".encrypted-azure-auth.bin"
+                    seal_legacy.write_bytes(b"HLS1" + os.urandom(28))
+
+                    # Peer with verified corrupt 4-byte header
+                    peer_corrupt = shared_root / "peer_corrupt"
+                    peer_corrupt.mkdir()
+                    seal_corrupt = peer_corrupt / ".encrypted-azure-auth.bin"
+                    seal_corrupt.write_bytes(b"BAD0" + os.urandom(28))
+
+                    # Peer with incomplete header (< 4 bytes)
+                    peer_truncated = shared_root / "peer_truncated"
+                    peer_truncated.mkdir()
+                    seal_truncated = peer_truncated / ".encrypted-azure-auth.bin"
+                    seal_truncated.write_bytes(b"HL")
+
+                    # Open-failure case: the file exists when scanned, but opening it under the lock fails
+                    # (peer logged out and re-sealed outside this sweep). An open failure is not proof of a
+                    # legacy header, so the current seal must survive.
+                    peer_recreated = shared_root / "peer_recreated"
+                    peer_recreated.mkdir()
+                    seal_recreated = peer_recreated / ".encrypted-azure-auth.bin"
+                    seal_recreated.write_bytes(original_seal_bytes)
+
+                    real_open = Path.open
+                    def mock_open(path_obj, *args, **kwargs):
+                        resolved = path_obj.resolve()
+                        if resolved == seal_transient.resolve():
+                            raise OSError("SMB transient read failure")
+                        if resolved == seal_recreated.resolve():
+                            # Recreate the file with valid HLS2 seal using real_open
+                            with real_open(seal_recreated, "wb") as f:
+                                f.write(original_seal_bytes)
+                            raise FileNotFoundError("Simulated concurrent peer logout")
+                        return real_open(path_obj, *args, **kwargs)
+
+                    with patch.object(Path, "open", mock_open):
+                        stats = hosted.sweep_legacy_azure_auth_seals(shared_root)
+
+                    self.assertEqual(stats["scanned"], 5)
+                    self.assertEqual(stats["kept"], 0)
+                    self.assertEqual(stats["deleted"], 2)
+                    self.assertEqual(stats["errors"], 3)
+
+                    # Peer seals with read errors survived intact
+                    self.assertTrue(seal_transient.exists())
+                    self.assertEqual(seal_transient.read_bytes(), original_seal_bytes)
+
+                    # Recreated peer replacement seal was not deleted
+                    self.assertTrue(seal_recreated.exists())
+                    self.assertEqual(seal_recreated.read_bytes(), original_seal_bytes)
+
+                    # Truncated seal was not deleted without complete 4-byte header
+                    self.assertTrue(seal_truncated.exists())
+                    self.assertEqual(seal_truncated.read_bytes(), b"HL")
+
+                    # Verified legacy headers were deleted
+                    self.assertFalse(seal_legacy.exists())
+                    self.assertFalse(seal_corrupt.exists())
+
+    def _seal_env(self, data_dir: Path, cli_dir: Path) -> dict:
+        return {
+            "HLS_DATA_DIR": str(data_dir),
+            "AZURE_CONFIG_DIR": str(cli_dir),
+            "HLS_GATEWAY_KEY": "gateway-secret-key-for-user",
+            "HLS_SANDBOX_USER_TID": "33333333-3333-4333-8333-333333333333",
+            "HLS_SANDBOX_USER_OID": "55555555-5555-4555-8555-555555555555",
+        }
+
+    @staticmethod
+    def _write_cli(cli_dir: Path, refresh_tokens: dict, profile=None) -> None:
+        cli_dir.mkdir(parents=True, exist_ok=True)
+        (cli_dir / "azureProfile.json").write_text(json.dumps(profile if profile is not None else {
+            "subscriptions": [{"id": "11111111-2222-3333-4444-555555555555", "tenantId": "33333333-3333-4333-8333-333333333333", "isDefault": True}]
+        }))
+        (cli_dir / "msal_token_cache.json").write_text(json.dumps({
+            "AccessToken": {}, "IdToken": {}, "RefreshToken": refresh_tokens,
+            "Account": {"acct-1": {"username": "user@example.com"}}, "AppMetadata": {},
+        }))
+
+    def test_incomplete_credentials_never_replace_seal_or_active_cache(self):
+        import zlib
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        with tempfile.TemporaryDirectory() as root_str:
+            root = Path(root_str)
+            data_dir, cli_dir = root / "data", root / "cli"
+            with patch.dict(os.environ, self._seal_env(data_dir, cli_dir)):
+                self._write_cli(cli_dir, {"rt-1": {"secret": "good-refresh-secret"}})
+                self.assertTrue(hosted.seal_azure_auth_cache())
+                seal_file = data_dir / ".encrypted-azure-auth.bin"
+                good_seal = seal_file.read_bytes()
+
+                # Incomplete CLI state must not be sealed over the existing valid seal.
+                for tokens, profile in [
+                    ({}, None),
+                    ({"rt-1": {"secret": ""}}, None),
+                    ({"rt-1": {"credential_type": "RefreshToken"}}, None),
+                    ({"rt-1": {"secret": "good-refresh-secret"}}, {"installationId": "x"}),
+                    ({"rt-1": {"secret": "good-refresh-secret"}}, []),
+                ]:
+                    self._write_cli(cli_dir, tokens, profile)
+                    self.assertFalse(hosted.seal_azure_auth_cache())
+                    self.assertEqual(seal_file.read_bytes(), good_seal)
+                (cli_dir / "msal_token_cache.json").write_text("{not json")
+                self.assertFalse(hosted.seal_azure_auth_cache())
+                self.assertEqual(seal_file.read_bytes(), good_seal)
+
+                # An authenticated seal whose decrypted payload has no usable refresh token is rejected
+                # and never overwrites the active CLI cache, even when azureProfile.json is missing.
+                payload = {"version": 2, "azureProfile": {"subscriptions": []},
+                           "msalTokenCache": {"AccessToken": {}, "IdToken": {}, "RefreshToken": {}, "Account": {}, "AppMetadata": {}}}
+                nonce = os.urandom(12)
+                ciphertext = AESGCM(hosted._derive_seal_keys()[0]).encrypt(
+                    nonce, zlib.compress(json.dumps(payload).encode()), b"hls-azure-auth-v2")
+                seal_file.write_bytes(b"HLS2" + nonce + ciphertext)
+                self._write_cli(cli_dir, {"active": {"secret": "active-refresh-secret"}})
+                (cli_dir / "azureProfile.json").unlink()
+                active_cache = (cli_dir / "msal_token_cache.json").read_bytes()
+                self.assertFalse(hosted.restore_azure_auth_cache())
+                self.assertEqual((cli_dir / "msal_token_cache.json").read_bytes(), active_cache)
+                self.assertFalse((cli_dir / "azureProfile.json").exists())
+                self.assertFalse(seal_file.exists())
+
+                # A complete seal still round-trips into an empty CLI directory.
+                self._write_cli(cli_dir, {"rt-1": {"secret": "good-refresh-secret"}})
+                self.assertTrue(hosted.seal_azure_auth_cache())
+                for f in cli_dir.iterdir():
+                    f.unlink()
+                self.assertTrue(hosted.restore_azure_auth_cache())
+                restored = json.loads((cli_dir / "msal_token_cache.json").read_text())
+                self.assertEqual(restored["RefreshToken"]["rt-1"]["secret"], "good-refresh-secret")
+                self.assertEqual([p.name for p in data_dir.iterdir()], [".encrypted-azure-auth.bin"])
+
+    def test_seal_cleanup_never_deletes_concurrent_replacement(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as root_str:
+            root = Path(root_str)
+            source_cli, data_dir, restore_cli = root / "source-cli", root / "share" / "own", root / "restore-cli"
+            data_dir.mkdir(parents=True)
+            restore_cli.mkdir()
+            with patch.dict(os.environ, self._seal_env(data_dir, restore_cli)):
+                self._write_cli(source_cli, {"rt-1": {"secret": "replacement-refresh-secret"}})
+                seal_file = data_dir / ".encrypted-azure-auth.bin"
+
+                def reseal_while_reading(read_old_seal):
+                    # A writer re-seals while cleanup holds the old seal's contents; cleanup must not
+                    # then unlink the replacement.
+                    results = []
+                    writer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache(source_cli, data_dir)))
+                    old = read_old_seal()
+                    writer.start()
+                    writer.join(0.5)
+                    return old, writer, results
+
+                # Sweeper: legacy header read, writer races to replace it.
+                seal_file.write_bytes(b"HLS1" + os.urandom(40))
+                real_open = Path.open
+                race = {}
+                def racing_open(path_obj, *args, **kwargs):
+                    if path_obj == seal_file and not race:
+                        handle, race["writer"], race["results"] = reseal_while_reading(lambda: real_open(path_obj, *args, **kwargs))
+                        return handle
+                    return real_open(path_obj, *args, **kwargs)
+                with patch.object(Path, "open", racing_open):
+                    stats = hosted.sweep_legacy_azure_auth_seals(data_dir.parent)
+                race["writer"].join(15)
+                self.assertEqual(race["results"], [True])
+                self.assertEqual(stats["deleted"], 1)
+                self.assertEqual(seal_file.read_bytes()[:4], b"HLS2")
+
+                # Restore: invalid envelope read, writer races to replace it.
+                seal_file.write_bytes(b"BAD0" + os.urandom(40))
+                real_read_bytes = Path.read_bytes
+                race.clear()
+                def racing_read_bytes(path_obj, *args, **kwargs):
+                    if path_obj == seal_file and not race:
+                        old, race["writer"], race["results"] = reseal_while_reading(lambda: real_read_bytes(path_obj, *args, **kwargs))
+                        return old
+                    return real_read_bytes(path_obj, *args, **kwargs)
+                with patch.object(Path, "read_bytes", racing_read_bytes):
+                    self.assertFalse(hosted.restore_azure_auth_cache())
+                race["writer"].join(15)
+                self.assertEqual(race["results"], [True])
+                self.assertTrue(hosted.restore_azure_auth_cache())
+                restored = json.loads((restore_cli / "msal_token_cache.json").read_text())
+                self.assertEqual(restored["RefreshToken"]["rt-1"]["secret"], "replacement-refresh-secret")
+
+                # A held lock is a busy seal, not a corrupt one: cleanup leaves it in place.
+                seal_file.write_bytes(b"HLS1" + os.urandom(40))
+                with hosted._seal_lock(seal_file):
+                    with patch.object(hosted, "_SWEEP_LOCK_TIMEOUT_SECONDS", 0.1):
+                        stats = hosted.sweep_legacy_azure_auth_seals(data_dir.parent)
+                self.assertEqual((stats["deleted"], stats["errors"]), (0, 1))
+                self.assertTrue(seal_file.exists())
+
+    def test_startup_sweep_gives_up_when_peer_lock_cannot_be_created(self):
+        # A peer directory that refuses the lock file must cost the startup sweep its short lock
+        # timeout, not spin forever; the peer's seal stays in place.
+        with tempfile.TemporaryDirectory() as root_str:
+            shared_root = Path(root_str)
+            seal_file = shared_root / "peer" / ".encrypted-azure-auth.bin"
+            seal_file.parent.mkdir()
+            seal_file.write_bytes(b"HLS1" + os.urandom(40))
+            real_open = os.open
+            lock_attempts = []
+
+            def deny_lock(path, flags, *args, **kwargs):
+                if str(path).endswith(".lock"):
+                    lock_attempts.append(path)
+                    if len(lock_attempts) > 200:
+                        raise AssertionError("seal lock kept retrying after its deadline")
+                    raise PermissionError(13, "Permission denied", str(path))
+                return real_open(path, flags, *args, **kwargs)
+
+            with patch.object(hosted.os, "open", deny_lock), \
+                 patch.object(hosted, "_SWEEP_LOCK_TIMEOUT_SECONDS", 0.1):
+                stats = hosted.sweep_legacy_azure_auth_seals(shared_root)
+            self.assertLess(len(lock_attempts), 200)
+            self.assertEqual((stats["scanned"], stats["deleted"], stats["errors"]), (1, 0, 1))
+            self.assertTrue(seal_file.exists())
+
     def test_hotfix_tar_requires_matching_image_commit_and_never_runs_from_shared_dir(self):
         import io
         import tarfile
