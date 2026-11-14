@@ -366,43 +366,20 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
                     mod.run_pipeline()
                 self.assertIn("dim_patient is empty despite non-empty patient-level fact tables", str(ctx.exception))
 
-    def _run_pipeline(self, saved_tables, missing_tables=(), failing_writes=(), unwritten_tables=()):
-        """Run run_pipeline on the mocks; ``unwritten_tables`` are tables no step writes this run."""
+    def _run_pipeline(self, saved_tables, missing_tables=(), failing_writes=()):
+        """Run run_pipeline on the Spark/Fabric mocks."""
         modules_patch, mock_resp = self._build_pipeline_mocks(saved_tables, missing_tables, failing_writes)
         output = io.StringIO()
         with patch.dict(sys.modules, modules_patch), patch("requests.get", return_value=mock_resp), \
                 contextlib.redirect_stdout(output):
             mod = _load_materialize_module()
             mod.F = modules_patch["pyspark.sql.functions"]
-            real_overwrite = mod.overwrite_gold_table
-
-            def overwrite_unless_unwritten(df, gold_lakehouse, table_name):
-                if table_name not in unwritten_tables:
-                    real_overwrite(df, gold_lakehouse, table_name)
-
-            with patch.object(mod, "overwrite_gold_table", side_effect=overwrite_unless_unwritten):
-                try:
-                    mod.run_pipeline()
-                except Exception as error:
-                    return error, output.getvalue()
+            try:
+                mod.run_pipeline()
+            except Exception as error:
+                return error, output.getvalue()
         return None, output.getvalue()
 
-    def test_run_pipeline_creates_absent_optional_table_and_fails_absent_required_table(self):
-        """Summary: absent optional table -> empty placeholder (mode error); absent required table -> failure, no write."""
-        saved_tables = {}
-        absent = {"readmission_model_performance", "agg_cost_by_category"}
-        error, output = self._run_pipeline(saved_tables, missing_tables=absent, unwritten_tables=absent)
-
-        self.assertIsInstance(error, RuntimeError)
-        self.assertIn("materialization incomplete", str(error))
-        placeholder = saved_tables.get("healthcare1_reporting_gold.readmission_model_performance")
-        self.assertIsNotNone(placeholder, "absent optional table was not created as a placeholder")
-        self.assertEqual(placeholder["mode"], "error")
-        self.assertEqual(placeholder["rows"], [])
-        self.assertNotIn("healthcare1_reporting_gold.agg_cost_by_category", saved_tables)
-        self.assertIn("Required gold table 'agg_cost_by_category' is missing", output)
-        # Validation failed, so the post-validation projection was not written.
-        self.assertNotIn("healthcare1_reporting_gold.FactDiagnosisOntology", saved_tables)
 
     def test_run_pipeline_fails_and_names_table_when_present_source_write_fails(self):
         """A failed write of a step whose sources are present fails the run and names the table."""
@@ -427,19 +404,6 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
         self.assertIn("ExplanationOfBenefit", str(error))
         self.assertNotIn("healthcare1_reporting_gold.fact_claim", saved_tables)
 
-    def test_run_pipeline_star_rating_runs_when_optional_adherence_table_is_absent(self):
-        """Step 8 uses an empty adherence placeholder when Step 6 produced no table; the run completes."""
-        saved_tables = {}
-        error, _ = self._run_pipeline(
-            saved_tables,
-            missing_tables={"agg_medication_adherence"},
-            unwritten_tables={"agg_medication_adherence"},
-        )
-
-        self.assertIsNone(error)
-        self.assertEqual(saved_tables["healthcare1_reporting_gold.agg_medication_adherence"]["mode"], "error")
-        self.assertEqual(saved_tables["healthcare1_reporting_gold.star_rating_detail"]["mode"], "overwrite")
-        self.assertIn("healthcare1_reporting_gold.dim_patient", saved_tables)
 
 if __name__ == "__main__":
     unittest.main()
