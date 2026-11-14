@@ -1024,8 +1024,8 @@ export function PhaseMonitor() {
     if (!isTeardown && activeMilestoneNumbers.has(7) && !phases.some((p) => /payer|claim-stream|healthcareopsagent|graph agent/i.test(p.phase))) {
         phases = [...phases, { phase: "7. Payer RTI & Ops: Claim stream, scoring, activator, and agents", status: "pending", milestone: 7 }];
     }
+    const deployConfig = (status?.customStatus as Record<string, unknown> | null)?.deployConfig as DeploymentConfig | undefined;
     const skippedByConfig = (template: PhaseInfo): boolean => {
-        const deployConfig = (status?.customStatus as Record<string, unknown> | null)?.deployConfig as DeploymentConfig | undefined;
         if (!deployConfig)
             return false;
         switch (template.id) {
@@ -1044,6 +1044,7 @@ export function PhaseMonitor() {
                 return deployConfig.skip_hds_pipelines;
             case "phase_4_imaging":
                 return deployConfig.skip_imaging;
+            case "phase_2_agents":
             case "phase_4_agents":
                 return deployConfig.skip_data_agents;
             case "phase_4_ontology":
@@ -1064,22 +1065,58 @@ export function PhaseMonitor() {
     const displayPhases = isTeardown
         ? phases
         : displayPhaseTemplate.map((template) => {
-            const matches = phases.filter((phase) => phaseMatchesTemplate(phase, template));
+            const templateWithConfig = template.id === "phase_4_agents"
+                ? { ...template, id: deployConfig?.skip_ontology ? "phase_2_agents" : "phase_4_agents" }
+                : template;
+            const matches = phases.filter((phase) => phaseMatchesTemplate(phase, templateWithConfig));
             const activeMatch = matches.find((phase) => phase.status === "running" || phase.status === "waiting_for_input");
             const resolved = activeMatch ?? matches[matches.length - 1];
             const currentMatchesTemplate = currentPhase
-                ? phaseMatchesTemplate({ phase: currentPhase, status: "running" }, template)
+                ? phaseMatchesTemplate({ phase: currentPhase, status: "running" }, templateWithConfig)
                 : false;
             if (!resolved && !currentMatchesTemplate)
-                return { ...template, status: skippedByConfig(template) ? "skipped" : "pending" as const };
+                return { ...templateWithConfig, status: skippedByConfig(templateWithConfig) ? "skipped" : "pending" as const };
             const statusForCurrentPhase = isRunning && currentMatchesTemplate
                 ? "running"
                 : resolved?.status ?? "pending";
-            return { ...template, ...resolved, phase: template.phase, status: statusForCurrentPhase };
+            return { ...templateWithConfig, ...resolved, phase: templateWithConfig.phase, status: statusForCurrentPhase };
         });
 
-    const addonPhases = phases.filter((p) => /^add-on:/i.test(p.phase));
-    const allMonitorPhases = [...displayPhases, ...addonPhases];
+    const rawAddonPhases = phases.filter((p) => /^add-on:/i.test(p.phase));
+    const seenAddonTitles = new Set<string>();
+    const latestAddonPhases: PhaseInfo[] = [];
+    for (let i = rawAddonPhases.length - 1; i >= 0; i--) {
+        const p = rawAddonPhases[i];
+        const key = getStageKeyForPhase(p.phase) ?? p.phase.toLowerCase().trim();
+        if (!seenAddonTitles.has(key)) {
+            seenAddonTitles.add(key);
+            latestAddonPhases.unshift(p);
+        }
+    }
+
+    const customAddons = (status?.customStatus as Record<string, unknown> | null)?.addons as Record<string, { status?: string }> | undefined;
+    const queuedAddonPhases: PhaseInfo[] = [];
+    if (customAddons) {
+        for (const [name, addon] of Object.entries(customAddons)) {
+            if (addon?.status === "pending") {
+                const stageKey = `addon_${name.toLowerCase()}`;
+                const title = `Add-on: ${name.charAt(0).toUpperCase() + name.slice(1)}`;
+                const existing = latestAddonPhases.find((p) => (getStageKeyForPhase(p.phase) === stageKey) || p.phase.toLowerCase() === title.toLowerCase());
+                if (!existing) {
+                    queuedAddonPhases.push({
+                        id: stageKey,
+                        phase: title,
+                        status: "pending",
+                    });
+                } else if (existing.status === "failed") {
+                    existing.status = "pending";
+                }
+            }
+        }
+    }
+
+    const allAddonPhases = [...latestAddonPhases, ...queuedAddonPhases];
+    const allMonitorPhases = [...displayPhases, ...allAddonPhases];
     const elapsedMinutes = elapsedSeconds / 60;
     const completedBeforeActions = allMonitorPhases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
     const { etaMinutes, etaLearnedRuns } = useMemo(() => {
@@ -1090,8 +1127,9 @@ export function PhaseMonitor() {
             elapsedMinutes,
             getStageKey: getStageKeyForPhase,
             getStepWeightFallback: getStepWeight,
+            config: deployConfig ? { skip_ontology: deployConfig.skip_ontology } : undefined,
         });
-    }, [isRunning, allMonitorPhases, stageEtas, elapsedMinutes]);
+    }, [isRunning, allMonitorPhases, stageEtas, elapsedMinutes, deployConfig?.skip_ontology]);
     const copyDiagnostics = () => {
         const diagnostics = {
             instanceId,

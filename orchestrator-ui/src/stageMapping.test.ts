@@ -150,7 +150,7 @@ describe("stageMapping - calculateEta (R-7)", () => {
     expect(res.etaMinutes).toBe(20);
   });
 
-  it("adds phase_2_agents median to phase_4_agents 4c row (N-6)", () => {
+  it("selects phase_4_agents or phase_2_agents median for 4c row based on skip_ontology (F-2)", () => {
     const activePhases = [
       { id: "phase_4_agents", phase: "4c. Semantic Intelligence & UX: Conversational Data Agents", status: "pending" },
     ];
@@ -158,7 +158,7 @@ describe("stageMapping - calculateEta (R-7)", () => {
       phase_4_agents: { median_minutes: 2, sample_count: 4 },
       phase_2_agents: { median_minutes: 3, sample_count: 4 },
     };
-    const res = calculateEta({
+    const normalRes = calculateEta({
       isRunning: true,
       activePhases,
       stageEtas,
@@ -166,9 +166,22 @@ describe("stageMapping - calculateEta (R-7)", () => {
       getStageKey: getStageKeyForPhase,
       getStepWeightFallback: () => 1,
     });
-    // total = 2 + 3 = 5 min
-    expect(res.etaMinutes).toBe(5);
-    expect(res.etaLearnedRuns).toBe(4);
+    // normal run selects phase_4_agents only (2 min, not 5 min)
+    expect(normalRes.etaMinutes).toBe(2);
+    expect(normalRes.etaLearnedRuns).toBe(4);
+
+    const skipOntologyRes = calculateEta({
+      isRunning: true,
+      activePhases,
+      stageEtas,
+      elapsedMinutes: 0,
+      getStageKey: getStageKeyForPhase,
+      getStepWeightFallback: () => 1,
+      config: { skip_ontology: true },
+    });
+    // skip-ontology run selects phase_2_agents only (3 min, not 5 min)
+    expect(skipOntologyRes.etaMinutes).toBe(3);
+    expect(skipOntologyRes.etaLearnedRuns).toBe(4);
   });
 
   it("computes ETA for add-on running row (N-2)", () => {
@@ -191,13 +204,105 @@ describe("stageMapping - calculateEta (R-7)", () => {
     expect(res.etaMinutes).toBe(26);
     expect(res.etaLearnedRuns).toBe(3);
   });
+
+  it("ignores failed add-on row and keeps only newest add-on row (F-1: S2 and S3)", () => {
+    const stageEtas = {
+      addon_databricks: { median_minutes: 40, sample_count: 5 },
+      addon_rayfin: { median_minutes: 20, sample_count: 5 },
+    };
+
+    // S3: Databricks failed, Rayfin running (20m * 0.65 = 13m)
+    const s3Phases = [
+      { phase: "Add-on: Databricks", status: "failed" },
+      { phase: "Add-on: Rayfin", status: "running" },
+    ];
+    const s3Res = calculateEta({
+      isRunning: true,
+      activePhases: s3Phases,
+      stageEtas,
+      elapsedMinutes: 60,
+    });
+    expect(s3Res.etaMinutes).toBe(13);
+
+    // S2: old failed Databricks row + new running Databricks row (40m * 0.65 = 26m)
+    const s2Phases = [
+      { phase: "Add-on: Databricks", status: "failed" },
+      { phase: "Add-on: Databricks", status: "running" },
+    ];
+    const s2Res = calculateEta({
+      isRunning: true,
+      activePhases: s2Phases,
+      stageEtas,
+      elapsedMinutes: 60,
+    });
+    expect(s2Res.etaMinutes).toBe(26);
+  });
+
+  it("calculates ETA for 4c pending under skip-ontology and normal configurations (F-2)", () => {
+    const stageEtas = {
+      phase_4_agents: { median_minutes: 3, sample_count: 5 },
+      phase_2_agents: { median_minutes: 2, sample_count: 5 },
+    };
+    const activePhases = [
+      { id: "phase_4_agents", phase: "4c. Semantic Intelligence & UX: Conversational Data Agents", status: "pending" },
+    ];
+
+    const skipRes = calculateEta({
+      isRunning: true,
+      activePhases,
+      stageEtas,
+      elapsedMinutes: 60,
+      config: { skip_ontology: true },
+    });
+    expect(skipRes.etaMinutes).toBe(2);
+
+    const normalRes = calculateEta({
+      isRunning: true,
+      activePhases,
+      stageEtas,
+      elapsedMinutes: 60,
+      config: { skip_ontology: false },
+    });
+    expect(normalRes.etaMinutes).toBe(3);
+  });
+
+  it("includes queued add-ons in ETA calculation (F-3)", () => {
+    const stageEtas = {
+      addon_databricks: { median_minutes: 40, sample_count: 5 },
+      addon_rayfin: { median_minutes: 20, sample_count: 5 },
+      addon_cardiology: { median_minutes: 15, sample_count: 5 },
+    };
+    // Databricks running + Rayfin and Cardiology queued as pending
+    const activePhases = [
+      { phase: "Add-on: Databricks", status: "running" },
+      { phase: "Add-on: Rayfin", status: "pending" },
+      { phase: "Add-on: Cardiology", status: "pending" },
+    ];
+    const res = calculateEta({
+      isRunning: true,
+      activePhases,
+      stageEtas,
+      elapsedMinutes: 60,
+    });
+    // 40 * 0.65 (26) + 20 + 15 = 61 min
+    expect(res.etaMinutes).toBe(61);
+    expect(res.etaLearnedRuns).toBe(5);
+  });
 });
 
-describe("stageMapping - shared fixture: stage_title_keys.json (N-5)", () => {
+describe("stageMapping - shared fixture: stage_title_keys.json (N-5, F-4)", () => {
   const fixturePath = path.resolve(__dirname, "../../orchestrator/tests/fixtures/stage_title_keys.json");
-  const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf-8")) as Array<{ title: string; key: string | null }>;
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf-8")) as Array<{ title: string; key: string | null; emitted?: boolean }>;
 
-  it.each(fixture)("maps '$title' to '$key'", ({ title, key }) => {
+  it.each(fixture)("maps '$title' to '$key' (emitted=$emitted)", ({ title, key }) => {
     expect(getStageKeyForPhase(title)).toBe(key);
+  });
+
+  it("covers both emitted titles and pattern probes (F-4)", () => {
+    const emitted = fixture.filter((item) => item.emitted === true);
+    const probes = fixture.filter((item) => item.emitted === false);
+    expect(emitted.length).toBe(28);
+    expect(probes.length).toBe(89);
+    expect(fixture.length).toBe(117);
   });
 });

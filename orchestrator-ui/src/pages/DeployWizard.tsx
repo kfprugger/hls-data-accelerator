@@ -866,8 +866,8 @@ export function DeployWizard() {
         }
 
         if (!config.skip_data_agents) {
-            minutes += getStageDuration("phase_4_agents", 1);
-            minutes += getStageDuration("phase_2_agents", 0);
+            const agentKey = config.skip_ontology ? "phase_2_agents" : "phase_4_agents";
+            minutes += getStageDuration(agentKey, 1);
         }
 
         if (!config.skip_activator) {

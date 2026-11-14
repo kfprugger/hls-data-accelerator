@@ -12,20 +12,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from activities import addons
 
 _record_sample_patch = None
+_environ_patch = None
 _temp_data_dir = None
 
 def setUpModule():
-    global _record_sample_patch, _temp_data_dir
+    global _record_sample_patch, _environ_patch, _temp_data_dir
     import tempfile
     _temp_data_dir = tempfile.TemporaryDirectory()
-    os.environ["HLS_DATA_DIR"] = _temp_data_dir.name
+    _environ_patch = patch.dict(os.environ, {"HLS_DATA_DIR": _temp_data_dir.name})
+    _environ_patch.start()
     _record_sample_patch = patch("shared.stage_eta.record_stage_sample")
     _record_sample_patch.start()
 
 def tearDownModule():
-    global _record_sample_patch, _temp_data_dir
+    global _record_sample_patch, _environ_patch, _temp_data_dir
     if _record_sample_patch:
         _record_sample_patch.stop()
+    if _environ_patch:
+        _environ_patch.stop()
     if _temp_data_dir:
         _temp_data_dir.cleanup()
 
