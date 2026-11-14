@@ -113,7 +113,11 @@ Decisions pending: 3
 | 3 | ZoomOut | N | Switch numbers disagree with phase labels | FIX | Same as #6. |
 | 3 | ZoomOut | N | ESC-4 has no requester | FIX | Same as #13. |
 
+## Post-implementation code review
+
+The round-9 alert review confirmed that the production history query matches the deployed high-risk tier escalation, that poll errors remain visible, and that the add-on uses one cooldown constant. It found no production defect or P0/P1 issue. Its two test-only suggestions are rejected: forwarding-argument assertions and source-text parity assertions do not test consumer behavior. The retained behavioral tests cover escalated readings, unknown escalation, failed history queries and observed delivery. The optional Silver-table failure remains fail-closed as documented; it is not replaced with an inferred non-escalating path.
+
 ## Escalations
-1. AlertEngine: Keep both alert engines: Fabric Activator for the core path, and the Databricks SQL alert only inside the opt-in Databricks add-on (paused unless its recipient is a workspace user)? · Recommended: yes · Why: each platform needs its own engine, and the add-on is opt-in.
+1. AlertEngine: Keep both platform-specific alert definitions: Fabric Activator for the core path, and the Databricks SQL alert inside the opt-in Databricks add-on, with its SQL schedule left paused until an operator activates it for a registered workspace user? · Recommended: yes; setting `ALERT_EMAIL` alone does not activate it. · Why: each platform needs its own engine, and activation must be deliberate. Source reconciliation: `sql.yml:32` always pauses the SQL alert; `05-deploy-bundle.sh` supplies the recipient and does not unpause the alert; `06-run-and-gate.sh:68` unpauses only the streaming job. The round-3 ledger above retains the original reviewer text.
 2. DataShare: Accept the shared `/data-share` mount for the reference deployment (every sandbox can read the share; isolation is application code plus sealed credentials) while access stays limited to Microsoft accounts? · Recommended: yes, and revisit before admitting other tenants · Why: it carries three owner-requested features; per-sandbox shares would drop ETA pooling and peer-history import.
 3. ESC-4: Keep teardown capacity-neutral (D5) and add no `-PauseCapacity` switch? · Recommended: yes · Why: no requester; capacities can host other workspaces; pausing stays an operator step.
