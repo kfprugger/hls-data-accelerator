@@ -319,7 +319,12 @@ class StageEtaTests(unittest.TestCase):
     def test_api_endpoint_returns_json(self):
         """Test GET /api/stage-etas returns valid schema and status 200."""
         import asyncio
-        import local_server
+        try:
+            from tests import helpers
+        except ImportError:
+            import helpers
+        local_server = helpers.get_isolated_local_server()
+        helpers.assert_database_isolated()
 
         record_stage_sample("phase_1_workspace", 60.0, data_dir=self.data_dir)
         record_stage_sample("phase_1_workspace", 120.0, data_dir=self.data_dir)

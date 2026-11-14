@@ -438,7 +438,11 @@ class PersistentDatabaseTests(unittest.TestCase):
                     apply_hotfixes(shared_dir / "peer", [("hotfix.tar", dest)], reapply_applied=False)
 
     def test_history_import_preserves_live_deployments_schedules_on_loop_and_excludes_peer_active_runs(self):
-        import local_server
+        try:
+            from tests import helpers
+        except ImportError:
+            import helpers
+        local_server = helpers.get_isolated_local_server()
         live_obj = {"instanceId": "live-1", "runtimeStatus": "Running", "customStatus": {"workspaceName": "med-live"}}
         saved_deployments = dict(local_server.deployments)
         saved_tasks = dict(local_server._addon_tasks)
@@ -482,7 +486,11 @@ class PersistentDatabaseTests(unittest.TestCase):
 
     def test_continuation_reload_preserves_event_and_parallel_addon_tasks_settle_only_when_empty(self):
         import importlib
-        import local_server
+        try:
+            from tests import helpers
+        except ImportError:
+            import helpers
+        local_server = helpers.get_isolated_local_server()
         from activities import addons
         from shared.continuations import CONTINUATIONS
 
@@ -532,7 +540,11 @@ class PersistentDatabaseTests(unittest.TestCase):
         asyncio.run(scenario())
 
     def test_continuation_skips_use_latest_phase_outcome_across_chain(self):
-        import local_server
+        try:
+            from tests import helpers
+        except ImportError:
+            import helpers
+        local_server = helpers.get_isolated_local_server()
         saved_deployments = dict(local_server.deployments)
         try:
             local_server.deployments.clear()
@@ -576,5 +588,19 @@ class PersistentDatabaseTests(unittest.TestCase):
         finally:
             local_server.deployments.clear()
             local_server.deployments.update(saved_deployments)
+
+    def test_database_path_is_isolated_outside_repository(self):
+        """Verify that importing local_server uses a database outside the repo (R5-1)."""
+        try:
+            from tests import helpers
+        except ImportError:
+            import helpers
+        helpers.get_isolated_local_server()
+        helpers.assert_database_isolated()
+        from shared import database as db
+        repo_root = Path(__file__).resolve().parents[2]
+        self.assertFalse(db.DB_PATH.resolve().is_relative_to(repo_root))
+        if db.BACKUP_PATH is not None:
+            self.assertFalse(db.BACKUP_PATH.resolve().is_relative_to(repo_root))
 if __name__ == "__main__":
     unittest.main()
