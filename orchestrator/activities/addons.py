@@ -28,6 +28,9 @@ from shared.runtime_paths import DATA_DIR
 
 ROOT = Path(__file__).resolve().parents[2]
 REFLEX_SETTLE_SECONDS = 70.0  # Reflex execution interval (60s) + ingestion latency allowance (10s)
+# One Reflex cooldown (minutes) for the deployed rule and the stopwatch trigger. Both commands get it explicitly,
+# so the trigger predicts dedupe with the same window that the Reflex uses.
+ALERT_COOLDOWN_MINUTES = 10
 ADDON_FLAGS = {"cardiology": "deploy_cardiology", "rayfin": "deploy_rayfin_apps", "databricks": "deploy_databricks"}
 MODEL_CANDIDATES = [("gpt-5.6-luna", "2026-07-09"), ("gpt-5.5", "2026-04-24")]
 CARDIOLOGY_FALLBACK_REGIONS = ("eastus2", "eastus", "westus", "westus3", "northcentralus", "southcentralus", "centralus", "swedencentral")
@@ -1460,17 +1463,15 @@ class AddonRunner:
                 if alert_email:
                     alert_env = {**self.env, "HLS_ALERT_EMAIL": alert_email}
                     alert_tier = cfg.get("alert_min_tier") or cfg.get("min_tier")
-                    alert_cooldown = cfg.get("alert_cooldown_minutes") or cfg.get("alert_cooldown")
                     deploy_cmd = [
                         sys.executable,
                         str(ROOT / "scripts/deploy_clinical_activator.py"),
                         "--live",
                         "--workspace", cfg.get("fabric_workspace_name", ""),
+                        "--cooldown-minutes", str(ALERT_COOLDOWN_MINUTES),
                     ]
                     if alert_tier:
                         deploy_cmd.extend(["--min-tier", str(alert_tier)])
-                    if alert_cooldown is not None and str(alert_cooldown).strip() != "":
-                        deploy_cmd.extend(["--cooldown-minutes", str(int(alert_cooldown))])
                     await self.command(
                         "rayfin-imaging: deploy clinical activator reflex",
                         deploy_cmd,
@@ -1495,11 +1496,10 @@ class AddonRunner:
                         "--resource-group", cfg.get("resource_group_name", ""),
                         "--eventhouse-query-uri", eh_query_uri,
                         "--settle-seconds", str(int(REFLEX_SETTLE_SECONDS)),
+                        "--cooldown-minutes", str(ALERT_COOLDOWN_MINUTES),
                     ]
                     if alert_tier:
                         trigger_cmd.extend(["--min-tier", str(alert_tier)])
-                    if alert_cooldown is not None and str(alert_cooldown).strip() != "":
-                        trigger_cmd.extend(["--cooldown-minutes", str(int(alert_cooldown))])
                     await self.command(
                         "rayfin-imaging: trigger SpO2 alert stopwatch",
                         trigger_cmd,
