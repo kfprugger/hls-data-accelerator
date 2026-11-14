@@ -683,12 +683,11 @@ export function TeardownView() {
                         fontSize: "11px",
                         fontWeight: 600,
                         cursor: "default",
-                        whiteSpace: "nowrap" as const,
                         minWidth: 0,
                         maxWidth: "100%",
                     }}>
-                    <Link style={{ fontSize: "11px" }}/>
-                    <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{pairedWorkspaceName ?? pairedRgName ?? "Linked"}</span>
+                    <Link style={{ fontSize: "11px", flexShrink: 0 }}/>
+                    <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>{pairedWorkspaceName ?? pairedRgName ?? "Linked"}</span>
                   </div>
                 </Tooltip>)}
               <Tooltip title={isLocked ? "Unlock to allow teardown" : "Lock to prevent accidental deletion"} describeChild>
