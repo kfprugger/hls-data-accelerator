@@ -84,9 +84,29 @@ $vaultId = ''
 $template = Join-Path $PSScriptRoot 'infra/main.bicep'
 
 function Invoke-AzJson([string[]]$Arguments) {
-    $result = & az @Arguments --subscription $SubscriptionId --only-show-errors --output json 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Azure CLI failed: $(@($Arguments[0..([Math]::Min(2, $Arguments.Count - 1))]) -join ' ')" }
-    if ($result) { return ($result -join "`n" | ConvertFrom-Json) }
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $result = & az @Arguments --subscription $SubscriptionId --only-show-errors --output json 2>$errFile
+        $cmdName = $(@($Arguments[0..([Math]::Min(2, $Arguments.Count - 1))]) -join ' ')
+        $rawErr = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw } else { $null }
+        $errText = if ($rawErr) { [string]$rawErr.Trim() } else { '' }
+        if ($LASTEXITCODE -ne 0) {
+            $msg = "Azure CLI failed: $cmdName"
+            if ($errText) { $msg += ": $errText" }
+            throw $msg
+        }
+        if ($errText) {
+            Write-Warning "Azure CLI ($cmdName): $errText"
+        }
+        if ($result) {
+            $jsonText = ($result -join "`n").Trim()
+            if ($jsonText) {
+                return ($jsonText | ConvertFrom-Json)
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+    }
 }
 function Invoke-Native([string]$Program, [string[]]$Arguments) {
     & $Program @Arguments
@@ -409,24 +429,24 @@ if ($existingApp) {
     $currentEnv = $existingApp.properties.template.containers[0].env
     if (-not $ClientId) { $ClientId = ($currentEnv | Where-Object name -eq 'HLS_CLIENT_ID').value }
 
-    # H-3: The live gateway allowlist is authoritative when its env var exists, even if empty.
-    # Apply profile AllowedDomains/AllowedUsers only on a fresh deploy (no gateway yet) or
-    # when the operator passes -AllowedDomains/-AllowedUsers/-AllowedTenants explicitly.
-    $savedUsers = @($currentEnv | Where-Object name -eq 'HLS_ALLOWED_USERS')
-    $savedTenants = @($currentEnv | Where-Object name -eq 'HLS_ALLOWED_TENANTS')
+    # N-5: On a redeploy, the live gateway allowlist is authoritative.
+    # Profile AllowedUsers and AllowedTenants never apply on a redeploy; live values
+    # are authoritative (including absent or empty) unless explicit parameters are passed.
+    $savedUsers = @($currentEnv | Where-Object { $_ -and $_.PSObject.Properties['name'] -and $_.name -eq 'HLS_ALLOWED_USERS' })
+    $savedTenants = @($currentEnv | Where-Object { $_ -and $_.PSObject.Properties['name'] -and $_.name -eq 'HLS_ALLOWED_TENANTS' })
 
     if (-not $PSBoundParameters.ContainsKey('AllowedUsers')) {
+        $AllowedUsers = ''
         if ($savedUsers.Count -gt 0) {
-            $AllowedUsers = if ($savedUsers[0].value) { [string]$savedUsers[0].value } else { '' }
-        } elseif ($profileData.ContainsKey('AllowedUsers')) {
-            $AllowedUsers = $profileData['AllowedUsers']
+            $prop = $savedUsers[0].PSObject.Properties['value']
+            if ($prop -and $prop.Value) { $AllowedUsers = [string]$prop.Value }
         }
     }
     if (-not $PSBoundParameters.ContainsKey('AllowedTenants')) {
+        $AllowedTenants = ''
         if ($savedTenants.Count -gt 0) {
-            $AllowedTenants = if ($savedTenants[0].value) { [string]$savedTenants[0].value } else { '' }
-        } elseif ($profileData.ContainsKey('AllowedTenants')) {
-            $AllowedTenants = $profileData['AllowedTenants']
+            $prop = $savedTenants[0].PSObject.Properties['value']
+            if ($prop -and $prop.Value) { $AllowedTenants = [string]$prop.Value }
         }
     }
     if (-not $PSBoundParameters.ContainsKey('AllowedDomains')) {
@@ -546,6 +566,20 @@ if ($exists) {
     }
 }
 
+# Consumer Microsoft-account tenants are refused for AllowedTenants and AllowedDomains
+$consumerTenants = @(
+    '9188040d-6c67-4c5b-b112-36a304b66dad', # Personal Microsoft Accounts
+    'f8cdef31-a31e-4b4a-93e4-5f571e91255a'  # Consumers / MSA
+)
+if ($AllowedTenants) {
+    foreach ($t in ($AllowedTenants -split ',')) {
+        $cleanTenant = $t.Trim().ToLowerInvariant()
+        if ($cleanTenant -in $consumerTenants) {
+            throw "Domain '$cleanTenant' resolved to consumer Microsoft-account tenant '$cleanTenant', which is refused."
+        }
+    }
+}
+
 # Validate and resolve AllowedDomains before any Azure writes (H-9)
 if ($AllowedDomains -and $AllowedDomains.Count -gt 0) {
     $AllowedTenants = Resolve-AllowedDomains -Domains $AllowedDomains -CurrentAllowedTenants $AllowedTenants
@@ -612,7 +646,8 @@ if ($WardflowCommit -and $WardflowCommit -ne 'none' -and $WardflowCommit -notmat
     throw 'WardflowCommit must be a full 40-character commit SHA or "none".'
 }
 
-if ($WardflowPath) {
+$needsWardflow = $PublishWardflowBundle -or (-not $WardflowCommit -and -not $SkipImages)
+if ($needsWardflow -and $WardflowPath) {
     $resolvedWardflowPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WardflowPath)
     if (-not (Test-Path -LiteralPath $resolvedWardflowPath)) {
         throw "WardflowPath '$WardflowPath' was specified but the path does not exist."

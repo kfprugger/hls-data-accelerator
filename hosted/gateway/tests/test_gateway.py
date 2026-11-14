@@ -18,9 +18,8 @@ from hosted.gateway.lifecycle import (
 from hosted.gateway.policy import Settings, User, allowed, clean_headers, proxy_headers, reaper_decision
 
 NOW = datetime(2026, 10, 8, 12, tzinfo=timezone.utc)
-USER = User("joey@example.com", "d8d9c8bb-c184-4407-9a08-e1cda58b3bc1", "8d038e6a-9b7d-4cb8-bbcf-e84dff156478")
-OTHER_TENANT = "c77e97fc-1859-4575-8c8b-53d74bc35a63"
-
+USER = User("operator@example.com", "d8d9c8bb-c184-4407-9a08-e1cda58b3bc1", "22222222-2222-2222-2222-222222222222")
+OTHER_TENANT = "33333333-3333-3333-3333-333333333333"
 
 @pytest.fixture
 def settings():
@@ -34,9 +33,8 @@ def settings():
         storage_account="sthlsdeployer", azure_client_id="gateway-identity",
     )
 
-
 @pytest.mark.parametrize("claims,expected", [
-    ({"preferred_username": "  JOEY@EXAMPLE.COM  ", "tid": USER.tid.upper(), "oid": USER.oid.upper()}, True),
+    ({"preferred_username": "  OPERATOR@EXAMPLE.COM  ", "tid": USER.tid.upper(), "oid": USER.oid.upper()}, True),
     ({"upn": USER.email, "tid": OTHER_TENANT, "oid": USER.oid}, False),
     ({"email": "different@example.com", "tid": USER.tid, "oid": USER.oid}, False),
     ({"tid": USER.tid, "oid": USER.oid}, False),
@@ -63,8 +61,7 @@ def test_environment_parses_tenant_pairs(settings, monkeypatch):
                 "HLS_SANDBOX_IDENTITY_ID", "HLS_STORAGE_ACCOUNT", "AZURE_CLIENT_ID"):
         monkeypatch.setenv(key, "test-value")
     monkeypatch.setenv("HLS_PUBLIC_BASE_URL", settings.public_base_url)
-    monkeypatch.setenv("HLS_ALLOWED_USERS", f"{USER.tid.upper()}:JOEY@EXAMPLE.COM,{OTHER_TENANT}:{USER.oid.upper()}")
-    monkeypatch.delenv("HLS_ALLOWED_TENANTS", raising=False)
+    monkeypatch.setenv("HLS_ALLOWED_USERS", f"{USER.tid.upper()}:{USER.email.upper()},{OTHER_TENANT}:{USER.oid.upper()}")
     parsed = Settings.from_env()
     assert parsed.allowed_users == frozenset({(USER.tid, USER.email), (OTHER_TENANT, USER.oid)})
     assert not parsed.allowed_tenants

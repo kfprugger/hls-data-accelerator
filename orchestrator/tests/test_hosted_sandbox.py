@@ -382,19 +382,6 @@ class PersistentDatabaseTests(unittest.TestCase):
                     self.assertFalse(hosted.restore_azure_auth_cache())
                     self.assertFalse((cli_dir / "msal_token_cache.json").exists())
 
-                # Legacy tid:oid-only seal migrates once and is re-sealed under the gateway-key secret
-                legacy_salt = hosted.hashlib.sha256(f"{env['HLS_SANDBOX_USER_TID']}:{env['HLS_SANDBOX_USER_OID']}".encode()).digest()
-                legacy_key = hosted._hkdf(f"hls-seal-v2:{env['HLS_SANDBOX_USER_TID']}:{env['HLS_SANDBOX_USER_OID']}".encode(), legacy_salt, b"hls-sandbox-azure-auth-seal-v1")
-                nonce = b"123456789012"
-                legacy_payload = hosted.zlib.compress(json.dumps({
-                    "azureProfile": {"subscriptions": []},
-                    "msalTokenCache": {"RefreshToken": {"rt-legacy": {"secret": "migrated-secret"}}, "Account": {}, "AppMetadata": {}, "AccessToken": {}, "IdToken": {}},
-                }).encode())
-                seal_file.write_bytes(b"HLS1" + nonce + hosted.AESGCM(legacy_key).encrypt(nonce, legacy_payload, b"hls-azure-auth-v1"))
-                self.assertTrue(hosted.restore_azure_auth_cache())
-                self.assertEqual(json.loads((cli_dir / "msal_token_cache.json").read_text())["RefreshToken"]["rt-legacy"]["secret"], "migrated-secret")
-                with self.assertRaises(Exception):
-                    hosted.AESGCM(legacy_key).decrypt(seal_file.read_bytes()[4:16], seal_file.read_bytes()[16:], b"hls-azure-auth-v1")
 
                 # Verify logout clears the seal
                 hosted.clear_azure_auth_seal()

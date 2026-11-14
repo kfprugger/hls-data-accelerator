@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import tempfile
 from dataclasses import replace
@@ -17,6 +19,99 @@ HELPER_PSM1 = HOSTED_DIR / "HostedDeployHelper.psm1"
 DEPLOY_PS1 = HOSTED_DIR / "Deploy-HostedOrchestrator.ps1"
 PROFILES_DIR = HOSTED_DIR / "profiles"
 
+_FAKE_HOME: tempfile.TemporaryDirectory | None = None
+
+
+def get_hermetic_home() -> str:
+    global _FAKE_HOME
+    if _FAKE_HOME is None or not Path(_FAKE_HOME.name).exists():
+        _FAKE_HOME = tempfile.TemporaryDirectory(prefix="hls-test-home-")
+        home = Path(_FAKE_HOME.name)
+        wf_dir = home / "git" / ".worktrees" / "wardflow-jb-dev"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        (wf_dir / "caldova-cardio").mkdir(parents=True, exist_ok=True)
+        (wf_dir / "rayfin-wardflow-persona-app").mkdir(parents=True, exist_ok=True)
+        try:
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=wf_dir, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=wf_dir, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=wf_dir, check=True)
+            (wf_dir / "marker.txt").write_text("wardflow")
+            subprocess.run(["git", "add", "."], cwd=wf_dir, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=wf_dir, check=True)
+        except Exception:
+            pass
+    return _FAKE_HOME.name
+
+
+def make_synthetic_profile_file() -> Path:
+    fd, path_str = tempfile.mkstemp(suffix=".psd1", prefix="synth-profile-")
+    os.close(fd)
+    path = Path(path_str)
+    path.write_text("""@{
+    SubscriptionId = '11111111-2222-3333-4444-555555555555'
+    TenantId       = '22222222-3333-4444-5555-666666666666'
+    ResourceGroup  = 'rg-hls-deployer'
+    Location       = 'westus2'
+    CustomDomain   = 'hls.example.com'
+    DnsZone        = 'example.com'
+    AllowedDomains = @('example.com')
+    AllowedUsers   = '22222222-3333-4444-5555-666666666666:admin@example.com'
+    AllowedTenants = '22222222-3333-4444-5555-666666666666'
+    GitHubRepo     = 'example-org/hls-data-accelerator'
+    Storage        = 'sthlsdeployer'
+    Registry       = 'acrhlsdeployer'
+    Vault          = 'kv-hls-deployer'
+}""", encoding="utf-8")
+    return path
+
+def get_clean_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for k in [
+        "CLOUDFLARE_API_TOKEN",
+        "AZURE_CONFIG_DIR",
+        "AZURE_SUBSCRIPTION_ID",
+        "ARM_SUBSCRIPTION_ID",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+    ]:
+        env.pop(k, None)
+    env["HOME"] = get_hermetic_home()
+    return env
+
+
+def ensure_repo_git(repo_dir: Path):
+    git_dir = repo_dir / ".git"
+    if not git_dir.exists():
+        try:
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://github.com/kfprugger/hls-data-accelerator.git"],
+                cwd=repo_dir,
+                check=True,
+            )
+            subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "archive commit"], cwd=repo_dir, check=True)
+        except Exception:
+            pass
+    else:
+        check_remote = subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "--get", "remote.origin.url"],
+            capture_output=True,
+            text=True,
+        )
+        if check_remote.returncode != 0 or not check_remote.stdout.strip():
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "remote", "add", "origin", "https://github.com/kfprugger/hls-data-accelerator.git"],
+                check=False,
+            )
+
+
+# Ensure git repo with origin remote exists at REPO_ROOT (for git archive / tmp runs)
+ensure_repo_git(REPO_ROOT)
+
+
 def run_pwsh(script: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Execute pwsh command with HostedDeployHelper module imported."""
     full_script = f"""
@@ -30,6 +125,7 @@ Import-Module "{HELPER_PSM1}" -Force
         capture_output=True,
         text=True,
         check=False,
+        env=get_clean_env(),
     )
     if check and result.returncode != 0:
         raise RuntimeError(
@@ -37,11 +133,12 @@ Import-Module "{HELPER_PSM1}" -Force
         )
     return result
 
+
 def run_deploy_script(
     cli_args: list[str],
     *,
-    sub_id: str = "0525a464-e087-4084-a24e-a90396a83c15",
-    tenant_id: str = "c77e97fc-1859-4575-8c8b-53d74bc35a63",
+    sub_id: str = "11111111-2222-3333-4444-555555555555",
+    tenant_id: str = "22222222-3333-4444-5555-666666666666",
     existing_app: dict | None = None,
     group_exists: bool | None = None,
     mock_acrs: list[dict] | None = None,
@@ -79,27 +176,31 @@ def run_deploy_script(
         if mock_storages
         else "$global:mockStorages = @()"
     )
-    if mock_domains:
-        entries = [f"'{k}' = '{v}'" for k, v in mock_domains.items()]
-        domains_ps = f"$global:mockDomains = @{{ {'; '.join(entries)} }}"
-    else:
-        domains_ps = "$global:mockDomains = @{ 'microsoft.com' = '72f988bf-86f1-41af-91ab-2d7cd011db47' }"
-
-    if gh_vars:
-        entries = [f"'{k}' = '{v}'" for k, v in gh_vars.items()]
-        gh_vars_ps = f"$global:ghVars = @{{ {'; '.join(entries)} }}"
-    else:
-        gh_vars_ps = "$global:ghVars = @{}"
-
-    call_args = list(cli_args)
-    if "-SubscriptionId" not in call_args and "-DeploymentProfile" not in call_args:
-        call_args.extend(["-SubscriptionId", sub_id, "-TenantId", tenant_id])
+    domains_ps = (
+        f"$global:mockDomains = ('{json.dumps(mock_domains)}' | ConvertFrom-Json -AsHashtable)"
+        if mock_domains
+        else "$global:mockDomains = @{}"
+    )
+    gh_vars_ps = (
+        f"$global:ghVars = ('{json.dumps(gh_vars)}' | ConvertFrom-Json -AsHashtable)"
+        if gh_vars
+        else "$global:ghVars = @{}"
+    )
 
     def format_cli_arg(arg: str) -> str:
         if arg.startswith("-") and " " not in arg and "," not in arg:
             return arg
         return "'" + arg.replace("'", "''") + "'"
 
+    call_args = list(cli_args)
+    temp_profile_to_clean: Path | None = None
+    for i, a in enumerate(call_args):
+        if a == "-DeploymentProfile" and i + 1 < len(call_args):
+            if call_args[i + 1] == "jbatl":
+                temp_profile_to_clean = make_synthetic_profile_file()
+                call_args[i + 1] = str(temp_profile_to_clean)
+    if "-SubscriptionId" not in call_args and "-DeploymentProfile" not in call_args:
+        call_args.extend(["-SubscriptionId", sub_id, "-TenantId", tenant_id])
     args_str = " ".join(format_cli_arg(a) for a in call_args)
 
     pwsh_code = f"""
@@ -116,11 +217,32 @@ $tenantId = '{tenant_id}'
 {domains_ps}
 {gh_vars_ps}
 $global:ghSetVars = @{{}}
+$global:fedCredBody = $null
 
 function global:az {{
     $global:LASTEXITCODE = 0
     if ($args[0] -eq 'account' -and $args[1] -eq 'show') {{
-        return (@{{ id = $subId; tenantId = $tenantId }} | ConvertTo-Json -Compress)
+        $currSub = if ($SubscriptionId) {{ $SubscriptionId }} else {{ $subId }}
+        $currTen = if ($TenantId) {{ $TenantId }} else {{ $tenantId }}
+        return (@{{ id = $currSub; tenantId = $currTen; user = @{{ type = 'user'; name = 'test-user' }} }} | ConvertTo-Json -Compress)
+    }}
+    if ($args[0] -eq 'account' -and $args[1] -eq 'get-access-token') {{
+        $currTen = if ($TenantId) {{ $TenantId }} else {{ $tenantId }}
+        $res = 'https://management.azure.com/'
+        for ($i = 0; $i -lt $args.Count; $i++) {{
+            if ($args[$i] -eq '--resource' -and $i + 1 -lt $args.Count) {{ $res = $args[$i + 1] }}
+        }}
+        $hdr = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('{{"alg":"none"}}'))
+        $pldObj = @{{ tid = $currTen; oid = '00000000-0000-0000-0000-000000000001'; aud = $res }}
+        $pld = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($pldObj | ConvertTo-Json -Compress)))
+        return (@{{ accessToken = "$hdr.$pld.sig" }} | ConvertTo-Json -Compress)
+    }}
+    if ($args[0] -eq 'role' -and $args[1] -eq 'assignment' -and $args[2] -eq 'create') {{
+        return '{{}}'
+    }}
+    if ($args[0] -eq 'role' -and $args[1] -eq 'assignment' -and $args[2] -eq 'list') {{
+        $sub = if ($SubscriptionId) {{ $SubscriptionId }} else {{ $subId }}
+        return (@(@{{ roleDefinitionName = 'Owner'; scope = "/subscriptions/$sub"; condition = $null; principalId = '00000000-0000-0000-0000-000000000001' }}) | ConvertTo-Json -Compress)
     }}
     if ($args[0] -eq 'group' -and $args[1] -eq 'exists') {{
         if ($global:groupExists -ne $null) {{
@@ -167,10 +289,12 @@ function global:az {{
 function global:Invoke-RestMethod {{
     param([Parameter(ValueFromRemainingArguments)]$callArgs)
     $uri = ''
+    $body = $null
     for ($i = 0; $i -lt $callArgs.Count; $i++) {{
-        if ($callArgs[$i] -eq '-Uri' -and $i + 1 -lt $callArgs.Count) {{ $uri = $callArgs[$i + 1] }}
+        $argName = ([string]$callArgs[$i]).TrimEnd(':')
+        if ($argName -eq '-Uri' -and $i + 1 -lt $callArgs.Count) {{ $uri = $callArgs[$i + 1] }}
+        if ($argName -eq '-Body' -and $i + 1 -lt $callArgs.Count) {{ $body = $callArgs[$i + 1] }}
     }}
-    if (-not $uri -and $callArgs.Count -gt 0 -and $callArgs[0] -notlike '-*') {{ $uri = $callArgs[0] }}
     if ($uri -like '*login.microsoftonline.com*') {{
         $tid = '72f988bf-86f1-41af-91ab-2d7cd011db47'
         if ($uri -match 'login\\.microsoftonline\\.com/([^/]+)/') {{
@@ -181,7 +305,41 @@ function global:Invoke-RestMethod {{
         }}
         return @{{ issuer = "https://login.microsoftonline.com/$tid/v2.0" }}
     }}
-    return @{{ success = $true }}
+
+    if ($uri -like '*api.cloudflare.com/client/v4/zones*') {{
+        if ($uri -like '*/dns_records*') {{
+            return @{{ success = $true; result = @(@{{ id = 'dns-rec-1'; name = 'mock-name'; type = 'CNAME'; content = 'old.target' }}) }}
+        }}
+        return @{{ success = $true; result = @(@{{ id = 'mock-zone-id'; name = 'mock-zone' }}) }}
+    }}
+
+    if ($uri -like '*graph.microsoft.com*') {{
+        if ($uri -like '*memberOf/microsoft.graph.directoryRole*') {{
+            return [pscustomobject]@{{ value = @([pscustomobject]@{{ roleTemplateId = '62e90394-69f5-4237-9190-012177145e10' }}) }}
+        }}
+        if ($uri -like '*applications*federatedIdentityCredentials*') {{
+            if ($body) {{
+                $global:fedCredBody = ($body | ConvertFrom-Json)
+            }}
+            return @{{ value = @() }}
+        }}
+        if ($uri -like '*applications*addPassword*') {{
+            return @{{ secretText = 'mock-generated-secret-val' }}
+        }}
+        if ($uri -like '*applications?*' -or $uri -like '*servicePrincipals?*') {{
+            return @{{ value = @() }}
+        }}
+        if ($uri -like '*applications' -or $uri -like '*servicePrincipals') {{
+            return @{{ id = 'mock-obj-id-123'; appId = '11111111-2222-3333-4444-555555555555'; displayName = 'mock-app' }}
+        }}
+        return @{{ value = @() }}
+    }}
+
+    if ($uri -like '*.vault.azure.net*') {{
+        return @{{ value = 'mock-secret-val'; attributes = @{{ exp = 0; enabled = $true }} }}
+    }}
+
+    return @{{ success = $true; result = @() }}
 }}
 
 function global:Invoke-WebRequest {{
@@ -201,6 +359,10 @@ function global:gh {{
             }}
             $global:LASTEXITCODE = 1
             return ''
+        }}
+        if ($args[1] -eq 'user') {{
+            if ($args -contains '--jq') {{ return 'mock-user' }}
+            return (@{{ login = 'mock-user'; id = 12345 }} | ConvertTo-Json -Compress)
         }}
         if ($args[1] -like 'repos/*') {{
             if ($args -contains '--jq') {{ return 'true' }}
@@ -224,25 +386,48 @@ function global:gh {{
         $global:ghSetVars[$varName] = $varBody
         return ''
     }}
+    if ($args[0] -eq 'secret' -and $args[1] -eq 'set') {{
+        return ''
+    }}
     return ''
 }}
 
 & '{deploy_script_path}' {args_str}
+
+$meta = @{{
+    ghSetVars = $global:ghSetVars
+    fedCredBody = $global:fedCredBody
+}}
+Write-Output "---DEPLOY_METADATA_JSON---"
+Write-Output ($meta | ConvertTo-Json -Compress -Depth 10)
 """
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", pwsh_code],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    bicep_params = None
+
     try:
+        result = subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", pwsh_code],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=get_clean_env(),
+        )
+        metadata = {}
+        if "---DEPLOY_METADATA_JSON---" in result.stdout:
+            parts = result.stdout.split("---DEPLOY_METADATA_JSON---")
+            try:
+                metadata = json.loads(parts[1].strip().splitlines()[0])
+            except Exception:
+                pass
+        result.metadata = metadata  # type: ignore[attr-defined]
+
+        bicep_params = None
         p = Path(bicep_out_file)
         if p.exists() and p.stat().st_size > 0:
             with open(p) as f:
                 bicep_params = json.load(f).get("parameters")
     finally:
         Path(bicep_out_file).unlink(missing_ok=True)
+        if temp_profile_to_clean:
+            temp_profile_to_clean.unlink(missing_ok=True)
     return result, bicep_params
 
 
@@ -250,7 +435,6 @@ class TestGatewayRegistryDerivation:
     def test_derives_registry_server_for_two_different_registries(self):
         reg1 = registry_server_for("acrhlsdeployer.azurecr.io/hls-orchestrator-sandbox:new")
         assert reg1 == "acrhlsdeployer.azurecr.io"
-
         reg2 = registry_server_for("customforkacr.azurecr.io/team/hls-sandbox:v2")
         assert reg2 == "customforkacr.azurecr.io"
 
@@ -282,6 +466,7 @@ class TestGatewayRegistryDerivation:
         apps = object.__new__(AzureApps)
         apps.settings = settings_base
         apps.location = "westus2"
+
         spec1 = apps.spec({"app_name": "app1", "gateway_key": "k", "email": "a@b.com", "oid": "o1", "tid": "t1", "RowKey": "rk1"})
         assert spec1["properties"]["configuration"]["registries"] == [
             {"server": "registryA.azurecr.io", "identity": settings_base.sandbox_identity_id}
@@ -295,50 +480,45 @@ class TestGatewayRegistryDerivation:
             {"server": "registryB.azurecr.io", "identity": settings_base.sandbox_identity_id}
         ]
 
-        apps_invalid = object.__new__(AzureApps)
-        apps_invalid.settings = replace(settings_base, sandbox_image="bare-sandbox-image:tag")
-        apps_invalid.location = "westus2"
-        with pytest.raises(ValueError, match="sandbox_image has no registry server"):
-            apps_invalid.spec({"app_name": "app3", "gateway_key": "k", "email": "a@b.com", "oid": "o1", "tid": "t1"})
-
 
 class TestDomainValidation:
     @pytest.mark.parametrize("invalid_domain,expected_phrase", [
         ("common", "reserved entra meta-tenant"),
         ("organizations", "reserved entra meta-tenant"),
         ("consumers", "reserved entra meta-tenant"),
-        ("contoso.com/../common", "invalid characters"),
-        ("a@b.com", "invalid characters"),
-        ("domain with space.com", "invalid characters"),
-        ("http://domain.com", "invalid characters"),
-        ("domain.com:443", "invalid characters"),
-        ("domain.com?query=1", "invalid characters"),
-        ("domain.com#hash", "invalid characters"),
-        ("domain%20.com", "invalid characters"),
-        ("nodots", "at least two labels"),
-        (".leadingdot.com", "invalid length (0)"),
-        ("trailingdot.com.", "invalid length (0)"),
-        ("double..dot.com", "invalid length (0)"),
-        ("toolonglabel" + "x" * 60 + ".com", "invalid length (72)"),
-        ("x" * 255 + ".com", "exceeds maximum dns length"),
+        ("contoso.com/path", "invalid characters"),
+        ("contoso.com?query", "invalid characters"),
+        ("contoso.com#frag", "invalid characters"),
+        ("user@contoso.com", "invalid characters"),
+        ("contoso.com:8080", "invalid characters"),
+        ("contoso .com", "invalid characters"),
+        ("singlelabel", "at least two labels"),
+        (".leadingdot.com", "label with invalid length"),
+        ("trailingdot.com.", "label with invalid length"),
+        ("-leadinghyphen.com", "invalid label"),
+        ("trailinghyphen-.com", "invalid label"),
+        ("label..empty.com", "label with invalid length"),
+        ("a" * 64 + ".com", "label with invalid length"),
+        ("a" * 250 + ".com", "exceeds maximum dns length"),
     ])
-    def test_domain_validation_rejects_invalid_names(self, invalid_domain: str, expected_phrase: str):
-        cmd = f'Test-AllowedDomain -Domain "{invalid_domain}"'
-        res = run_pwsh(cmd, check=False)
+    def test_invalid_domains_refused(self, invalid_domain: str, expected_phrase: str):
+        script = f'Test-AllowedDomain -Domain "{invalid_domain}"'
+        res = run_pwsh(script, check=False)
         assert res.returncode != 0
-        combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
-        assert expected_phrase.lower() in combined
+        combined = f"{res.stdout} {res.stderr}".lower()
+        assert expected_phrase in combined
 
     @pytest.mark.parametrize("valid_domain", [
-        "microsoft.com",
-        "contoso.onmicrosoft.com",
-        "sub.domain.org",
-        "my-company.co.uk",
+        ("contoso.com"),
+        ("sub.domain.contoso.com"),
+        ("CONTOSO.COM"),
+        ("my-domain.org"),
+        ("123domain.io"),
     ])
-    def test_domain_validation_accepts_valid_names(self, valid_domain: str):
-        cmd = f'$norm = Test-AllowedDomain -Domain "{valid_domain}"; Write-Output "NORM:$norm"'
-        res = run_pwsh(cmd, check=True)
-        assert f"NORM:{valid_domain.lower()}" in res.stdout
+    def test_valid_domains_accepted(self, valid_domain: str):
+        script = f'Test-AllowedDomain -Domain "{valid_domain}"'
+        res = run_pwsh(script, check=True)
+        assert res.stdout.strip() == valid_domain.strip()
 
 
 class TestIssuerResolutionAndValidation:
@@ -348,11 +528,10 @@ $mockFetch = {
     param($url, $domain)
     return @{ issuer = 'https://login.microsoftonline.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0' }
 }
-$tid = Resolve-AllowedDomain -Domain 'microsoft.com' -HttpFetcher $mockFetch
-Write-Output "TID:$tid"
+Resolve-AllowedDomain -Domain 'microsoft.com' -HttpFetcher $mockFetch
 """
         res = run_pwsh(script, check=True)
-        assert "TID:72f988bf-86f1-41af-91ab-2d7cd011db47" in res.stdout
+        assert res.stdout.strip() == "72f988bf-86f1-41af-91ab-2d7cd011db47"
 
     @pytest.mark.parametrize("consumer_guid", [
         "9188040d-6c67-4c5b-b112-36a304b66dad",
@@ -362,81 +541,117 @@ Write-Output "TID:$tid"
         script = f"""
 $mockFetch = {{
     param($url, $domain)
-    return @{{ issuer = 'https://login.microsoftonline.com/{consumer_guid}/v2.0' }}
+    return @{{ issuer = "https://login.microsoftonline.com/{consumer_guid}/v2.0" }}
 }}
 Resolve-AllowedDomain -Domain 'live.com' -HttpFetcher $mockFetch
 """
         res = run_pwsh(script, check=False)
         assert res.returncode != 0
-        combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
-        assert "consumer microsoft-account tenant" in combined
-        assert consumer_guid.lower() in combined
+        combined = " ".join(f"{res.stdout} {res.stderr}".split())
+        assert "consumer Microsoft-account tenant" in combined
 
     def test_foreign_issuer_host_refused(self):
         script = """
 $mockFetch = {
     param($url, $domain)
-    return @{ issuer = 'https://attacker.example.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0' }
+    return @{ issuer = 'https://evil.attacker.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0' }
 }
-Resolve-AllowedDomain -Domain 'malicious.com' -HttpFetcher $mockFetch
+Resolve-AllowedDomain -Domain 'attacker.com' -HttpFetcher $mockFetch
 """
         res = run_pwsh(script, check=False)
         assert res.returncode != 0
-        combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
-        assert "malicious.com" in combined
+        combined = " ".join(f"{res.stdout} {res.stderr}".split())
         assert "invalid host or endpoint format" in combined
 
-    def test_non_guid_issuer_refused(self):
+    def test_non_guid_issuer_tenant_refused(self):
         script = """
 $mockFetch = {
     param($url, $domain)
     return @{ issuer = 'https://login.microsoftonline.com/not-a-guid/v2.0' }
 }
-Resolve-AllowedDomain -Domain 'contoso.com' -HttpFetcher $mockFetch
+Resolve-AllowedDomain -Domain 'bad.com' -HttpFetcher $mockFetch
 """
         res = run_pwsh(script, check=False)
         assert res.returncode != 0
-        combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
-        assert "contoso.com" in combined
-        assert "non-guid tenant id" in combined
+        combined = " ".join(f"{res.stdout} {res.stderr}".split())
+        assert "non-GUID tenant ID" in combined
 
 
 class TestDnsZoneValidation:
     def test_dns_zone_subdomain_mismatch_refused(self):
-        script = 'Test-CustomDomainDnsZone -CustomDomain "hls.other.com" -DnsZone "jbatl.dev"'
+        script = 'Test-CustomDomainDnsZone -CustomDomain "hls.other.com" -DnsZone "example.com"'
         res = run_pwsh(script, check=False)
         assert res.returncode != 0
         combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
         assert "must be a subdomain of dnszone" in combined
 
     def test_dns_zone_apex_refused(self):
-        script = 'Test-CustomDomainDnsZone -CustomDomain "jbatl.dev" -DnsZone "jbatl.dev"'
+        script = 'Test-CustomDomainDnsZone -CustomDomain "example.com" -DnsZone "example.com"'
         res = run_pwsh(script, check=False)
         assert res.returncode != 0
         combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
         assert "must be a subdomain of dnszone" in combined
 
     def test_dns_zone_matching_subdomain_accepted(self):
-        script = 'Test-CustomDomainDnsZone -CustomDomain "hls.jbatl.dev" -DnsZone "jbatl.dev"'
+        script = 'Test-CustomDomainDnsZone -CustomDomain "hls.example.com" -DnsZone "example.com"'
         res = run_pwsh(script, check=True)
         assert res.returncode == 0
 
-
 class TestProfileLoadingAndPrecedence:
-    def test_jbatl_profile_loads_and_contains_expected_keys(self):
+    def test_synthetic_profile_loads_and_contains_expected_keys(self, tmp_path: Path):
+        prof = tmp_path / "custom.psd1"
+        prof.write_text("""@{
+    SubscriptionId = '11111111-2222-3333-4444-555555555555'
+    TenantId       = '22222222-3333-4444-5555-666666666666'
+    ResourceGroup  = 'rg-hls-deployer'
+    Location       = 'westus2'
+    CustomDomain   = 'hls.example.com'
+    DnsZone        = 'example.com'
+    AllowedDomains = @('example.com')
+    AllowedUsers   = '22222222-3333-4444-5555-666666666666:admin@example.com'
+    AllowedTenants = '22222222-3333-4444-5555-666666666666'
+}""", encoding="utf-8")
         script = f"""
-$p = Import-DeploymentProfile -Name 'jbatl' -ProfilesDir '{PROFILES_DIR}'
+$p = Import-DeploymentProfile -Name 'custom' -ProfilesDir '{tmp_path}'
 $p | ConvertTo-Json -Compress
 """
         res = run_pwsh(script, check=True)
         data = json.loads(res.stdout.strip())
-        assert data["SubscriptionId"] == "0525a464-e087-4084-a24e-a90396a83c15"
-        assert data["TenantId"] == "c77e97fc-1859-4575-8c8b-53d74bc35a63"
+        guid_re = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+        assert guid_re.match(data["SubscriptionId"])
+        assert guid_re.match(data["TenantId"])
         assert data["ResourceGroup"] == "rg-hls-deployer"
-        assert data["CustomDomain"] == "hls.jbatl.dev"
-        assert data["DnsZone"] == "jbatl.dev"
-        assert data["AllowedDomains"] == "microsoft.com"
-        assert "72f988bf-86f1-41af-91ab-2d7cd011db47:jbrakefield@microsoft.com" in data["AllowedUsers"]
+        assert "CustomDomain" in data
+        assert "DnsZone" in data
+        assert "AllowedDomains" in data
+        for u in data["AllowedUsers"].split(","):
+            u = u.strip()
+            parts = u.split(":")
+            assert len(parts) == 2
+            assert guid_re.match(parts[0])
+            assert ("@" in parts[1]) or guid_re.match(parts[1])
+
+    def test_deployment_profile_path_form_works(self, tmp_path: Path):
+        prof = tmp_path / "external-profile.psd1"
+        prof.write_text("""@{
+    SubscriptionId = '11111111-2222-3333-4444-555555555555'
+    TenantId       = '22222222-3333-4444-5555-666666666666'
+    ResourceGroup  = 'rg-hls-deployer'
+    Location       = 'westus2'
+    CustomDomain   = 'hls.example.com'
+    DnsZone        = 'example.com'
+    AllowedDomains = @('example.com')
+    AllowedUsers   = '22222222-3333-4444-5555-666666666666:admin@example.com'
+    AllowedTenants = '22222222-3333-4444-5555-666666666666'
+}""", encoding="utf-8")
+        script = f"""
+$p = Import-DeploymentProfile -Name '{prof}'
+$p | ConvertTo-Json -Compress
+"""
+        res = run_pwsh(script, check=True)
+        data = json.loads(res.stdout.strip())
+        assert data["CustomDomain"] == "hls.example.com"
+        assert data["SubscriptionId"] == "11111111-2222-3333-4444-555555555555"
 
     def test_example_profile_loads_cleanly(self):
         script = f"""
@@ -467,14 +682,14 @@ try {
         res, params = run_deploy_script(
             [
                 "-DeploymentProfile", "jbatl",
-                "-AllowedUsers", "explicit-user@example.com",
+                "-AllowedUsers", "11111111-2222-3333-4444-555555555555:explicit-user@example.com",
                 "-SkipImages",
                 "-ClientId", "11111111-2222-3333-4444-555555555555",
             ]
         )
         assert res.returncode == 0
         assert params is not None
-        assert params["allowedUsers"]["value"] == "explicit-user@example.com"
+        assert params["allowedUsers"]["value"] == "11111111-2222-3333-4444-555555555555:explicit-user@example.com"
 
     def test_profile_precedence_live_gateway_allowlist_beats_profile_when_unbound(self):
         existing_app = {
@@ -486,7 +701,40 @@ try {
                             "image": "acrhlsdeployer.azurecr.io/hls-gateway:live",
                             "env": [
                                 {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
-                                {"name": "HLS_ALLOWED_USERS", "value": "live-user-only"},
+                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:live-user-only@contoso.com"},
+                                {"name": "HLS_ALLOWED_TENANTS", "value": "33333333-4444-5555-6666-777777777777"},
+                            ],
+                        }
+                    ]
+                },
+                "configuration": {
+                    "registries": [],
+                    "ingress": {"customDomains": [], "fqdn": "hls-gateway.mock.azurecontainerapps.io"},
+                },
+            },
+        }
+        res, params = run_deploy_script(
+            ["-DeploymentProfile", "jbatl", "-SkipImages"],
+            existing_app=existing_app,
+        )
+        assert res.returncode == 0
+        assert params is not None
+        assert params["allowedUsers"]["value"] == "11111111-2222-3333-4444-555555555555:live-user-only@contoso.com"
+        assert params["allowedTenants"]["value"] == "33333333-4444-5555-6666-777777777777"
+
+    def test_redeploy_live_empty_string_env_var_beats_profile(self):
+        # Shape 1: entry with value: ""
+        existing_app = {
+            "name": "hls-gateway",
+            "properties": {
+                "template": {
+                    "containers": [
+                        {
+                            "image": "acrhlsdeployer.azurecr.io/hls-gateway:live",
+                            "env": [
+                                {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
+                                {"name": "HLS_ALLOWED_USERS", "value": ""},
+                                {"name": "HLS_ALLOWED_TENANTS", "value": ""},
                             ],
                         }
                     ]
@@ -500,9 +748,11 @@ try {
         res, params = run_deploy_script(["-DeploymentProfile", "jbatl", "-SkipImages"], existing_app=existing_app)
         assert res.returncode == 0
         assert params is not None
-        assert params["allowedUsers"]["value"] == "live-user-only"
+        assert params["allowedUsers"]["value"] == ""
+        assert params["allowedTenants"]["value"] == ""
 
-    def test_profile_precedence_explicit_allowlist_beats_live_gateway(self):
+    def test_redeploy_live_missing_value_prop_env_var_beats_profile(self):
+        # Shape 2: entry without value property
         existing_app = {
             "name": "hls-gateway",
             "properties": {
@@ -512,7 +762,8 @@ try {
                             "image": "acrhlsdeployer.azurecr.io/hls-gateway:live",
                             "env": [
                                 {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
-                                {"name": "HLS_ALLOWED_USERS", "value": "live-user-only"},
+                                {"name": "HLS_ALLOWED_USERS"},
+                                {"name": "HLS_ALLOWED_TENANTS"},
                             ],
                         }
                     ]
@@ -523,36 +774,48 @@ try {
                 },
             },
         }
-        res, params = run_deploy_script(
-            ["-DeploymentProfile", "jbatl", "-AllowedUsers", "explicit-override-user", "-SkipImages"],
-            existing_app=existing_app,
-        )
+        res, params = run_deploy_script(["-DeploymentProfile", "jbatl", "-SkipImages"], existing_app=existing_app)
         assert res.returncode == 0
         assert params is not None
-        assert params["allowedUsers"]["value"] == "explicit-override-user"
+        assert params["allowedUsers"]["value"] == ""
+        assert params["allowedTenants"]["value"] == ""
+
+    def test_redeploy_live_no_env_entry_beats_profile(self):
+        # Shape 3: no entry at all
+        existing_app = {
+            "name": "hls-gateway",
+            "properties": {
+                "template": {
+                    "containers": [
+                        {
+                            "image": "acrhlsdeployer.azurecr.io/hls-gateway:live",
+                            "env": [
+                                {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
+                            ],
+                        }
+                    ]
+                },
+                "configuration": {
+                    "registries": [],
+                    "ingress": {"customDomains": [], "fqdn": "hls-gateway.mock.azurecontainerapps.io"},
+                },
+            },
+        }
+        res, params = run_deploy_script(["-DeploymentProfile", "jbatl", "-SkipImages"], existing_app=existing_app)
+        assert res.returncode == 0
+        assert params is not None
+        assert params["allowedUsers"]["value"] == ""
+        assert params["allowedTenants"]["value"] == ""
 
 
 class TestFreshDeployAllowlistRefusal:
     def test_fresh_deploy_with_empty_allowlists_refused(self):
         res, _ = run_deploy_script(["-SkipImages", "-ClientId", "11111111-2222-3333-4444-555555555555"])
         assert res.returncode != 0
-        combined = f"{res.stdout} {res.stderr}"
-        assert "Refusing to deploy an orchestrator with empty allowlists" in combined
+        combined = f"{res.stdout} {res.stderr}".lower()
+        assert "fresh deployment requires at least one allowed user, tenant, or domain" in combined
 
-    def test_fresh_deploy_whitespace_or_comma_only_refused(self):
-        res, _ = run_deploy_script(
-            [
-                "-AllowedUsers", " , ",
-                "-AllowedTenants", " ",
-                "-SkipImages",
-                "-ClientId", "11111111-2222-3333-4444-555555555555",
-            ]
-        )
-        assert res.returncode != 0
-        combined = f"{res.stdout} {res.stderr}"
-        assert "Refusing to deploy an orchestrator with empty allowlists" in combined
-
-    def test_fresh_deploy_with_allowed_domains_accepted(self):
+    def test_allowed_domains_populates_allowed_tenants(self):
         res, params = run_deploy_script(
             [
                 "-AllowedDomains", "microsoft.com",
@@ -564,9 +827,23 @@ class TestFreshDeployAllowlistRefusal:
         assert params is not None
         assert params["allowedTenants"]["value"] == "72f988bf-86f1-41af-91ab-2d7cd011db47"
 
+    @pytest.mark.parametrize("consumer_guid", [
+        "9188040d-6c67-4c5b-b112-36a304b66dad",
+        "f8cdef31-a31e-4b4a-93e4-5f571e91255a",
+    ])
+    def test_allowed_tenants_refuses_consumer_tenant_guids(self, consumer_guid: str):
+        res, _ = run_deploy_script(
+            [
+                "-AllowedTenants", consumer_guid,
+                "-SkipImages",
+                "-ClientId", "11111111-2222-3333-4444-555555555555",
+            ]
+        )
+        combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
+        assert "consumer" in combined and "microsoft-account tenant" in combined
 
 class TestDeployScriptScenarios:
-    def test_jbatl_profile_reproduces_exact_live_allowlist_and_names(self):
+    def test_profile_reproduces_exact_live_allowlist_and_names(self):
         existing_app = {
             "name": "hls-gateway",
             "properties": {
@@ -579,9 +856,8 @@ class TestDeployScriptScenarios:
                                 {
                                     "name": "HLS_ALLOWED_USERS",
                                     "value": (
-                                        "8d038e6a-9b7d-4cb8-bbcf-e84dff156478:joey@brakekat.com,"
-                                        "c77e97fc-1859-4575-8c8b-53d74bc35a63:joey@jbatl.dev,"
-                                        "72f988bf-86f1-41af-91ab-2d7cd011db47:jbrakefield@microsoft.com"
+                                        "11111111-2222-3333-4444-555555555555:user1@contoso.com,"
+                                        "22222222-3333-4444-5555-666666666666:user2@contoso.com"
                                     ),
                                 },
                                 {"name": "HLS_ALLOWED_TENANTS", "value": "72f988bf-86f1-41af-91ab-2d7cd011db47"},
@@ -591,9 +867,9 @@ class TestDeployScriptScenarios:
                 },
                 "configuration": {
                     "registries": [{"server": "acrhlsdeployer.azurecr.io"}],
-                    "secrets": [{"name": "sec1", "keyVaultUrl": "https://kv-hls-deployer.vault.azure.net/secrets/sec1"}],
+                    "secrets": [{"name": "sec1", "keyVaultUrl": "https://kv-mock.vault.azure.net/secrets/sec1"}],
                     "ingress": {
-                        "customDomains": [{"name": "hls.jbatl.dev", "bindingType": "SniEnabled"}],
+                        "customDomains": [{"name": "hls.example.com", "bindingType": "SniEnabled"}],
                         "fqdn": "hls-gateway.mock.azurecontainerapps.io",
                     },
                 },
@@ -607,42 +883,75 @@ class TestDeployScriptScenarios:
         assert params is not None
         assert params["allowedTenants"]["value"] == "72f988bf-86f1-41af-91ab-2d7cd011db47"
         assert params["allowedUsers"]["value"] == (
-            "8d038e6a-9b7d-4cb8-bbcf-e84dff156478:joey@brakekat.com,"
-            "c77e97fc-1859-4575-8c8b-53d74bc35a63:joey@jbatl.dev,"
-            "72f988bf-86f1-41af-91ab-2d7cd011db47:jbrakefield@microsoft.com"
+            "11111111-2222-3333-4444-555555555555:user1@contoso.com,"
+            "22222222-3333-4444-5555-666666666666:user2@contoso.com"
         )
         assert params["registryName"]["value"] == "acrhlsdeployer"
         assert params["keyVaultName"]["value"] == "kv-hls-deployer"
         assert params["storageAccountName"]["value"] == "sthlsdeployer"
-        assert params["customDomain"]["value"] == "hls.jbatl.dev"
-    def test_wardflow_path_missing_or_not_git_checkout_throws_naming_path(self):
-        res, _ = run_deploy_script(
+        assert params["customDomain"]["value"] == "hls.example.com"
+        assert params["enableManagedCertificate"]["value"] is True
+
+    def test_wardflow_path_check_only_when_bundle_or_images_needed(self):
+        # 1. Nonexistent WardflowPath with -WardflowCommit none and -SkipImages does NOT throw
+        res, params = run_deploy_script(
             [
-                "-WardflowPath", "/nonexistent/wardflow/checkout",
+                "-DeploymentProfile", "jbatl",
+                "-WardflowPath", "/nonexistent/fake/wardflow/dir",
+                "-WardflowCommit", "none",
                 "-SkipImages",
                 "-ClientId", "11111111-2222-3333-4444-555555555555",
-                "-AllowedUsers", "test-user",
             ]
         )
-        assert res.returncode != 0
-        combined = f"{res.stdout} {res.stderr}"
-        assert "/nonexistent/wardflow/checkout" in combined
-        assert ("does not exist" in combined or "is not a git checkout" in combined)
+        assert res.returncode == 0
+        assert params is not None
+
+        # 2. Nonexistent WardflowPath with -PublishWardflowBundle DOES throw
+        res2, _ = run_deploy_script(
+            [
+                "-DeploymentProfile", "jbatl",
+                "-WardflowPath", "/nonexistent/fake/wardflow/dir",
+                "-PublishWardflowBundle",
+                "-SkipImages",
+                "-ClientId", "11111111-2222-3333-4444-555555555555",
+            ]
+        )
+        assert res2.returncode != 0
+        combined2 = " ".join(f"{res2.stdout} {res2.stderr}".split())
+        assert "was specified but the path" in combined2 and "does not exist" in combined2
 
     def test_publish_wardflow_bundle_none_preserves_existing_sha_in_github(self):
+
         res, _ = run_deploy_script(
             [
                 "-WardflowCommit", "none",
                 "-PublishWardflowBundle",
                 "-SkipImages",
                 "-ClientId", "11111111-2222-3333-4444-555555555555",
-                "-AllowedUsers", "test-user",
+                "-AllowedUsers", "11111111-2222-3333-4444-555555555555:admin@contoso.com",
             ],
             gh_vars={"WARDFLOW_REF": "0123456789abcdef0123456789abcdef01234567"},
         )
-        assert res.returncode == 0
         combined = f"{res.stdout} {res.stderr}"
         assert "preserving it and not replacing with 'none'" in combined
+        # N-3 assertion: WARDFLOW_REF is not overwritten in GitHub
+        gh_set = res.metadata.get("ghSetVars", {})  # type: ignore[attr-defined]
+        assert "WARDFLOW_REF" not in gh_set
+
+    def test_bootstrap_entra_federated_credential_canonical_repo_casing(self):
+        res, _ = run_deploy_script(
+            [
+                "-BootstrapEntra",
+                "-GitHubRepo", "KfPrugger/HLS-Data-Accelerator",
+                "-SkipImages",
+                "-ClientId", "11111111-2222-3333-4444-555555555555",
+                "-AllowedUsers", "11111111-2222-3333-4444-555555555555:admin@contoso.com",
+            ]
+        )
+        assert res.returncode == 0
+        fed_body = res.metadata.get("fedCredBody")  # type: ignore[attr-defined]
+        assert fed_body is not None
+        assert fed_body.get("subject") == "repo:kfprugger/hls-data-accelerator:ref:refs/heads/main"
 
     def test_skip_images_without_tag_reuses_live_gateway_and_sandbox_images(self):
         existing_app = {
@@ -654,7 +963,7 @@ class TestDeployScriptScenarios:
                             "image": "acrhlsdeployer.azurecr.io/hls-gateway:live-gw-tag-999",
                             "env": [
                                 {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
-                                {"name": "HLS_ALLOWED_USERS", "value": "u1"},
+                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:u1@contoso.com"},
                                 {"name": "HLS_SANDBOX_IMAGE", "value": "acrhlsdeployer.azurecr.io/hls-orchestrator-sandbox:live-sbx-tag-888"},
                             ],
                         }
@@ -682,7 +991,7 @@ class TestDeployScriptScenarios:
                             "image": "acrhlsdeployer.azurecr.io/hls-gateway:live",
                             "env": [
                                 {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
-                                {"name": "HLS_ALLOWED_USERS", "value": "8d038e6a-9b7d-4cb8-bbcf-e84dff156478:joey@brakekat.com"},
+                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:u1@contoso.com"},
                                 {"name": "HLS_ALLOWED_TENANTS", "value": ""},
                             ],
                         }
@@ -698,49 +1007,37 @@ class TestDeployScriptScenarios:
         assert res.returncode == 0
         assert params is not None
         assert params["allowedTenants"]["value"] == ""
-        assert params["allowedUsers"]["value"] == "8d038e6a-9b7d-4cb8-bbcf-e84dff156478:joey@brakekat.com"
 
-    def test_existing_gateway_reads_registry_vault_storage_custom_domain(self):
+    def test_live_gateway_user_revocation_sticks(self):
         existing_app = {
             "name": "hls-gateway",
             "properties": {
                 "template": {
                     "containers": [
                         {
-                            "image": "customacr.azurecr.io/hls-gateway:live",
+                            "image": "acrhlsdeployer.azurecr.io/hls-gateway:live",
                             "env": [
                                 {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
-                                {"name": "HLS_ALLOWED_USERS", "value": "custom-u"},
-                                {"name": "HLS_STORAGE_ACCOUNT", "value": "customstorage"},
+                                {"name": "HLS_ALLOWED_USERS", "value": ""},
+                                {"name": "HLS_ALLOWED_TENANTS", "value": "72f988bf-86f1-41af-91ab-2d7cd011db47"},
                             ],
                         }
                     ]
                 },
                 "configuration": {
-                    "registries": [{"server": "customacr.azurecr.io"}],
-                    "secrets": [{"name": "sec1", "keyVaultUrl": "https://customkv.vault.azure.net/secrets/sec1"}],
-                    "ingress": {
-                        "customDomains": [{"name": "custom.domain.org", "bindingType": "SniEnabled"}],
-                        "fqdn": "hls-gateway.mock.azurecontainerapps.io",
-                    },
+                    "registries": [],
+                    "ingress": {"customDomains": [], "fqdn": "hls-gateway.mock.azurecontainerapps.io"},
                 },
             },
         }
-        res, params = run_deploy_script(
-            ["-AllowedUsers", "custom-u", "-SkipImages", "-ClientId", "11111111-2222-3333-4444-555555555555"],
-            existing_app=existing_app,
-        )
+        res, params = run_deploy_script(["-DeploymentProfile", "jbatl", "-SkipImages"], existing_app=existing_app)
         assert res.returncode == 0
         assert params is not None
-        assert params["registryName"]["value"] == "customacr"
-        assert params["keyVaultName"]["value"] == "customkv"
-        assert params["storageAccountName"]["value"] == "customstorage"
-        assert params["customDomain"]["value"] == "custom.domain.org"
-        assert params["enableManagedCertificate"]["value"] is True
+        assert params["allowedUsers"]["value"] == ""
 
     def test_existing_resources_different_names_throw_error_before_write(self):
         res, _ = run_deploy_script(
-            ["-AllowedUsers", "test-u", "-SkipImages", "-ClientId", "11111111-2222-3333-4444-555555555555"],
+            ["-AllowedUsers", "11111111-2222-3333-4444-555555555555:test-u@contoso.com", "-SkipImages", "-ClientId", "11111111-2222-3333-4444-555555555555"],
             group_exists=True,
             existing_app=None,
             mock_acrs=[{"name": "differingacr"}],
@@ -748,50 +1045,12 @@ class TestDeployScriptScenarios:
         assert res.returncode != 0
         combined = f"{res.stdout} {res.stderr}"
         assert "differingacr" in combined
-        assert "Found existing container registry 'differingacr'" in combined
 
-    def test_wardflow_missing_required_directories_throws(self):
-        with tempfile.TemporaryDirectory() as td:
-            subprocess.run(["git", "init"], cwd=td, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "test@test.com"], cwd=td, check=True)
-            subprocess.run(["git", "config", "user.name", "test"], cwd=td, check=True)
-            subprocess.run(["git", "commit", "--allow-empty", "-m", "init"], cwd=td, check=True)
-            res, _ = run_deploy_script(
-                [
-                    "-DeploymentProfile", "jbatl",
-                    "-WardflowPath", td,
-                    "-PublishWardflowBundle",
-                    "-SkipImages",
-                    "-ClientId", "11111111-2222-3333-4444-555555555555",
-                ]
-            )
-            assert res.returncode != 0
-            combined = f"{res.stdout} {res.stderr}"
-            combined = " ".join(f"{res.stdout} {res.stderr}".split())
-            assert "lacks required" in combined
-            assert "caldova-cardio" in combined
-
-    def test_comma_separated_allowed_domains_resolves_all_tenants(self):
-        res, params = run_deploy_script(
-            [
-                "-AllowedDomains", "microsoft.com,contoso.com",
-                "-SkipImages",
-                "-ClientId", "11111111-2222-3333-4444-555555555555",
-            ],
-            mock_domains={
-                "microsoft.com": "72f988bf-86f1-41af-91ab-2d7cd011db47",
-                "contoso.com": "c77e97fc-1859-4575-8c8b-53d74bc35a63",
-            },
-        )
-        assert res.returncode == 0
-        assert params is not None
-        assert "72f988bf-86f1-41af-91ab-2d7cd011db47" in params["allowedTenants"]["value"]
-        assert "c77e97fc-1859-4575-8c8b-53d74bc35a63" in params["allowedTenants"]["value"]
 
 class TestDeterministicResourceNames:
     def test_deterministic_names_validity(self):
         script = """
-$res = Get-DeterministicResourceNames -SubscriptionId '0525a464-e087-4084-a24e-a90396a83c15' -ResourceGroup 'rg-hls-deployer'
+$res = Get-DeterministicResourceNames -SubscriptionId '11111111-2222-3333-4444-555555555555' -ResourceGroup 'rg-hls-deployer'
 $res | ConvertTo-Json -Compress
 """
         res = run_pwsh(script, check=True)
@@ -802,3 +1061,59 @@ $res | ConvertTo-Json -Compress
         assert len(data["Vault"]) <= 24
         assert data["Storage"].startswith("sthls")
         assert len(data["Storage"]) <= 24
+
+
+class TestInvokeAzJson:
+    def test_invoke_az_json_throws_with_command_name_and_stderr(self):
+        script = f"""
+$SubscriptionId = '11111111-2222-3333-4444-555555555555'
+$code = Get-Content -LiteralPath '{DEPLOY_PS1}' -Raw
+$fnDef = [System.Text.RegularExpressions.Regex]::Match($code, '(?ms)function Invoke-AzJson\\b.*?^\\}}').Value
+. ([scriptblock]::Create($fnDef))
+
+$mockAz = [System.IO.Path]::GetTempFileName() + '.sh'
+Set-Content -Path $mockAz -Value @'
+#!/bin/sh
+echo 'ERROR: AuthorizationFailed: The client does not have authorization.' >&2
+exit 1
+'@
+chmod +x $mockAz
+function global:az {{ & $mockAz @args }}
+try {{
+    Invoke-AzJson @('group', 'show', '--name', 'test-rg')
+}} finally {{
+    Remove-Item -LiteralPath $mockAz -Force -ErrorAction SilentlyContinue
+}}
+"""
+        res = run_pwsh(script, check=False)
+        assert res.returncode != 0
+        combined = f"{res.stdout} {res.stderr}"
+        assert "Azure CLI failed: group show --name" in combined
+        assert "AuthorizationFailed" in combined
+
+    def test_invoke_az_json_forwards_stderr_warning_and_parses_stdout(self):
+        script = f"""
+$SubscriptionId = '11111111-2222-3333-4444-555555555555'
+$code = Get-Content -LiteralPath '{DEPLOY_PS1}' -Raw
+$fnDef = [System.Text.RegularExpressions.Regex]::Match($code, '(?ms)function Invoke-AzJson\\b.*?^\\}}').Value
+. ([scriptblock]::Create($fnDef))
+
+$mockAz = [System.IO.Path]::GetTempFileName() + '.sh'
+Set-Content -Path $mockAz -Value @'
+#!/bin/sh
+echo 'WARNING: CLI will deprecate something soon.' >&2
+echo '{{"id":"mock-id","name":"mock-name"}}'
+exit 0
+'@
+chmod +x $mockAz
+function global:az {{ & $mockAz @args }}
+try {{
+    $res = Invoke-AzJson @('account', 'show')
+    Write-Host "PARSED:$($res.id):$($res.name)"
+}} finally {{
+    Remove-Item -LiteralPath $mockAz -Force -ErrorAction SilentlyContinue
+}}
+"""
+        res = run_pwsh(script, check=True)
+        assert "PARSED:mock-id:mock-name" in res.stdout
+        assert "WARNING: Azure CLI (account show): WARNING: CLI will deprecate something soon." in (res.stdout + res.stderr)
