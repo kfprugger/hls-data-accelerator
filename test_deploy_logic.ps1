@@ -254,4 +254,23 @@ $resTcgaWithDevCount = $expectedCountSb.InvokeReturnAsIs()
 if ($resTcgaWithDevCount -ne 115) {
     throw "TCGA expected device associations count from AST must remain 115 even with -DeviceCount set, got $resTcgaWithDevCount"
 }
+
+# AlertCooldownMinutes parameter validation (ValidateRange 1..1440, default 10)
+$cdParam = $daAst.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq "AlertCooldownMinutes" }
+if (-not $cdParam) {
+    throw "Deploy-All.ps1 is missing parameter AlertCooldownMinutes"
+}
+$cdDefault = $cdParam.DefaultValue.Extent.Text
+if ($cdDefault -ne "10") {
+    throw "AlertCooldownMinutes default value must be 10, got $cdDefault"
+}
+$rangeAttr = $cdParam.Attributes | Where-Object { $_.TypeName.FullName -eq "ValidateRange" }
+if (-not $rangeAttr) {
+    throw "AlertCooldownMinutes is missing [ValidateRange()] attribute"
+}
+$rangeArgs = @($rangeAttr.PositionalArguments | ForEach-Object { $_.Extent.Text })
+if ($rangeArgs[0] -ne "1" -or $rangeArgs[1] -ne "1440") {
+    throw "AlertCooldownMinutes range must be 1..1440, got $($rangeArgs -join '..')"
+}
+Write-Output "Deploy-All.ps1 AlertCooldownMinutes parameter tests passed."
 Write-Output "Deploy-All.ps1 AST, phase switches, and device-count argument tests passed."

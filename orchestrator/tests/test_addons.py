@@ -977,11 +977,43 @@ class WowDemoAddonWiringTests(unittest.IsolatedAsyncioTestCase):
         trig_args, trig_env = executed_sequence[trig_idx][1], executed_sequence[trig_idx][2]
         self.assertTrue(any("trigger_spo2_alert.py" in str(a) for a in trig_args))
         self.assertIn("--live", trig_args)
+        self.assertIn("--settle-seconds", trig_args)
+        self.assertEqual(trig_args[trig_args.index("--settle-seconds") + 1], "70")
         self.assertEqual(trig_env.get("HLS_ALERT_EMAIL"), "nurse@hospital.example")
-
         substeps = {s["name"]: s["status"] for s in runner.phase.get("subSteps", [])}
         self.assertEqual(substeps.get("rayfin-imaging: deploy clinical activator reflex"), "succeeded")
         self.assertEqual(substeps.get("rayfin-imaging: trigger SpO2 alert stopwatch"), "succeeded")
+
+    async def test_alert_stopwatch_passes_configured_cooldown(self):
+        runner = self.make_runner({
+            "alert_email": "nurse@hospital.example",
+            "alert_cooldown_minutes": 15,
+            "seed_tcga_cohort": False,
+            "enable_researcher_persona": False,
+        })
+        executed_sequence = []
+
+        async def track_command(title, args, *_, **kwargs):
+            executed_sequence.append((title, args))
+            runner.substep(title, "succeeded")
+            return ""
+
+        runner.command = AsyncMock(side_effect=track_command)
+        root = Path(__file__).resolve().parents[2] / "rayfin-imaging"
+        await runner.prepare_rayfin_imaging(root)
+
+        titles = [t[0] for t in executed_sequence]
+        act_idx = titles.index("rayfin-imaging: deploy clinical activator reflex")
+        trig_idx = titles.index("rayfin-imaging: trigger SpO2 alert stopwatch")
+        act_args = executed_sequence[act_idx][1]
+        trig_args = executed_sequence[trig_idx][1]
+
+        self.assertIn("--cooldown-minutes", act_args)
+        self.assertEqual(act_args[act_args.index("--cooldown-minutes") + 1], "15")
+        self.assertIn("--cooldown-minutes", trig_args)
+        self.assertEqual(trig_args[trig_args.index("--cooldown-minutes") + 1], "15")
+        self.assertIn("--settle-seconds", trig_args)
+        self.assertEqual(trig_args[trig_args.index("--settle-seconds") + 1], "70")
 
     async def test_databricks_interop_invoked_in_sequence(self):
         runner = self.make_runner({"verify_databricks_interop": True})

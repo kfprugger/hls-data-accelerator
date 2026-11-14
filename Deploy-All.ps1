@@ -109,7 +109,7 @@ param (
     [string]$DicomViewerResourceGroup = "rg-hds-dicom-viewer",
 
     # ── Phase 4 (Activator) ──
-    [string]$AlertEmail = "",               # Email for clinical alert notifications (e.g. joey@brakeat.com)
+    [string]$AlertEmail = "",               # Email for clinical alert notifications (e.g. nurse@hospital.com)
     [ValidateSet("WARNING", "URGENT", "CRITICAL")]
     [string]$AlertTierThreshold = "URGENT", # Minimum tier to send email: WARNING, URGENT, or CRITICAL
     [ValidateRange(1, 1440)]
