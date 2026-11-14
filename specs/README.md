@@ -485,7 +485,7 @@ Measurable verification criteria:
      (a) `WARDFLOW_ROOT` environment variable when set (if set to an empty path, raises `RuntimeError("WARDFLOW_ROOT environment variable is set to an empty path")`; if set to a non-existent path, raises `RuntimeError` naming the variable and path);
      (b) sibling checkout `../wardflow` next to the HLS repository root;
      (c) worktree parent sibling `root.parent.parent / "wardflow"` when repository sits under `.worktrees/`;
-     (d) legacy developer worktree path for `wardflow-jb-dev`.
+     (d) legacy developer path `$HOME/git/.worktrees/wardflow-jb-dev`.
      If none exist, returns `None`. When WardFlow is absent, Rayfin skips the persona app with an informational warning and proceeds; cardiology fails fast with an actionable error naming `WARDFLOW_ROOT`.
   3. **Add-on Run Warnings**: Add-on warnings are cleared at the start of each run (`state.pop("warnings", None)`). Non-fatal warnings (such as Databricks alert recipient warnings when the user is not a registered workspace user, or SpO2 alert stopwatch probe warnings) are recorded under `customStatus.addons.<name>.warnings` and surfaced in add-on status.
   4. Rayfin imaging cache: Non-hosted runs (`HLS_HOSTED=0`) always download and convert imaging slides on the fly; hosted runs (`HLS_HOSTED=1`) read from the shared cache on `/data-share`.
