@@ -337,21 +337,23 @@ class PersistentDatabaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as data_dir_str, tempfile.TemporaryDirectory() as cli_dir_str:
             data_dir = Path(data_dir_str)
             cli_dir = Path(cli_dir_str)
-            (cli_dir / "azureProfile.json").write_text(json.dumps({
-                "subscriptions": [{"id": "0525a464-e087-4084-a24e-a90396a83c15", "tenantId": "c77e97fc-1859-4575-8c8b-53d74bc35a63", "isDefault": True}]
-            }))
-            (cli_dir / "msal_token_cache.json").write_text(json.dumps({
-                "AccessToken": {"at-1": {"secret": "must-be-stripped"}},
-                "IdToken": {"id-1": {"secret": "must-be-stripped"}},
-                "RefreshToken": {"rt-1": {"secret": "refresh-secret-value"}},
-                "Account": {"acct-1": {"username": "joey@jbatl.dev"}},
-                "AppMetadata": {},
-            }))
+            def populate_cli():
+                (cli_dir / "azureProfile.json").write_text(json.dumps({
+                    "subscriptions": [{"id": "11111111-2222-3333-4444-555555555555", "tenantId": "33333333-3333-4333-8333-333333333333", "isDefault": True}]
+                }))
+                (cli_dir / "msal_token_cache.json").write_text(json.dumps({
+                    "AccessToken": {"at-1": {"secret": "must-be-stripped"}},
+                    "IdToken": {"id-1": {"secret": "must-be-stripped"}},
+                    "RefreshToken": {"rt-1": {"secret": "refresh-secret-value"}},
+                    "Account": {"acct-1": {"username": "user@example.com"}},
+                    "AppMetadata": {},
+                }))
+            populate_cli()
             env = {
                 "HLS_DATA_DIR": data_dir_str,
                 "AZURE_CONFIG_DIR": cli_dir_str,
                 "HLS_GATEWAY_KEY": "gateway-secret-key-for-user",
-                "HLS_SANDBOX_USER_TID": "c77e97fc-1859-4575-8c8b-53d74bc35a63",
+                "HLS_SANDBOX_USER_TID": "33333333-3333-4333-8333-333333333333",
                 "HLS_SANDBOX_USER_OID": "55555555-5555-4555-8555-555555555555",
             }
             with patch.dict(os.environ, env):
@@ -372,21 +374,126 @@ class PersistentDatabaseTests(unittest.TestCase):
                 self.assertEqual(restored_msal["IdToken"], {})
                 self.assertEqual(restored_msal["RefreshToken"]["rt-1"]["secret"], "refresh-secret-value")
 
-                # Another sandbox that only knows (tid, oid) — or has a different gateway key — cannot decrypt
+                # Another sandbox with a different gateway key cannot decrypt and deletes the unreadable seal
                 for f in cli_dir.iterdir():
                     f.unlink()
                 with patch.dict(os.environ, {"HLS_GATEWAY_KEY": "different-sandbox-gateway-key"}):
                     self.assertFalse(hosted.restore_azure_auth_cache())
                     self.assertFalse((cli_dir / "msal_token_cache.json").exists())
+                    self.assertFalse(seal_file.exists())
+
+                # Re-populate and re-seal before testing wrong user identity
+                populate_cli()
+                self.assertTrue(hosted.seal_azure_auth_cache())
+                self.assertTrue(seal_file.is_file())
+                for f in cli_dir.iterdir():
+                    f.unlink()
                 with patch.dict(os.environ, {"HLS_SANDBOX_USER_OID": "00000000-0000-0000-0000-000000000000"}):
                     self.assertFalse(hosted.restore_azure_auth_cache())
                     self.assertFalse((cli_dir / "msal_token_cache.json").exists())
-
+                    self.assertFalse(seal_file.exists())
 
                 # Verify logout clears the seal
+                populate_cli()
+                self.assertTrue(hosted.seal_azure_auth_cache())
+                self.assertTrue(seal_file.is_file())
                 hosted.clear_azure_auth_seal()
                 self.assertFalse(seal_file.exists())
 
+    def test_legacy_version1_seal_rejected_and_unlinked_and_sweep_behavior(self):
+        import hashlib
+        import zlib
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        with tempfile.TemporaryDirectory() as data_dir_str, tempfile.TemporaryDirectory() as cli_dir_str:
+            data_dir = Path(data_dir_str)
+            cli_dir = Path(cli_dir_str)
+            tid = "33333333-3333-4333-8333-333333333333"
+            oid = "55555555-5555-4555-8555-555555555555"
+            env = {
+                "HLS_DATA_DIR": data_dir_str,
+                "AZURE_CONFIG_DIR": cli_dir_str,
+                "HLS_GATEWAY_KEY": "gateway-secret-key-for-user",
+                "HLS_SANDBOX_USER_TID": tid,
+                "HLS_SANDBOX_USER_OID": oid,
+            }
+            with patch.dict(os.environ, env):
+                # Only a single current gateway-key-bound key is derived
+                self.assertEqual(len(hosted._derive_seal_keys()), 1)
+
+                # (i) Legacy version-1 seal written with old tid:oid key
+                identity = f"{tid}:{oid}".encode("utf-8")
+                salt = hashlib.sha256(identity).digest()
+                legacy_key = hosted._hkdf(f"hls-seal-v2:{tid}:{oid}".encode("utf-8"), salt, b"hls-sandbox-azure-auth-seal-v1")
+                payload_v1 = {
+                    "version": 1,
+                    "azureProfile": {"subscriptions": []},
+                    "msalTokenCache": {"RefreshToken": {"rt-1": {"secret": "legacy-secret"}}},
+                }
+                plaintext_v1 = zlib.compress(json.dumps(payload_v1).encode("utf-8"))
+                nonce_v1 = os.urandom(12)
+                ciphertext_v1 = AESGCM(legacy_key).encrypt(nonce_v1, plaintext_v1, b"hls-azure-auth-v1")
+                seal_file = data_dir / ".encrypted-azure-auth.bin"
+                seal_file.write_bytes(b"HLS1" + nonce_v1 + ciphertext_v1)
+                self.assertTrue(seal_file.is_file())
+
+                # Restore returns False, MSAL cache is not restored, and the legacy seal is deleted
+                self.assertFalse(hosted.restore_azure_auth_cache())
+                self.assertFalse((cli_dir / "msal_token_cache.json").exists())
+                self.assertFalse(seal_file.exists())
+
+                # (ii) Current version-2 seal restores
+                (cli_dir / "azureProfile.json").write_text(json.dumps({
+                    "subscriptions": [{"id": "11111111-2222-3333-4444-555555555555", "tenantId": tid, "isDefault": True}]
+                }))
+                (cli_dir / "msal_token_cache.json").write_text(json.dumps({
+                    "AccessToken": {},
+                    "IdToken": {},
+                    "RefreshToken": {"rt-1": {"secret": "v2-refresh-secret"}},
+                    "Account": {"acct-1": {"username": "user@example.com"}},
+                    "AppMetadata": {},
+                }))
+                self.assertTrue(hosted.seal_azure_auth_cache())
+                self.assertTrue(seal_file.is_file())
+                for f in cli_dir.iterdir():
+                    f.unlink()
+                self.assertTrue(hosted.restore_azure_auth_cache())
+                self.assertTrue((cli_dir / "msal_token_cache.json").exists())
+                restored = json.loads((cli_dir / "msal_token_cache.json").read_text())
+                self.assertEqual(restored["RefreshToken"]["rt-1"]["secret"], "v2-refresh-secret")
+
+                # (iv) Missing keys do not delete the seal
+                for f in cli_dir.iterdir():
+                    f.unlink()
+                with patch.dict(os.environ, {"HLS_GATEWAY_KEY": ""}):
+                    self.assertFalse(hosted.restore_azure_auth_cache())
+                    self.assertTrue(seal_file.exists())
+                with patch.dict(os.environ, {"HLS_SANDBOX_USER_TID": ""}):
+                    self.assertFalse(hosted.restore_azure_auth_cache())
+                    self.assertTrue(seal_file.exists())
+
+                # (iii) Sweep deletes peer's legacy seal and keeps version-2 seal
+                with tempfile.TemporaryDirectory() as shared_root_str:
+                    shared_root = Path(shared_root_str)
+                    peer_legacy = shared_root / "peer_legacy"
+                    peer_legacy.mkdir()
+                    (peer_legacy / ".encrypted-azure-auth.bin").write_bytes(b"HLS1" + nonce_v1 + ciphertext_v1)
+
+                    peer_v2 = shared_dir_v2 = shared_root / "peer_v2"
+                    peer_v2.mkdir()
+                    (peer_v2 / ".encrypted-azure-auth.bin").write_bytes(seal_file.read_bytes())
+
+                    peer_corrupt = shared_root / "peer_corrupt"
+                    peer_corrupt.mkdir()
+                    (peer_corrupt / ".encrypted-azure-auth.bin").write_bytes(b"corrupt-data")
+
+                    sweep_stats = hosted.sweep_legacy_azure_auth_seals(shared_root)
+                    self.assertEqual(sweep_stats["scanned"], 3)
+                    self.assertEqual(sweep_stats["kept"], 1)
+                    self.assertEqual(sweep_stats["deleted"], 2)
+                    self.assertFalse((peer_legacy / ".encrypted-azure-auth.bin").exists())
+                    self.assertFalse((peer_corrupt / ".encrypted-azure-auth.bin").exists())
+                    self.assertTrue((peer_v2 / ".encrypted-azure-auth.bin").exists())
     def test_hotfix_tar_requires_matching_image_commit_and_never_runs_from_shared_dir(self):
         import io
         import tarfile

@@ -101,11 +101,7 @@ function Resolve-AllowedDomain {
     $tenantId = $tid.ToLowerInvariant()
 
     # Refuse consumer Microsoft-account tenants
-    $consumerTenants = @(
-        '9188040d-6c67-4c5b-b112-36a304b66dad', # Personal Microsoft Accounts
-        'f8cdef31-a31e-4b4a-93e4-5f571e91255a'  # Consumers / MSA
-    )
-    if ($tenantId -in $consumerTenants) {
+    if ($tenantId -in (Get-ConsumerTenantIds)) {
         throw "Domain '$validDomain' resolved to consumer Microsoft-account tenant '$tenantId', which is refused."
     }
 
@@ -160,6 +156,15 @@ function Resolve-AllowedDomains {
     return ($tenants -join ',')
 }
 
+function Get-ConsumerTenantIds {
+    return @(
+        '9188040d-6c67-4c5b-b112-36a304b66dad', # Personal Microsoft Accounts
+        'f8cdef31-a31e-4b4a-93e4-5f571e91255a'  # Consumers / MSA
+    )
+}
+
+$ConsumerTenantIds = Get-ConsumerTenantIds
+
 function Import-DeploymentProfile {
     [CmdletBinding(DefaultParameterSetName = 'ByName')]
     param(
@@ -177,11 +182,12 @@ function Import-DeploymentProfile {
     $profilePath = if ($PSCmdlet.ParameterSetName -eq 'ByPath') {
         $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     } else {
-        $pathCandidate = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfileName)
-        if (Test-Path -LiteralPath $pathCandidate) {
-            $pathCandidate
-        } elseif ($ProfileName -match '[/\\~]') {
-            $pathCandidate
+        $isPath = [System.IO.Path]::IsPathRooted($ProfileName) -or
+                  $ProfileName.Contains('/') -or
+                  $ProfileName.Contains('\') -or
+                  $ProfileName.StartsWith('~')
+        if ($isPath) {
+            $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProfileName)
         } else {
             if (-not $ProfilesDir) {
                 $ProfilesDir = Join-Path $PSScriptRoot 'profiles'
@@ -194,10 +200,10 @@ function Import-DeploymentProfile {
             Join-Path $ProfilesDir $fileName
         }
     }
-    if (-not (Test-Path -LiteralPath $profilePath)) {
+    if (-not (Test-Path -LiteralPath $profilePath -PathType Leaf)) {
         throw "Deployment profile not found at '$profilePath'."
     }
-    $data = Import-PowerShellDataFile -Path $profilePath
+    $data = Import-PowerShellDataFile -LiteralPath $profilePath
 
     $allowedKeys = @(
         'SubscriptionId',
@@ -275,5 +281,6 @@ Export-ModuleMember -Function @(
     'Resolve-AllowedDomains',
     'Import-DeploymentProfile',
     'Get-DeterministicResourceNames',
-    'Test-CustomDomainDnsZone'
-)
+    'Test-CustomDomainDnsZone',
+    'Get-ConsumerTenantIds'
+) -Variable @('ConsumerTenantIds')

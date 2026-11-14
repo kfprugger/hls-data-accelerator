@@ -37,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from shared.policy_tags import normalize_policy_tags
 from shared.teardown_scan import live_fabric_workspaces_for_teardown
 from shared.runtime_paths import DATA_DIR, state_dir
-from shared.hosted import HOSTED, install_hosted_routes, shutdown_auth, restore_azure_auth_cache, seal_azure_auth_cache, touch_hosted_activity
+from shared.hosted import HOSTED, install_hosted_routes, shutdown_auth, restore_azure_auth_cache, seal_azure_auth_cache, touch_hosted_activity, sweep_legacy_azure_auth_seals
 
 LOG_DIR = DATA_DIR
 LOG_SESSION_ID = re.sub(r"[^A-Za-z0-9_.-]", "_", os.environ.get("ORCHESTRATOR_LOG_SESSION", "").strip() or (datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") if HOSTED else ""))
@@ -288,6 +288,7 @@ mark_stale_as_terminated()
 reconcile_from_state_tracking_dir(state_dir(Path(__file__).resolve().parent.parent))
 backfill_form_history_from_deployments()
 if HOSTED:
+    sweep_legacy_azure_auth_seals()
     restore_azure_auth_cache()
 CACHE_FILE = DATA_DIR / ".orchestrator-cache.json"
 

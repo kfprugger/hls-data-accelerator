@@ -108,13 +108,12 @@ az account set --subscription <subscription-id>
 
 ### Recommended: Update via script (safest)
 
-Re-running the script with `-SkipImages` preserves existing live settings while safely unioning new domains or overriding users:
+Re-running the script with `-SkipImages` preserves existing live settings while safely unioning new domains or overriding users. Substitute `<domain-to-approve>` with a domain you own or trust:
 
 ```powershell
 # Add another domain to the allowed tenants without touching images or clearing existing tenants
-./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile ~/.config/hls-hosted/profiles/operator.psd1 -SkipImages -AllowedDomains 'contoso.com'
+./hosted/Deploy-HostedOrchestrator.ps1 -DeploymentProfile ~/.config/hls-hosted/profiles/operator.psd1 -SkipImages -AllowedDomains '<domain-to-approve>'
 ```
-
 When you omit `-ImageTag`, `-SkipImages` reuses the live gateway image and live sandbox image from Container Apps. It does not rebuild or change images. If you supply an explicit `-ImageTag`, that image tag must already exist in the container registry.
 
 ### Direct CLI update
