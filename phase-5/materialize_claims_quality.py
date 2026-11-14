@@ -27,14 +27,14 @@ try:
     from pyspark.sql import SparkSession, functions as F, Window
     from pyspark.sql.types import (
         StructType, StructField, StringType, DoubleType, IntegerType,
-        LongType, DateType, TimestampType, BooleanType
+        LongType, TimestampType, BooleanType
     )
     from pyspark.sql.readwriter import DataFrameWriter, DataFrameReader
 except ImportError:
     SparkSession = None
     F = None
     Window = None
-    StructType = StructField = StringType = DoubleType = IntegerType = LongType = DateType = TimestampType = BooleanType = None
+    StructType = StructField = StringType = DoubleType = IntegerType = LongType = TimestampType = BooleanType = None
     DataFrameWriter = DataFrameReader = None
 
 from datetime import datetime, date
@@ -237,6 +237,73 @@ def is_missing_table_error(exc: Exception) -> bool:
     return False
 
 
+class MissingSourceTableError(RuntimeError):
+    """A table that a Gold step reads does not exist."""
+
+    def __init__(self, table_ident: str, cause: Exception):
+        super().__init__(f"source table '{table_ident}' is missing: {cause}")
+        self.table_ident = table_ident
+
+
+def read_step_source(read_table, table_ident: str):
+    """Read one step source table.
+
+    A missing table raises MissingSourceTableError; any other read failure raises
+    RuntimeError naming the table.
+    """
+    try:
+        return read_table(table_ident)
+    except Exception as error:
+        if is_missing_table_error(error):
+            raise MissingSourceTableError(table_ident, error) from error
+        raise RuntimeError(f"Failed to read source table '{table_ident}': {error}") from error
+
+
+def overwrite_gold_table(df, gold_lakehouse: str, table_name: str) -> None:
+    """Replace a recomputed Gold table, data and schema.
+
+    Every Gold table is a whole-table recompute, so the schema of the previous
+    version (including an empty placeholder's declared schema) must never block the
+    new rows. A failed write raises RuntimeError naming the table.
+    """
+    table_ident = f"{gold_lakehouse}.{table_name}" if gold_lakehouse else table_name
+    try:
+        df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").saveAsTable(table_ident)
+    except Exception as error:
+        raise RuntimeError(f"Failed to write gold table '{table_name}': {error}") from error
+
+
+def handle_gold_step_error(
+    step_name: str,
+    output_tables: list[str],
+    error: Exception,
+    allow_empty_tables: set[str] | None = None,
+) -> None:
+    """Decide whether a failed Gold step may be skipped.
+
+    Only a missing source table for a step whose outputs are all optional is skipped;
+    the step and its unrefreshed tables are named. Every other failure (a missing
+    source for a step with a required output, or any read, transform or write error)
+    raises RuntimeError naming the step and its Gold tables.
+    """
+    if allow_empty_tables is None:
+        allow_empty_tables = ALLOW_EMPTY_TABLES
+    if isinstance(error, MissingSourceTableError):
+        required = [t for t in output_tables if t not in allow_empty_tables]
+        if not required:
+            print(
+                f"  ℹ {step_name} skipped: {error}; "
+                f"optional Gold tables not refreshed: {', '.join(output_tables)}"
+            )
+            return
+        raise RuntimeError(
+            f"{step_name} failed: {error}; required Gold tables not refreshed: {', '.join(required)}"
+        ) from error
+    raise RuntimeError(
+        f"{step_name} failed; Gold tables not refreshed: {', '.join(output_tables)}: {error}"
+    ) from error
+
+
 def materialize_dim_patient(
     spark,
     gold_lakehouse: str,
@@ -336,9 +403,7 @@ def materialize_dim_patient(
     ])
     dim_patient_df = spark.createDataFrame(patient_rows, dim_patient_schema)
     dim_patient_df = dim_patient_df.withColumn("load_timestamp", F.current_timestamp())
-    target_table = f"{gold_lakehouse}.dim_patient" if gold_lakehouse else "dim_patient"
-    dim_patient_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true") \
-        .saveAsTable(target_table)
+    overwrite_gold_table(dim_patient_df, gold_lakehouse, "dim_patient")
     print(f"  ✓ dim_patient: {len(patient_rows)} unique patients")
     return patient_rows
 
@@ -390,9 +455,14 @@ def count_or_create_gold_table(
             raise RuntimeError(
                 f"Required gold table '{table_name}' is missing and cannot be created empty"
             ) from read_error
-        print(f"  {table_name}: not created ({read_error})")
+        print(f"  {table_name}: table is missing ({read_error})")
         print(f"  {table_name}: creating empty Direct Lake placeholder")
-        create_empty_gold_table(spark, gold_lakehouse, table_name)
+        try:
+            create_empty_gold_table(spark, gold_lakehouse, table_name)
+        except Exception as create_error:
+            raise RuntimeError(
+                f"Failed to create empty placeholder for optional gold table '{table_name}': {create_error}"
+            ) from create_error
         return 0, True
 
     try:
@@ -488,12 +558,28 @@ def run_pipeline() -> None:
     print(f"Measurement period: {MEASUREMENT_YEAR_START} to {MEASUREMENT_YEAR_END}")
 
     # ============================================================================
-    # HELPERS: Silver table reads and FHIR reference normalization
+    # HELPERS: step source reads and FHIR reference normalization
     # ============================================================================
 
     def read_silver(table_name):
-        """Read a Silver Lakehouse FHIR table."""
-        return patched_read_table(f"{SILVER_LAKEHOUSE}.{table_name}")
+        """Read a Silver Lakehouse FHIR table; a missing table raises MissingSourceTableError."""
+        return read_step_source(patched_read_table, f"{SILVER_LAKEHOUSE}.{table_name}")
+
+    def read_gold(table_name):
+        """Read a Gold table written by an earlier step; a missing table raises MissingSourceTableError."""
+        return read_step_source(
+            lambda table_ident: spark.read.format("delta").table(table_ident),
+            f"{GOLD_LAKEHOUSE}.{table_name}",
+        )
+
+    def read_optional_gold(table_name):
+        """Read an optional Gold input, creating its empty placeholder first if it is missing.
+
+        A downstream step can then run on the empty table instead of failing because an
+        earlier step skipped an absent optional source.
+        """
+        count_or_create_gold_table(spark, GOLD_LAKEHOUSE, table_name)
+        return read_gold(table_name)
 
 
     def fhir_reference(column_name, resource_type, path="$"):
@@ -562,21 +648,10 @@ def run_pipeline() -> None:
 
         # payer_category mirrors the normalized payer type for stratified reporting.
         dim_payer = dim_payer.withColumn("payer_category", F.col("payer_type"))
-        dim_payer.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.dim_payer")
+        overwrite_gold_table(dim_payer, GOLD_LAKEHOUSE, "dim_payer")
         print(f"  ✓ dim_payer: {dim_payer.count()} rows (with payer_category)")
     except Exception as e:
-        print(f"  ⚠ Coverage table not available yet — creating empty dim_payer: {e}")
-        dim_payer_schema = StructType([
-            StructField("payer_key", LongType()), StructField("payer_id", StringType()),
-            StructField("payer_name", StringType()), StructField("payer_type", StringType()),
-            StructField("payer_category", StringType()),
-            StructField("coverage_start", DateType()), StructField("coverage_end", DateType()),
-            StructField("patient_ref", StringType()), StructField("is_active", IntegerType()),
-            StructField("load_timestamp", TimestampType())
-        ])
-        spark.createDataFrame([], dim_payer_schema).write.format("delta").mode("overwrite") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.dim_payer")
+        handle_gold_step_error("Step 1: dim_payer", ["dim_payer"], e)
 
     # ============================================================================
     # STEP 1b: BUILD patient_payer — primary payer per patient (for stratification)
@@ -588,7 +663,7 @@ def run_pipeline() -> None:
     print("\n--- Step 1b: patient_payer (stratification lookup) ---")
     patient_payer = None
     try:
-        dp = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.dim_payer")
+        dp = read_gold("dim_payer")
         if dp.count() > 0:
             patient_payer = dp.withColumn(
                 "patient_id",
@@ -608,8 +683,10 @@ def run_pipeline() -> None:
             print(f"  ✓ patient_payer: {patient_payer.count()} patients mapped")
         else:
             print("  ⚠ dim_payer is empty — payer stratification will default to 'Unknown'")
+    except MissingSourceTableError as e:
+        print(f"  ℹ dim_payer is missing ({e}) — payer stratification will default to 'Unknown'")
     except Exception as e:
-        print(f"  ⚠ patient_payer build failed (non-fatal, defaults to Unknown): {e}")
+        raise RuntimeError(f"Step 1b: patient_payer lookup from dim_payer failed: {e}") from e
 
 
     # ============================================================================
@@ -646,10 +723,10 @@ def run_pipeline() -> None:
             F.current_timestamp().alias("load_timestamp")
         ).dropDuplicates(["icd_code"])
 
-        dim_diagnosis.write.format("delta").mode("overwrite").saveAsTable(f"{GOLD_LAKEHOUSE}.dim_diagnosis")
+        overwrite_gold_table(dim_diagnosis, GOLD_LAKEHOUSE, "dim_diagnosis")
         print(f"  ✓ dim_diagnosis: {dim_diagnosis.count()} rows")
     except Exception as e:
-        print(f"  ⚠ Condition table issue: {e}")
+        handle_gold_step_error("Step 2: dim_diagnosis", ["dim_diagnosis"], e)
 
 
     # ============================================================================
@@ -725,7 +802,7 @@ def run_pipeline() -> None:
         # the EOB itself; fall back to the patient's primary Coverage; default to
         # "Unknown" when no Coverage data is available.
         if patient_payer is not None:
-            dp_lookup = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.dim_payer") \
+            dp_lookup = read_gold("dim_payer") \
                 .select(F.col("payer_id").alias("coverage_id"),
                         F.col("payer_category").alias("claim_payer_category"))
             fact_claim = fact_claim.join(dp_lookup, "coverage_id", "left") \
@@ -737,12 +814,10 @@ def run_pipeline() -> None:
         else:
             fact_claim = fact_claim.withColumn("payer_category", F.lit("Unknown"))
 
-        fact_claim.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.fact_claim")
+        overwrite_gold_table(fact_claim, GOLD_LAKEHOUSE, "fact_claim")
         print(f"  ✓ fact_claim: {fact_claim.count()} rows (with payer_category)")
     except Exception as e:
-        print(f"  ⚠ ExplanationOfBenefit not available yet: {e}")
-        print("  → Claims tables will be populated after Synthea re-run with claims enabled")
+        handle_gold_step_error("Step 3: fact_claim", ["fact_claim"], e)
 
 
     # ============================================================================
@@ -780,10 +855,10 @@ def run_pipeline() -> None:
             F.current_timestamp().alias("load_timestamp")
         )
 
-        fact_diagnosis.write.format("delta").mode("overwrite").saveAsTable(f"{GOLD_LAKEHOUSE}.fact_diagnosis")
+        overwrite_gold_table(fact_diagnosis, GOLD_LAKEHOUSE, "fact_diagnosis")
         print(f"  ✓ fact_diagnosis: {fact_diagnosis.count()} rows")
     except Exception as e:
-        print(f"  ⚠ fact_diagnosis issue: {e}")
+        handle_gold_step_error("Step 4: fact_diagnosis", ["fact_diagnosis"], e)
 
 
     # ============================================================================
@@ -1069,8 +1144,7 @@ def run_pipeline() -> None:
         else:
             all_measures = all_measures.withColumn("payer_category", F.lit("Unknown"))
 
-        all_measures.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_quality_measures")
+        overwrite_gold_table(all_measures, GOLD_LAKEHOUSE, "agg_quality_measures")
         print(f"  ✓ agg_quality_measures: {all_measures.count()} rows across 7 measures (with payer_category)")
 
         # ---- Build agg_quality_summary ----
@@ -1095,14 +1169,13 @@ def run_pipeline() -> None:
                 .otherwise(75.0)
         ).withColumn("load_timestamp", F.current_timestamp())
 
-        agg_summary.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_quality_summary")
+        overwrite_gold_table(agg_summary, GOLD_LAKEHOUSE, "agg_quality_summary")
         print(f"  ✓ agg_quality_summary: {agg_summary.count()} rows (per measure × payer_category)")
 
     except Exception as e:
-        print(f"  ⚠ Quality measures computation error: {e}")
-        import traceback
-        traceback.print_exc()
+        handle_gold_step_error(
+            "Step 5: CMS Quality Measures", ["agg_quality_measures", "agg_quality_summary"], e
+        )
 
 
     # ============================================================================
@@ -1164,13 +1237,11 @@ def run_pipeline() -> None:
             "is_chronic", F.lit(1)
         ).withColumn("load_timestamp", F.current_timestamp())
 
-        med_adherence.write.format("delta").mode("overwrite").saveAsTable(
-            f"{GOLD_LAKEHOUSE}.agg_medication_adherence"
-        )
+        overwrite_gold_table(med_adherence, GOLD_LAKEHOUSE, "agg_medication_adherence")
         print(f"  ✓ agg_medication_adherence: {med_adherence.count()} rows")
 
     except Exception as e:
-        print(f"  ⚠ Medication adherence error: {e}")
+        handle_gold_step_error("Step 6: Medication Adherence", ["agg_medication_adherence"], e)
 
 
     # ============================================================================
@@ -1180,7 +1251,7 @@ def run_pipeline() -> None:
     print("\n--- Step 7: Care Gaps ---")
 
     try:
-        quality_df = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.agg_quality_measures")
+        quality_df = read_gold("agg_quality_measures")
 
         # Care gaps = patients in denominator but NOT meeting quality
         care_gaps = quality_df.filter(
@@ -1203,13 +1274,11 @@ def run_pipeline() -> None:
             F.current_timestamp().alias("load_timestamp")
         )
 
-        care_gaps.write.format("delta").mode("overwrite").saveAsTable(
-            f"{GOLD_LAKEHOUSE}.care_gaps"
-        )
+        overwrite_gold_table(care_gaps, GOLD_LAKEHOUSE, "care_gaps")
         print(f"  ✓ care_gaps: {care_gaps.count()} rows")
 
     except Exception as e:
-        print(f"  ⚠ Care gaps error: {e}")
+        handle_gold_step_error("Step 7: Care Gaps", ["care_gaps"], e)
 
 
 
@@ -1220,9 +1289,10 @@ def run_pipeline() -> None:
     print("\n--- Step 8: Star Rating Computation ---")
 
     try:
-        quality_summary = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.agg_quality_summary")
-        adherence_df = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.agg_medication_adherence")
-        gaps_df = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.care_gaps")
+        quality_summary = read_gold("agg_quality_summary")
+        # agg_medication_adherence is optional: Step 6 skips it when MedicationRequest is absent.
+        adherence_df = read_optional_gold("agg_medication_adherence")
+        gaps_df = read_gold("care_gaps")
 
         # CMS Star Rating methodology:
         #   - Each measure gets a 1-5 star based on performance cut points
@@ -1304,8 +1374,7 @@ def run_pipeline() -> None:
         star_detail = all_rated.withColumn("overall_weighted_star", F.lit(overall_star))
         star_detail = star_detail.withColumn("load_timestamp", F.current_timestamp())
 
-        star_detail.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.star_rating_detail")
+        overwrite_gold_table(star_detail, GOLD_LAKEHOUSE, "star_rating_detail")
         print(f"  ✓ star_rating_detail: {star_detail.count()} measures, overall weighted star: {overall_star}")
 
         # ---- Star Rating Simulation (what-if gap closure) ----
@@ -1339,13 +1408,13 @@ def run_pipeline() -> None:
         ])
         sim_df = spark.createDataFrame(sim_rows, sim_schema)
         sim_df = sim_df.withColumn("load_timestamp", F.current_timestamp())
-        sim_df.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.star_rating_simulation")
+        overwrite_gold_table(sim_df, GOLD_LAKEHOUSE, "star_rating_simulation")
         print(f"  ✓ star_rating_simulation: {sim_df.count()} scenario rows")
 
     except Exception as e:
-        print(f"  ⚠ Star rating computation error: {e}")
-        import traceback; traceback.print_exc()
+        handle_gold_step_error(
+            "Step 8: Star Rating Computation", ["star_rating_detail", "star_rating_simulation"], e
+        )
 
 
     # ============================================================================
@@ -1382,8 +1451,7 @@ def run_pipeline() -> None:
         ])
         dim_hcc = spark.createDataFrame(hcc_ref, dim_hcc_schema)
         dim_hcc = dim_hcc.withColumn("load_timestamp", F.current_timestamp())
-        dim_hcc.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.dim_hcc")
+        overwrite_gold_table(dim_hcc, GOLD_LAKEHOUSE, "dim_hcc")
         print(f"  ✓ dim_hcc: {dim_hcc.count()} HCC categories")
 
         # Map patient conditions to HCC codes
@@ -1423,8 +1491,7 @@ def run_pipeline() -> None:
             "hierarchy_applied", F.when(F.col("hierarchy_rank") == 1, True).otherwise(False)
         ).withColumn("load_timestamp", F.current_timestamp())
 
-        patient_hcc_final.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.fact_patient_hcc")
+        overwrite_gold_table(patient_hcc_final, GOLD_LAKEHOUSE, "fact_patient_hcc")
         print(f"  ✓ fact_patient_hcc: {patient_hcc_final.count()} patient-HCC mappings")
 
         # Compute RAF scores per patient
@@ -1482,8 +1549,7 @@ def run_pipeline() -> None:
             "hcc_count", "hcc_list", "raf_score", "risk_tier", "annual_revenue", "payer_category"
         ).withColumn("load_timestamp", F.current_timestamp())
 
-        risk_scores.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_risk_scores")
+        overwrite_gold_table(risk_scores, GOLD_LAKEHOUSE, "agg_risk_scores")
         avg_raf = risk_scores.agg(F.avg("raf_score")).collect()[0][0] or 0
         print(f"  ✓ agg_risk_scores: {risk_scores.count()} patients, avg RAF: {avg_raf:.3f}")
 
@@ -1495,8 +1561,7 @@ def run_pipeline() -> None:
             F.round(F.sum("annual_revenue"), 2).alias("total_annual_revenue")
         ).withColumn("load_timestamp", F.current_timestamp())
 
-        risk_summary.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_risk_summary")
+        overwrite_gold_table(risk_summary, GOLD_LAKEHOUSE, "agg_risk_summary")
         print(f"  ✓ agg_risk_summary: {risk_summary.count()} rows")
 
         # Revenue opportunity — patients with coding gaps
@@ -1526,13 +1591,15 @@ def run_pipeline() -> None:
             revenue_opportunity_count = rev_opp.count()
             print("  ℹ Added a deterministic synthetic revenue-opportunity marker because the source cohort had no qualifying coding gaps")
 
-        rev_opp.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.revenue_opportunity")
+        overwrite_gold_table(rev_opp, GOLD_LAKEHOUSE, "revenue_opportunity")
         print(f"  ✓ revenue_opportunity: {revenue_opportunity_count} patients with coding gaps")
 
     except Exception as e:
-        print(f"  ⚠ HCC risk adjustment error: {e}")
-        import traceback; traceback.print_exc()
+        handle_gold_step_error(
+            "Step 9: HCC Risk Adjustment",
+            ["dim_hcc", "fact_patient_hcc", "agg_risk_scores", "agg_risk_summary", "revenue_opportunity"],
+            e,
+        )
 
 
     # ============================================================================
@@ -1807,8 +1874,7 @@ def run_pipeline() -> None:
             print(f"  ℹ Added {demo_row_count} deterministic synthetic readmission marker encounters")
 
         risk_df = risk_df.withColumn("load_timestamp", F.current_timestamp())
-        risk_df.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.readmission_risk_scores")
+        overwrite_gold_table(risk_df, GOLD_LAKEHOUSE, "readmission_risk_scores")
         print(f"  ✓ readmission_risk_scores: {risk_df.count()} scored encounters")
         print(f"    High: {metrics['high_risk_count']}, Medium: {metrics['medium_risk_count']}, Low: {metrics['low_risk_count']}")
 
@@ -1820,8 +1886,7 @@ def run_pipeline() -> None:
             F.round(F.avg("readmitted_30d"), 3).alias("actual_readmission_rate")
         ).withColumn("load_timestamp", F.current_timestamp())
 
-        summary_df.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.readmission_risk_summary")
+        overwrite_gold_table(summary_df, GOLD_LAKEHOUSE, "readmission_risk_summary")
         print(f"  ✓ readmission_risk_summary: {summary_df.count()} rows")
 
         # Write model performance metrics
@@ -1833,14 +1898,15 @@ def run_pipeline() -> None:
         ])
         perf_df = spark.createDataFrame(perf_rows, perf_schema)
         perf_df = perf_df.withColumn("load_timestamp", F.current_timestamp())
-        perf_df.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.readmission_model_performance")
+        overwrite_gold_table(perf_df, GOLD_LAKEHOUSE, "readmission_model_performance")
         print(f"  ✓ readmission_model_performance: AUC={metrics['auc_roc']:.3f}, Accuracy={metrics['accuracy']:.3f}")
 
     except Exception as e:
-        print(f"  ⚠ Readmission risk model error: {e}")
-        import traceback; traceback.print_exc()
-        raise
+        handle_gold_step_error(
+            "Step 10: Readmission Risk Model",
+            ["readmission_risk_scores", "readmission_risk_summary", "readmission_model_performance"],
+            e,
+        )
 
 
     # ============================================================================
@@ -1851,7 +1917,7 @@ def run_pipeline() -> None:
 
     try:
         encounter_df = read_silver("Encounter")
-        claim_df = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.fact_claim")
+        claim_df = read_gold("fact_claim")
         coverage_df = read_silver("Coverage")
         condition_df = read_silver("Condition")
 
@@ -1923,8 +1989,7 @@ def run_pipeline() -> None:
         ).withColumn("benchmark_ed_per_1k", F.lit(BENCHMARKS["ed_per_1k"])
         ).withColumn("benchmark_alos", F.lit(BENCHMARKS["alos"]))
 
-        monthly_util.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_utilization_summary")
+        overwrite_gold_table(monthly_util, GOLD_LAKEHOUSE, "agg_utilization_summary")
         print(f"  ✓ agg_utilization_summary: {monthly_util.count()} months")
         print(f"    PMPM: ${pmpm:,.2f} | IP/1K: {ip_per_1k} | ED/1K: {ed_per_1k} | ALOS: {avg_los:.1f}")
 
@@ -1945,8 +2010,7 @@ def run_pipeline() -> None:
             F.round(F.avg(F.when(F.col("service_category") == "Inpatient", F.col("los_days"))), 1).alias("avg_los")
         ).withColumn("load_timestamp", F.current_timestamp())
 
-        util_by_payer.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_utilization_by_payer")
+        overwrite_gold_table(util_by_payer, GOLD_LAKEHOUSE, "agg_utilization_by_payer")
         print(f"  ✓ agg_utilization_by_payer: {util_by_payer.count()} payer rows")
 
         # Cost by service category
@@ -1966,8 +2030,7 @@ def run_pipeline() -> None:
             F.sum("denial_flag").alias("denied_claims")
         ).withColumn("load_timestamp", F.current_timestamp())
 
-        cost_by_cat.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_cost_by_category")
+        overwrite_gold_table(cost_by_cat, GOLD_LAKEHOUSE, "agg_cost_by_category")
         print(f"  ✓ agg_cost_by_category: {cost_by_cat.count()} rows")
 
         # High-cost claimants (top 5%)
@@ -1992,8 +2055,7 @@ def run_pipeline() -> None:
 
         high_cost = high_cost.join(patient_top_cond, "patient_id", "left")
         high_cost = high_cost.withColumn("load_timestamp", F.current_timestamp())
-        high_cost.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_high_cost_claimants")
+        overwrite_gold_table(high_cost, GOLD_LAKEHOUSE, "agg_high_cost_claimants")
         print(f"  ✓ agg_high_cost_claimants: {high_cost.count()} patients (≥95th percentile)")
 
         # Condition-specific PMPM
@@ -2024,13 +2086,18 @@ def run_pipeline() -> None:
         cond_pmpm_df = spark.createDataFrame(cond_pmpm_rows, cond_pmpm_schema)
         cond_pmpm_df = cond_pmpm_df.withColumn("overall_pmpm", F.lit(pmpm))
         cond_pmpm_df = cond_pmpm_df.withColumn("load_timestamp", F.current_timestamp())
-        cond_pmpm_df.write.format("delta").mode("overwrite").option("mergeSchema", "true") \
-            .saveAsTable(f"{GOLD_LAKEHOUSE}.agg_condition_pmpm")
+        overwrite_gold_table(cond_pmpm_df, GOLD_LAKEHOUSE, "agg_condition_pmpm")
         print(f"  ✓ agg_condition_pmpm: {cond_pmpm_df.count()} conditions")
 
     except Exception as e:
-        print(f"  ⚠ Cost & utilization analytics error: {e}")
-        import traceback; traceback.print_exc()
+        handle_gold_step_error(
+            "Step 11: Cost & Utilization Analytics",
+            [
+                "agg_utilization_summary", "agg_utilization_by_payer", "agg_cost_by_category",
+                "agg_high_cost_claimants", "agg_condition_pmpm",
+            ],
+            e,
+        )
 
 
     # ============================================================================
@@ -2077,8 +2144,8 @@ def run_pipeline() -> None:
             elif count <= 0:
                 print(f"    ⚠ Empty optional table")
         except Exception as e:
-            validation_failures.append(f"{t} not created: {e}")
-            print(f"  {t}: placeholder creation failed ({e})")
+            validation_failures.append(f"{t}: {e}")
+            print(f"  {t}: validation failed ({e})")
 
     if validation_failures:
         print("\nMaterialization failed validation:")
@@ -2092,8 +2159,7 @@ def run_pipeline() -> None:
     fact_diagnosis_ontology = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.fact_diagnosis").withColumn(
         "patient_id", F.regexp_replace(F.col("patient_ref"), "^Patient/", "")
     )
-    fact_diagnosis_ontology.write.format("delta").mode("overwrite").option("overwriteSchema", "true") \
-        .saveAsTable(f"{GOLD_LAKEHOUSE}.FactDiagnosisOntology")
+    overwrite_gold_table(fact_diagnosis_ontology, GOLD_LAKEHOUSE, "FactDiagnosisOntology")
     print(f"  FactDiagnosisOntology: {fact_diagnosis_ontology.count():,} rows")
 
     print("\nDone.")
