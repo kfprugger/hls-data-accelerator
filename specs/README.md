@@ -10,7 +10,7 @@ Hosted access policy: `https://hls.jbatl.dev` admits `microsoft.com` accounts pl
 Contracts changed since round 2:
 - **Component 1**: Documents linear backoff schedule per call site (capped at 60 s or 90 s) and exponential backoff (capped at 120 s); clarifies phase switch mappings and conditional execution of Data Agents under `-Phase2` with `-SkipOntology`.
 - **Component 3**: Reconciles device associations (100 base devices plus 15 TCGA cohort devices, yielding 115 total) and emulator sizing with `-DeviceCount` and `-SeedTcgaCohort`.
-- **Component 7**: Aligns `dim_patient` build rules: missing source tables are skipped and listed; any other read or count error fails the run; summary step generates empty placeholders for optional tables and halts on missing required tables; distinguishes platform reporting Gold lakehouse `healthcare1_reporting_gold` from vendor CMA Gold lakehouse `healthcare1_msft_gold_cma`.
+- **Component 7**: Aligns `dim_patient` build rules: only an absent optional source is skipped and listed; a missing required source, schema drift, or any read or count error fails the run before the dimension is written; the summary step creates empty schemas only for genuinely absent optional tables, without overwriting, and halts on missing required tables; distinguishes platform reporting Gold lakehouse `healthcare1_reporting_gold` from vendor CMA Gold lakehouse `healthcare1_msft_gold_cma`.
 - **Component 9**: Defines Eventhouse alert deduplication classification (`SUPPRESSED_DEDUPE`, `DISPATCHED`, `UNCERTAIN_BOUNDARY`) using `delta`; defines Databricks SQL alert per-device, per-tier cooldown in a 15-minute tumbling window, deploying paused unless `ALERT_EMAIL` is set.
 - **Component 10**: Maps `/data-share` readers directly to recorded owner requirements; replaces numeric internal constants with behavioral contracts.
 - **Component 12**: Defines admission claims compared during MSAL `/organizations` sign-in; specifies B2B guest evaluation; defines idle reaper behavior where unreachable sandboxes are evicted after the idle limit.
@@ -304,7 +304,7 @@ Measurable verification criteria:
   2. Card Visual Safety: All 13 KPI cards across report pages project scalar DAX measures from `_Measures` table, preventing `Invalid Date` visual rendering crashes.
   3. **Relational Model Integrity**:
      - Semantic model relationships use a unique `dim_patient` dimension table as the one-side in 1-to-many relationships (preventing fan-out multiplication errors from non-unique `agg_quality_measures.patient_id`).
-     - `dim_patient` is materialized by `phase-5/materialize_claims_quality.py` as the distinct union of non-empty patient IDs across seven patient-level tables (`agg_quality_measures`, `care_gaps`, `agg_medication_adherence`, `agg_risk_scores`, `readmission_risk_scores`, `agg_high_cost_claimants`, and `fact_claim`). A source table that does not exist is skipped and listed in the step output. Any other read or count error fails the run. The summary step creates optional tables as empty placeholders and fails on missing required tables. If `dim_patient` is empty while any patient-level fact table contains rows, the pipeline raises a `RuntimeError`.
+     - `dim_patient` is materialized by `phase-5/materialize_claims_quality.py` as the distinct union of non-empty patient IDs across seven patient-level tables (`agg_quality_measures`, `care_gaps`, `agg_medication_adherence`, `agg_risk_scores`, `readmission_risk_scores`, `agg_high_cost_claimants`, and `fact_claim`). Only an absent optional source in `ALLOW_EMPTY_TABLES` is skipped and named. A missing required source, a source without `patient_id` or `patient_ref`, or any other read or count failure stops the run before the dimension is written. The run also fails before the write when no patient source is available or no source yields a patient ID, so the existing `dim_patient` table stays unchanged. The summary step creates a declared empty schema only for a genuinely absent optional table, using non-overwriting writes. Read/count failures and missing required tables never trigger empty-table replacement.
      - `dim_hcc` contains exactly one unique row per `hcc_code` (19 codes) built via `build_dim_hcc_rows(HCC_MAPPINGS, HCC_CANONICAL_NAMES)` with canonical names, coefficients, and hierarchy groups.
 - **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on-quality-model-tests).
 - **Known Limits**: Requires clinical Synthea and claim emulator tables populated prior to running materialization.
@@ -456,7 +456,7 @@ Measurable verification criteria:
   5. **WardFlow Bundling**: `-WardflowCommit none` packages an empty bundle `hls-wardflow-bundle:none` for forks without WardFlow. When bundling with `-PublishWardflowBundle`, the script packages `caldova-cardio` and `rayfin-wardflow-persona-app`, halting if either path is missing at the target commit.
   6. Header sanitization: Strips incoming `x-hls-*` headers and injects trusted identity headers (`x-hls-user-email`, `x-hls-user-oid`, `x-hls-user-tid`, `x-hls-gateway-key`).
   7. Single device-code sign-in: Spawns `az login --use-device-code` in sandbox; automatically delegates token context to Az PowerShell, eliminating double login.
-  8. Auth seal: Encrypts MSAL refresh tokens and subscription profiles to `/data/.encrypted-azure-auth.bin` using AES-256-GCM with a 256-bit key derived via HKDF-SHA256 from `HLS_GATEWAY_KEY` and the user's `tid:oid`. Decryption accepts legacy v1/v2 keys (including `tid:oid`-only key) for one-time migration during `restore_azure_auth_cache`, immediately re-sealing as v3 with the gateway key and user identity.
+  8. Auth seal: Encrypts MSAL refresh tokens and subscription profiles to `/data/.encrypted-azure-auth.bin` using AES-256-GCM. HKDF-SHA256 derives the current key from the per-sandbox `HLS_GATEWAY_KEY` and the user's `tid:oid`. Only the current key, the `HLS2` envelope and payload version 2 are accepted; the envelope version is not the key-derivation version. There is no legacy-key migration. An invalid or foreign seal requires a new Azure sign-in. Sealing and restore accept only a complete sign-in: a profile with a `subscriptions` list and an MSAL cache with at least one refresh token whose `secret` is non-empty. Incomplete CLI state never replaces an existing seal, and a decrypted payload that is incomplete is deleted without touching the active CLI files. Restored files are written as owner-only temporary files and then swapped in. Seal writes, restore, sign-out and the startup sweep serialize on an exclusive-create lock file (`.encrypted-azure-auth.bin.lock`) beside the seal, because the share is mounted with `nobrl` and byte-range locks are not shared between sandboxes. A holder removes only a lock that carries its own token, and a lock older than 60 s is treated as abandoned. When the lock is unavailable, restore and the sweep leave the seal in place, sealing keeps the old seal, and sign-out deletes the seal anyway. Startup also removes peer seals whose readable four-byte headers identify an unsupported format. Read failures, truncated peer headers and denied lock creation are retained and logged; this cleanup is not filesystem isolation.
   9. **Security Model & Shared Storage**: Every sandbox mounts the entire `sandboxes` Azure Files share at `/data-share` (in addition to its own user-key subdirectory at `/data`). Cross-user isolation of history files relies on application code (peer SQLite databases are inspected read-only, importing only for a verified matching tenant+subscription), while Azure credentials are sealed with the per-sandbox key. This shared volume visibility is a known architectural limit.
   10. **Hosted-Only Seed Cache**: In hosted mode (`HLS_HOSTED=1`), Rayfin imaging seeds the OneLake patient imaging cohort from a pre-built cache on `/data-share`. Non-hosted runs always download and convert on the fly.
   11. **Idle Reaper**: Implemented in `hosted/gateway/policy.py` (`reaper_decision`). Eviction requires both gateway traffic (`last_seen`) and sandbox activity (`last_activity`) to be older than `HLS_IDLE_MINUTES` (default 120 minutes) and zero `active_runs`. An unreachable sandbox records `unreachable_since`; it is evicted only after `unreachable_since` exceeds `HLS_IDLE_MINUTES` (`(True, "unreachable beyond idle limit")`); while within the window it returns `(False, "unreachable; grace period")`. A malformed activity response (`active_runs` not a non-negative int) returns `(False, "invalid activity response")`. An unparseable `last_activity` timestamp returns `(False, "invalid activity timestamp")`. Known limit: a deployment run inside a sandbox that remains unreachable for longer than `HLS_IDLE_MINUTES` is lost.
@@ -578,7 +578,7 @@ Measurable verification criteria:
 
 | Risk | Severity | Impact | Mitigation |
 |---|---|---|---|
-| **Shared SMB Share Isolation** | High | Multi-user sandboxes mount the shared `sandboxes` volume at `/data-share`. Malicious or buggy container code could attempt cross-tenant file inspection. | Sandboxes run as non-root UID/GID 10001; peer SQLite databases are opened read-only; history import runs only when target tenant ID and subscription ID match; Azure credentials are encrypted with per-sandbox keys derived from `HLS_GATEWAY_KEY` and user `tid:oid`. Legacy v1/v2 credentials are authenticated for one-time migration and immediately re-sealed with the v3 key. |
+| **Shared SMB Share Isolation** | High | Multi-user sandboxes mount the shared `sandboxes` volume at `/data-share`. Malicious or buggy container code could attempt cross-tenant file inspection. | Sandboxes run as non-root UID/GID 10001; peer SQLite databases are opened read-only; history import requires a matching target tenant and subscription; Azure credentials use per-sandbox keys derived from `HLS_GATEWAY_KEY` and user `tid:oid`. Legacy keys are not accepted. Rejected seals require a new sign-in. Seal writers and cleanup serialize on a cooperative lock file, so cleanup does not delete a seal that a writer just replaced; a holder stalled for more than 60 s can lose the lock. The shared mount remains an architectural limit. |
 | **Fabric Capacity Billing Spike** | Medium | Continuous streaming telemetry and high-frequency claim generation accrue capacity consumption charges on paid Fabric F-SKUs. | Emulators are deployed as Azure Container Instances that can be stopped immediately; eval harness supports `--no-capacity-resume` to prevent unintended auto-resuming. |
 | **Transient Cloud API Throttling** | Medium | Fabric REST API returns 403 `RequestDeniedByInboundPolicy` or 429 throttling during rapid resource provisioning. | `Test-P5FabricTransientError` retries transient 403, 429, and 5xx responses with linear backoff (`[Math]::Min(15 * attempt, 90)`), while generic steps use exponential backoff (`10 * 2^n`). |
 | **Orphaned Compute Resources** | Medium | Front-end web apps or Databricks Unity Catalog bindings left behind after workspace deletion accrue storage and hosting costs. | `Teardown-All.ps1` executes dependency-ordered teardown, specifically purging orphaned companion items (`UserDataFunction`, `SQLDatabase`) for all `KNOWN_RAYFIN_APPS`. |
@@ -600,7 +600,7 @@ Columns: ID, Decision or assumption, Why, By (`human` = recorded owner instructi
 | D7 | Databricks alert recipient dropped if not a workspace user, with alert left PAUSED and warning displayed. | Prevents Databricks Asset Bundle deployment failure on external email addresses. | agent |
 | D8 | Process group cancellation on POSIX (`start_new_session=True` + `os.killpg`). | Ensures child PowerShell processes terminate completely when cancelled from web UI. | agent |
 | D9 | Alert deduplication design: Stateful Reflex in `scripts/deploy_clinical_activator.py` (`fn_ClinicalAlerts(cooldown_minutes)` KQL source, `SplitEvent` event view, `Device` object view, `AttributeTrigger` on `alert_active` transition `BecomesGreaterThan 0`, `--cooldown-minutes` defaulting to 10, and `--min-tier` defaulting to `URGENT`), while `scripts/trigger_spo2_alert.py` slides the deduplication window and seeds baseline telemetry. | Prevents repeat alert floods on sustained low-SpO2 devices while ensuring alert episodes are reliably captured. | agent |
-| D10 | `dim_patient` dimension table: Built in `phase-5/materialize_claims_quality.py` as distinct union of patient IDs across seven patient-level tables (`agg_quality_measures`, `care_gaps`, `agg_medication_adherence`, `agg_risk_scores`, `readmission_risk_scores`, `agg_high_cost_claimants`, and `fact_claim`). Missing source tables are skipped and listed in step output; any other read or count error fails the run; summary step generates empty placeholders for optional tables and halts on missing required tables; fails closed if `dim_patient` is empty while fact tables have rows. | Resolves patient fan-out by providing a unique one-side key for PHQ semantic model patient relationships. | agent |
+| D10 | `dim_patient` dimension table: Built in `phase-5/materialize_claims_quality.py` as distinct union of patient IDs across seven patient-level tables (`agg_quality_measures`, `care_gaps`, `agg_medication_adherence`, `agg_risk_scores`, `readmission_risk_scores`, `agg_high_cost_claimants`, and `fact_claim`). Only an absent optional source is skipped and listed in step output; a missing required source, schema drift, or any other read or count error fails the run before the write. The run also fails before the write when no source yields a patient ID, so the existing `dim_patient` stays unchanged. The summary step creates empty schemas only for genuinely absent optional tables, with non-overwriting writes, and halts on missing required tables. | Resolves patient fan-out by providing a unique one-side key for PHQ semantic model patient relationships. | agent |
 | D11 | Stage-ETA pooling: Backend records duration of each succeeded phase and add-on in `stage_eta_samples.json` with bounded per-stage sample lists; hosted sandboxes pool peer files read-only from `HLS_SHARED_DATA_DIR` with file-size caps; medians used per stage when that stage has at least 3 samples. | Replaces hardcoded estimates with empirical stage durations without cross-sandbox writes. | agent |
 
 ---
@@ -636,7 +636,7 @@ Keep teardown capacity-neutral (D5) and add no `-PauseCapacity` switch?
 
 Execute the following offline commands from the repository root to verify syntax, contracts, and component integrity:
 
-### 1. PowerShell Script AST Checks & Deployment Logic
+### 1. PowerShell Syntax, Parallel Execution & Retry Classification
 ```bash
 pwsh -NoProfile -Command "
   \$scripts = @(
@@ -654,7 +654,7 @@ pwsh -NoProfile -Command "
   )
   foreach (\$s in \$scripts) {
     \$errors = \$null
-    [System.Management.Automation.Language.Parser]::ParseFile(\$s, [ref]\$null, [ref]\$errors)
+    [void][System.Management.Automation.Language.Parser]::ParseFile(\$s, [ref]\$null, [ref]\$errors)
     if (\$errors) { throw \"Syntax error in \$(\$s): \$errors\" }
   }
   Write-Host 'All PowerShell scripts parsed cleanly.' -ForegroundColor Green
@@ -677,14 +677,8 @@ PYTHONPATH=. pytest hosted/tests
 
 ### 4. Orchestrator Backend, Add-on & Quality Model Tests
 ```bash
-PYTHONPATH=orchestrator python3 -m unittest orchestrator/tests/test_addons.py
-PYTHONPATH=orchestrator python3 -m unittest orchestrator/tests/test_full_teardown.py
-PYTHONPATH=orchestrator python3 -m unittest orchestrator/tests/test_ontology_v2.py
-PYTHONPATH=orchestrator python3 -m unittest orchestrator/tests/test_alert_stopwatch.py
-PYTHONPATH=orchestrator python3 -m unittest orchestrator/tests/test_phi_persona.py
-PYTHONPATH=orchestrator python3 -m unittest orchestrator/tests/test_deploy_hds_source.py
-PYTHONPATH=orchestrator python3 -m unittest orchestrator/tests/test_stage_eta.py
-python3 -m unittest phase-5/tests/test_claims_quality_datamodel.py
+PYTHONPATH=orchestrator python3 -m unittest discover -s orchestrator/tests -p 'test_*.py'
+python3 -m unittest discover -s phase-5/tests -p 'test_*.py'
 python3 -m unittest phase-2/tests/test_seed_cma_sdoh.py
 ```
 
@@ -692,13 +686,11 @@ python3 -m unittest phase-2/tests/test_seed_cma_sdoh.py
 ```bash
 pytest fhir-loader/tests
 python3 -m unittest synthea/tests/test_seed_tcga_cohort.py
-pytest azure-databricks/implementation/tests/test_onelake_interop_proof.py
+python3 -m unittest azure-databricks/implementation/tests/test_onelake_interop_proof.py
 python3 -m unittest discover -s azure-databricks/implementation/tests -v
 ```
 
 ### 6. Frontend Web UI & App Verifications
 ```bash
-cd orchestrator-ui && npm test
-cd orchestrator-ui && npm run build
-cd rayfin-imaging && npm run lint
-```
+(cd orchestrator-ui && npm test && npm run build)
+(cd rayfin-imaging && npm run lint)

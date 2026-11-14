@@ -2,7 +2,7 @@
 
 ## [Unreleased] — May 28, 2026
 
-### Full component review fixes (2026-11-13)
+### Full component review fixes (2026-11-13–14)
 
 - **Added** `specs/README.md`, the component specification for the deployment script, preflight, every phase, the orchestrator backend and UI, the hosted gateway and sandbox, the add-ons, teardown and the public tickets. Each component states its inputs, behavior contract, verification commands, known limits and status.
 - **Added** portable hosted deployment. `hosted/Deploy-HostedOrchestrator.ps1` takes `-DeploymentProfile` (a profile name under `hosted/profiles/` or a path to a `.psd1` file; operators keep their own profile outside Git and copy `hosted/profiles/example.psd1` as the template), `-GitHubRepo` and `-DnsZone`. The registry, vault and storage names are parameters; when they are not set, the script derives deterministic names. The script checks that the signed-in `gh` user is an admin of `-GitHubRepo` instead of checking for one fixed account.
@@ -15,7 +15,7 @@
 - **Fixed** phase switches. `-Phase3` and `-Phase5` no longer deploy the bedside activator, and `-Phase3` skips Phase 7. The bedside activator runs on full runs and on `-Phase4`.
 - **Fixed** `-RunEval` checking the wrong device count. `Deploy-All.ps1` passes the expected device associations (115 with the TCGA cohort, else 100), the resource group and the subscription to the evaluation harness.
 - **Fixed** the evaluation's Eventstream gate stopping on a transient state after a capacity resume. A Failed node is terminal only when no node is creating, updating, pausing or resuming, the stream is not waiting for this run's resume, and 180 s have passed since the resume. Failures on streams that the run did not touch still stop the gate at once.
-- **Fixed** patient fan-out in the Population Health & Quality model. Its patient relationships pointed to `agg_quality_measures.patient_id`, which is not unique. The six patient relationships now point to a new `dim_patient` table, which phase 5 fills with the distinct patient IDs of seven patient-level tables. A missing source table is skipped and named in the step output; any other read error stops the run and names the table. If `dim_patient` is empty while those tables have rows, the run stops.
+- **Fixed** patient fan-out in the Population Health & Quality model. Its patient relationships pointed to `agg_quality_measures.patient_id`, which is not unique. The six patient relationships now point to `dim_patient`, the distinct patient IDs of seven patient-level tables. Only absent optional sources are skipped and named. Missing required sources, schema drift and read/count failures stop the run before the dimension is written. Summary validation no longer replaces an unreadable table with an empty one; it initializes only genuinely absent optional tables with non-overwriting writes.
 - **Fixed** duplicate `dim_hcc` keys. The table has one row per `hcc_code` (19 codes), and `run_pipeline` uses the one module-level CMS-HCC mapping list.
 - **Fixed** empty `AppointmentDim.LocationKey` values in POA. Synthetic appointments carry a Location participant, and the demo bundle includes the Location resources.
 - **Fixed** FHIR loader failures on throttling. All loader calls share one HTTP session that retries HTTP 429, 5xx and connection errors with backoff, and each response's status is still checked.
@@ -29,7 +29,9 @@
 - **Added** `npm test` to `orchestrator-ui` (Vitest 3.2.7).
 - **Fixed** `rayfin-imaging` lint. The app has an ESLint 9 flat configuration, and the keyboard-handler and effect findings are fixed.
 - **Fixed** the Databricks add-on alert hiding a higher tier. Cooldown applies per device and per alert tier in each 15-minute window, so a WARNING no longer suppresses a later URGENT or CRITICAL alert for the same device in that window.
-- **Added** CI checks. The repository-data workflow runs `test_deploy_logic.ps1`, which also checks that `Deploy-All.ps1` and `Preflight-Check.ps1` use the same FabricDicomCohortingToolkit condition, clone URL and sibling path. The new `databricks-bundle` workflow runs the Databricks implementation tests with hash-locked dependencies.
+- **Added** CI checks. The repository-data workflow parses the deployment scripts and runs the backend suite. The `databricks-bundle` workflow runs the Databricks implementation tests with hash-locked dependencies.
+- **Fixed** Azure credential seal handling. Only the current per-sandbox key and the `HLS2` payload-v2 format are accepted; no legacy-key fallback remains. Startup removes readable legacy seals from the shared mount. Restore and cleanup preserve seals after read errors or incomplete header reads, so a temporary access failure does not delete a valid cache. Sealing and restore accept only a complete sign-in (a subscriptions profile and a non-empty refresh token), so an incomplete sign-in never replaces a valid seal or the active CLI cache. Seal writes, restore, sign-out and cleanup serialize on a lock file beside the seal, so cleanup never deletes a seal that a writer just replaced, and a directory that refuses the lock file costs only the lock timeout. The first release from this branch requires one Azure sign-in for users with older seals.
+- **Fixed** alert stopwatch diagnostics. History lookback covers the cooldown, Reflex poll interval and latency allowance. Malformed or incomplete Kusto history results remain uncertain. T1 and T2 must belong to the current drop, and observed source timestamps are retained without invented fractions or local-clock substitutes. Invalid settling times fail before authentication or network access. Importing alert modules no longer changes process-wide networking.
 
 ### CMA TMDL-only deployment (2026-11-12)
 
