@@ -44,6 +44,11 @@ EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 SKILL_HEADER = "activator-cli"
 LRO_TIMEOUT_SECONDS = 300
 ALERT_TIERS = ("CRITICAL", "URGENT", "WARNING")  # most severe first
+ACTIVATOR_POLL_INTERVAL_SECONDS = 60.0  # P: Reflex executionIntervalInSeconds
+INGEST_LATENCY_ALLOWANCE_SECONDS = 10.0  # L: Eventstream ingestion and indexing latency allowance
+REFLEX_SETTLE_SECONDS = ACTIVATOR_POLL_INTERVAL_SECONDS + INGEST_LATENCY_ALLOWANCE_SECONDS  # P + L = 70.0s
+DEFAULT_COOLDOWN_MINUTES = 10
+DEFAULT_MIN_TIER = "URGENT"
 
 
 def tiers_at_or_above(min_tier: str) -> Tuple[str, ...]:
@@ -125,10 +130,10 @@ def build_reflex_entities(
     alert_email: str,
     kql_db_id: str,
     workspace_id: str,
-    execution_interval_seconds: int = 60,
+    execution_interval_seconds: int = int(ACTIVATOR_POLL_INTERVAL_SECONDS),
     include_rule: bool = True,
-    cooldown_minutes: int = 10,
-    min_tier: str = "URGENT",
+    cooldown_minutes: int = DEFAULT_COOLDOWN_MINUTES,
+    min_tier: str = DEFAULT_MIN_TIER,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Build Reflex entities adhering to kqlSource-v1 and AttributeTrigger v1.2.4 constraints.
 
@@ -602,7 +607,7 @@ def deploy_activator(
         dummy_ws = "00000000-0000-0000-0000-000000000002"
         dummy_kql = "00000000-0000-0000-0000-000000000001"
         entities, b64_payload = build_reflex_entities(
-            recipient, dummy_kql, dummy_ws, execution_interval_seconds=60, include_rule=True,
+            recipient, dummy_kql, dummy_ws, execution_interval_seconds=int(ACTIVATOR_POLL_INTERVAL_SECONDS), include_rule=True,
             cooldown_minutes=cooldown_minutes, min_tier=min_tier,
         )
         return {
@@ -610,7 +615,7 @@ def deploy_activator(
             "mode": "DRY RUN (no live network writes)",
             "reflex_name": reflex_name,
             "recipient": recipient,
-            "execution_interval_seconds": 60,
+            "execution_interval_seconds": int(ACTIVATOR_POLL_INTERVAL_SECONDS),
             "cooldown_minutes": cooldown_minutes,
             "alert_tiers": list(alert_tiers),
             "source": f"fn_ClinicalAlerts({cooldown_minutes})",
@@ -667,7 +672,7 @@ def deploy_activator(
     # Step 1: Create Reflex with data pipeline if not existing
     if not reflex_id:
         _, no_rule_b64 = build_reflex_entities(
-            recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=False,
+            recipient, kql_db_id, ws_id, execution_interval_seconds=int(ACTIVATOR_POLL_INTERVAL_SECONDS), include_rule=False,
             cooldown_minutes=cooldown_minutes, min_tier=min_tier,
         )
         create_payload = {
@@ -716,7 +721,7 @@ def deploy_activator(
     # Step 2: Update definition to add EventTrigger rule
     time.sleep(2)
     _, full_b64 = build_reflex_entities(
-        recipient, kql_db_id, ws_id, execution_interval_seconds=60, include_rule=True,
+        recipient, kql_db_id, ws_id, execution_interval_seconds=int(ACTIVATOR_POLL_INTERVAL_SECONDS), include_rule=True,
         cooldown_minutes=cooldown_minutes, min_tier=min_tier,
     )
     update_payload = {"definition": {"parts": [{"path": "ReflexEntities.json", "payload": full_b64, "payloadType": "InlineBase64"}]}}
@@ -741,7 +746,7 @@ def deploy_activator(
         "workspace_id": ws_id,
         "kql_db_id": kql_db_id,
         "recipient": recipient,
-        "execution_interval_seconds": 60,
+        "execution_interval_seconds": int(ACTIVATOR_POLL_INTERVAL_SECONDS),
         "cooldown_minutes": cooldown_minutes,
         "alert_tiers": list(alert_tiers),
     }

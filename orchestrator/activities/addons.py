@@ -27,6 +27,12 @@ from shared.hotfix import apply_hotfixes, default_targets
 from shared.runtime_paths import DATA_DIR
 
 ROOT = Path(__file__).resolve().parents[2]
+try:
+    from scripts.deploy_clinical_activator import REFLEX_SETTLE_SECONDS
+except ImportError:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from scripts.deploy_clinical_activator import REFLEX_SETTLE_SECONDS
 ADDON_FLAGS = {"cardiology": "deploy_cardiology", "rayfin": "deploy_rayfin_apps", "databricks": "deploy_databricks"}
 MODEL_CANDIDATES = [("gpt-5.6-luna", "2026-07-09"), ("gpt-5.5", "2026-04-24")]
 CARDIOLOGY_FALLBACK_REGIONS = ("eastus2", "eastus", "westus", "westus3", "northcentralus", "southcentralus", "centralus", "swedencentral")
@@ -1456,15 +1462,15 @@ class AddonRunner:
             if alert_enabled:
                 if alert_email:
                     alert_env = {**self.env, "HLS_ALERT_EMAIL": alert_email}
-                    alert_cooldown = self.config.get("alert_cooldown_minutes")
+                    alert_tier = cfg.get("alert_min_tier") or cfg.get("min_tier")
                     deploy_cmd = [
                         sys.executable,
                         str(ROOT / "scripts/deploy_clinical_activator.py"),
                         "--live",
                         "--workspace", cfg.get("fabric_workspace_name", ""),
                     ]
-                    if alert_cooldown is not None:
-                        deploy_cmd.extend(["--cooldown-minutes", str(alert_cooldown)])
+                    if alert_tier:
+                        deploy_cmd.extend(["--min-tier", str(alert_tier)])
                     await self.command(
                         "rayfin-imaging: deploy clinical activator reflex",
                         deploy_cmd,
@@ -1490,10 +1496,10 @@ class AddonRunner:
                             "--eventhub-namespace", eh_ns,
                             "--resource-group", cfg.get("resource_group_name", ""),
                             "--eventhouse-query-uri", eh_query_uri,
-                            "--settle-seconds", "70",
+                            "--settle-seconds", str(int(REFLEX_SETTLE_SECONDS)),
                         ]
-                        if alert_cooldown is not None:
-                            trigger_cmd.extend(["--cooldown-minutes", str(alert_cooldown)])
+                        if alert_tier:
+                            trigger_cmd.extend(["--min-tier", str(alert_tier)])
                         await self.command(
                             "rayfin-imaging: trigger SpO2 alert stopwatch",
                             trigger_cmd,

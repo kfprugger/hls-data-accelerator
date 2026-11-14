@@ -32,7 +32,7 @@
 #   .\Deploy-All.ps1 -SkipFhir                                        # Skip FHIR + Synthea (already loaded)
 #   .\Deploy-All.ps1 -Phase2                                          # Run Phase 2 only after HDS source deployment
 #   .\Deploy-All.ps1 -Phase3                                          # Run Phase 3 only (imaging toolkit)
-#   .\Deploy-All.ps1 -Phase4 -AlertEmail "nurse@hospital.com"          # Run Phase 4 only (ontology + activator)
+#   .\Deploy-All.ps1 -Phase4 -AlertEmail "nurse@example.com"          # Run Phase 4 only (ontology + activator)
 #   .\Deploy-All.ps1 -RebuildContainers                                # Force ACR image rebuilds
 #   .\Deploy-All.ps1 -Teardown -FabricWorkspaceName "my-workspace" -ResourceGroupName "my-rg" -Location eastus -ExpectedSubscriptionId "<subscription-id>"
 #     Teardown previews then deletes without prompting, including owned front ends. Use
@@ -109,7 +109,7 @@ param (
     [string]$DicomViewerResourceGroup = "rg-hds-dicom-viewer",
 
     # ── Phase 4 (Activator) ──
-    [string]$AlertEmail = "",               # Email for clinical alert notifications (e.g. nurse@hospital.com)
+    [string]$AlertEmail = "",               # Email for clinical alert notifications (e.g. nurse@example.com)
     [ValidateSet("WARNING", "URGENT", "CRITICAL")]
     [string]$AlertTierThreshold = "URGENT", # Minimum tier to send email: WARNING, URGENT, or CRITICAL
     [ValidateRange(1, 1440)]
@@ -3293,7 +3293,7 @@ if (($Phase4 -or ($Phase2 -and -not $Phase3)) -and -not $SkipOntology) {
 
             if (-not $AlertEmail) {
                 Write-Host "  ⚠ No -AlertEmail specified — skipping Activator deployment" -ForegroundColor Yellow
-                Write-Host "    Re-run with -AlertEmail 'nurse@hospital.com' to enable email alerts" -ForegroundColor DarkGray
+                Write-Host "    Re-run with -AlertEmail 'nurse@example.com' to enable email alerts" -ForegroundColor DarkGray
             } else {
                 Write-Host "  Alert email: $AlertEmail" -ForegroundColor White
                 $py = if ($script:deploymentPython) { $script:deploymentPython } else { "python3" }

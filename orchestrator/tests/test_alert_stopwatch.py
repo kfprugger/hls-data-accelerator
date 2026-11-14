@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import subprocess
@@ -791,6 +792,236 @@ class TestAlertStopwatch(unittest.TestCase):
         self.assertIsNotNone(t2_query)
         self.assertIn("where tostring(device_id) == 'MASIMO-RADIUS7-0101'", t2_query)
 
+    def test_live_history_query_uses_qualifying_reading_and_shared_lookback(self):
+        """F-1, F-2, F-4 (M2, M3): History query filters TelemetryRaw by qualifying tier and exact cooldown_minutes lookback."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+
+        kql_queries = []
+        # Prior qualifying reading was at epoch 1000.0 (2026-11-13T00:16:40.000Z), drop is at 1300.0 (delta = 300s < 590s -> SUPPRESSED_DEDUPE)
+        t_prev = 1763000000.0
+        t_drop = t_prev + 300.0
+        prev_iso = "2025-11-13T02:13:20.000Z"  # epoch 1763000000.0
+
+        def mock_post(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            kql_queries.append(csl)
+            resp = MagicMock()
+            resp.status_code = 200
+            if "summarize max(todatetime(timestamp))" in csl:
+                # Simulate KQL ago(cooldown_minutes m) evaluation: only return prev_iso if query uses ago(12m)
+                if "ago(12m)" in csl and "where alert_tier in ('CRITICAL')" in csl:
+                    resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[prev_iso]]}]
+                else:
+                    resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+            else:
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:18:20.000Z"]]}]
+            return resp
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post):
+            res = trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                cooldown_minutes=12,
+                min_tier="CRITICAL",
+                sleep_fn=lambda _: None,
+                time_fn=lambda: t_drop,
+            )
+
+        self.assertEqual("SUPPRESSED_DEDUPE", res["status"])
+        self.assertTrue(res["suppressed_by_dedupe"])
+        self.assertFalse(res["email_queued"])
+        hist_query = next((q for q in kql_queries if "summarize max(todatetime(timestamp))" in q), None)
+        self.assertIsNotNone(hist_query)
+        self.assertIn("TelemetryRaw", hist_query)
+        self.assertNotIn("fn_ClinicalAlerts", hist_query)
+        self.assertIn("ago(12m)", hist_query)
+        self.assertIn("where alert_tier in ('CRITICAL')", hist_query)
+
+    def test_emulator_normal_readings_after_qualifying_drop_do_not_mask_dedupe(self):
+        """F-1 (A1/A2/A3): Normal emulator readings after an earlier qualifying drop do not reset or extend qualifying timestamp."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+        t_prev_qualifying = 1763000000.0
+        # Case A1: 720s after qualifying drop, emulator has emitted normal (SpO2 98%) readings every second up to now.
+        # Because 720s > 10m lookback, TelemetryRaw qualifying query in ago(10m) returns [[None]] -> DISPATCHED.
+        t_drop_a1 = t_prev_qualifying + 720.0
+
+        def mock_post_a1(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            resp = MagicMock()
+            resp.status_code = 200
+            if "summarize max(todatetime(timestamp))" in csl:
+                # Only qualifying rows in ago(10m) are returned; normal rows (spo2=98, pr=75) are filtered out by alert_tier in (...)
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+            else:
+                resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
+            return resp
+
+        graph_resp = MagicMock()
+        graph_resp.status_code = 200
+        graph_resp.json.return_value = {"value": []}
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post_a1), \
+             patch("scripts.trigger_spo2_alert.requests.get", return_value=graph_resp):
+            res_a1 = trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                cooldown_minutes=10,
+                min_tier="URGENT",
+                sleep_fn=lambda _: None,
+                time_fn=lambda: t_drop_a1,
+            )
+
+        self.assertEqual("DISPATCHED", res_a1["status"])
+        self.assertFalse(res_a1["suppressed_by_dedupe"])
+        self.assertTrue(res_a1["email_queued"])
+
+    def test_history_query_failure_classifies_as_uncertain_and_logs_warning(self):
+        """F-1: A failed Eventhouse history query must not fall back to DISPATCHED silently; it logs and classifies as UNCERTAIN_BOUNDARY."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+
+        def mock_post_fail(url, **kwargs):
+            if "servicebus" in url:
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            resp = MagicMock()
+            if "summarize max(todatetime(timestamp))" in csl:
+                resp.status_code = 500
+                resp.text = "Internal Kusto Error"
+                return resp
+            resp.status_code = 200
+            resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:25:20.000Z"]]}]
+            return resp
+
+        stderr_capture = io.StringIO()
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post_fail), \
+             patch("sys.stderr", stderr_capture):
+            res = trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                sleep_fn=lambda _: None,
+                time_fn=lambda: 1763000500.0,
+            )
+
+        self.assertEqual("UNCERTAIN_BOUNDARY", res["status"])
+        self.assertFalse(res["suppressed_by_dedupe"])
+        self.assertFalse(res["email_queued"])
+        self.assertIn("Eventhouse alert history query failed", stderr_capture.getvalue())
+        self.assertIn("Eventhouse alert history query failed", res.get("boundary_notice", ""))
+
+    def test_live_drop_payload_timestamp_matches_graph_filter_after_settle(self):
+        """F-4 (M9): In live mode with settle delay, payload['timestamp'] is updated at drop time and equals the Graph filter timestamp."""
+        eh_resp = MagicMock()
+        eh_resp.status_code = 201
+        kql_resp = MagicMock()
+        kql_resp.status_code = 200
+
+        sent_payloads = []
+
+        def mock_post(url, **kwargs):
+            if "servicebus" in url:
+                sent_payloads.append(json.loads(kwargs.get("data", b"{}").decode("utf-8")))
+                return eh_resp
+            csl = kwargs.get("json", {}).get("csl", "")
+            if "ago(55m)" in csl:
+                r = MagicMock()
+                r.status_code = 200
+                r.json.return_value = [{"TableKind": "PrimaryResult", "Rows": []}]
+                return r
+            if "summarize max(todatetime(timestamp))" in csl:
+                r = MagicMock()
+                r.status_code = 200
+                r.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [[None]]}]
+                return r
+            kql_resp.json.return_value = [{"TableKind": "PrimaryResult", "Rows": [["2025-11-13T02:20:00.000Z"]]}]
+            return kql_resp
+        graph_urls = []
+
+        def mock_get(url, **kwargs):
+            graph_urls.append(url)
+            r = MagicMock()
+            r.status_code = 200
+            r.json.return_value = {
+                "value": [
+                    {
+                        "subject": "Clinical Alert: MASIMO-RADIUS7-0101",
+                        "receivedDateTime": "2025-11-13T02:14:40Z",
+                        "from": {"emailAddress": {"address": "activator@example.com"}},
+                    }
+                ]
+            }
+            return r
+
+        clock_val = [1763000000.0]  # 2025-11-13T02:13:20.000Z at run start
+
+        def advancing_sleep(secs):
+            clock_val[0] += secs
+
+        with patch("scripts.trigger_spo2_alert.get_msal_token", return_value="tok"), \
+             patch("scripts.trigger_spo2_alert.requests.post", side_effect=mock_post), \
+             patch("scripts.trigger_spo2_alert.requests.get", side_effect=mock_get):
+            res = trigger_mod.run_trigger(
+                patient_id="TCGA-G6-A8L6",
+                email="alerts@example.com",
+                dry_run=False,
+                live=True,
+                eventhub_namespace="ns-test",
+                resource_group="rg-test",
+                eventhouse_query_uri="https://eh.kusto.fabric.microsoft.com",
+                sleep_fn=advancing_sleep,
+                time_fn=lambda: clock_val[0],
+            )
+
+        # Run started at 1763000000.0 (02:13:20.000Z), baseline seeded (3s poll + 70s settle) -> drop at 1763000073.0 (02:14:33.000Z)
+        self.assertEqual("2025-11-13T02:14:33.000Z", res["payload"]["timestamp"])
+        self.assertEqual(res["payload"]["timestamp"], sent_payloads[-1]["timestamp"])
+        self.assertTrue(len(graph_urls) > 0)
+        self.assertIn(f"receivedDateTime ge {res['payload']['timestamp']}", graph_urls[0])
+
+    def test_cleanup_returns_non_success_status_and_exit_code(self):
+        """F-3: --cleanup returns UNSUPPORTED_CLEANUP and exits non-zero because Eventhouse dedupe state cannot be safely reset."""
+        res = trigger_mod.run_trigger(cleanup=True)
+        self.assertEqual("UNSUPPORTED_CLEANUP", res["status"])
+        self.assertIn("cannot reset Eventhouse deduplication state", res["message"])
+
+        with patch("sys.argv", ["trigger_spo2_alert.py", "--cleanup", "--json"]), \
+             patch("sys.stdout", io.StringIO()) as out:
+            rc = trigger_mod.main()
+            self.assertEqual(1, rc)
+            parsed = json.loads(out.getvalue())
+            self.assertEqual("UNSUPPORTED_CLEANUP", parsed["status"])
+
+    def test_shared_poll_and_latency_constants(self):
+        """Answer 2: P (60s), L (10s), and REFLEX_SETTLE_SECONDS (70s) are shared from deploy_clinical_activator."""
+        self.assertEqual(60.0, activator_mod.ACTIVATOR_POLL_INTERVAL_SECONDS)
+        self.assertEqual(10.0, activator_mod.INGEST_LATENCY_ALLOWANCE_SECONDS)
+        self.assertEqual(70.0, activator_mod.REFLEX_SETTLE_SECONDS)
+        self.assertIs(trigger_mod.ACTIVATOR_POLL_INTERVAL_SECONDS, activator_mod.ACTIVATOR_POLL_INTERVAL_SECONDS)
+        self.assertIs(trigger_mod.REFLEX_SETTLE_SECONDS, activator_mod.REFLEX_SETTLE_SECONDS)
 
 if __name__ == "__main__":
     unittest.main()
