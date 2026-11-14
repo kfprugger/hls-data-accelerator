@@ -1,11 +1,16 @@
 """Offline checks for the hosted sandbox trust boundary and device-code contract."""
 import asyncio
+import errno
 import importlib.util
 import json
+import logging
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -664,6 +669,7 @@ class PersistentDatabaseTests(unittest.TestCase):
                     ({"rt-1": {"credential_type": "RefreshToken"}}, None),
                     ({"rt-1": {"secret": "good-refresh-secret"}}, {"installationId": "x"}),
                     ({"rt-1": {"secret": "good-refresh-secret"}}, []),
+                    ({"rt-1": {"secret": "good-refresh-secret"}}, {"subscriptions": ["11111111-2222-3333-4444-555555555555"]}),
                 ]:
                     self._write_cli(cli_dir, tokens, profile)
                     self.assertFalse(hosted.seal_azure_auth_cache())
@@ -989,5 +995,560 @@ class PersistentDatabaseTests(unittest.TestCase):
         self.assertFalse(db.DB_PATH.resolve().is_relative_to(repo_root))
         if db.BACKUP_PATH is not None:
             self.assertFalse(db.BACKUP_PATH.resolve().is_relative_to(repo_root))
+
+
+_SEAL_TID = "33333333-3333-4333-8333-333333333333"
+_SEAL_OID = "55555555-5555-4555-8555-555555555555"
+_SEAL_SECRET = "very-distinctive-refresh-secret-7f3a"
+
+
+def _seal_env(data_dir: Path, cli_dir: Path) -> dict:
+    return {"HLS_DATA_DIR": str(data_dir), "AZURE_CONFIG_DIR": str(cli_dir), "HLS_GATEWAY_KEY": "gateway-secret-key-for-user",
+            "HLS_SANDBOX_USER_TID": _SEAL_TID, "HLS_SANDBOX_USER_OID": _SEAL_OID}
+
+
+def _write_signed_in_cli(cli_dir: Path, secret: str = _SEAL_SECRET, subscriptions=None) -> None:
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    subs = [{"id": "11111111-2222-3333-4444-555555555555", "tenantId": _SEAL_TID}] if subscriptions is None else subscriptions
+    (cli_dir / "azureProfile.json").write_text(json.dumps({"subscriptions": subs}))
+    (cli_dir / "msal_token_cache.json").write_text(json.dumps({
+        "AccessToken": {}, "IdToken": {}, "RefreshToken": {"rt-1": {"secret": secret}},
+        "Account": {"acct-1": {"username": "user@example.com"}}, "AppMetadata": {}}))
+
+
+def _age(path: Path, seconds: float) -> None:
+    old = time.time() - seconds
+    os.utime(path, (old, old))
+
+
+class SealLockAndSignOutTests(unittest.TestCase):
+    """Seal lock exclusivity on an SMB share mounted ``nobrl`` and sign-out finality."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.data, self.cli = self.root / "data", self.root / "cli"
+        self.data.mkdir()
+        _write_signed_in_cli(self.cli)
+        environment = patch.dict(os.environ, _seal_env(self.data, self.cli))
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.seal = self.data / hosted._SEAL_FILENAME
+        self.lock = self.data / (hosted._SEAL_FILENAME + ".lock")
+
+    def _sign_out(self):
+        # Same order as /api/auth/logout: active CLI caches first, then the seal.
+        for f in self.cli.iterdir():
+            f.unlink()
+        hosted.clear_azure_auth_seal()
+
+    def _pause_sealer_after_cli_read(self):
+        """Patch Path.read_bytes so the thread named 'sealer' stops right after reading the MSAL cache."""
+        read_done, resume = threading.Event(), threading.Event()
+        real_read_bytes = Path.read_bytes
+
+        def paused(path_obj, *args, **kwargs):
+            data = real_read_bytes(path_obj, *args, **kwargs)
+            if (path_obj.name == "msal_token_cache.json" and threading.current_thread().name == "sealer"
+                    and not read_done.is_set()):
+                read_done.set()
+                resume.wait(10)
+            return data
+
+        return patch.object(Path, "read_bytes", paused), read_done, resume
+
+    def test_sign_out_is_final_against_sealer_that_read_credentials_first(self):
+        # P1-1: the auth-status check (worker thread) reads the CLI files, then sign-out runs.
+        reader, read_done, resume = self._pause_sealer_after_cli_read()
+        results = []
+        with reader:
+            sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
+            sealer.start()
+            self.assertTrue(read_done.wait(5))
+            sign_out = threading.Thread(target=self._sign_out, name="sign-out")
+            sign_out.start()
+            sign_out.join(0.5)
+            resume.set()
+            sealer.join(15)
+            sign_out.join(15)
+        self.assertFalse(sealer.is_alive() or sign_out.is_alive())
+        self.assertFalse(self.seal.exists(), "a sealer that read credentials before sign-out re-created the seal")
+        self.assertFalse(self.lock.exists())
+        # Restart: nothing is restored, so the user stays signed out.
+        self.assertFalse(hosted.restore_azure_auth_cache())
+        self.assertEqual(list(self.cli.iterdir()), [])
+
+    def test_sign_out_is_final_when_it_cannot_take_a_wedged_lock(self):
+        # Sign-out that times out on the lock still wins over a sealer that read credentials before it.
+        reader, read_done, resume = self._pause_sealer_after_cli_read()
+        results = []
+        replaced = []
+        real_replace = os.replace
+
+        def recording_replace(src, dst, *args, **kwargs):
+            replaced.append(Path(dst))
+            return real_replace(src, dst, *args, **kwargs)
+
+        with reader, patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.3), patch.object(hosted.os, "replace", recording_replace):
+            sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
+            sealer.start()
+            self.assertTrue(read_done.wait(5))
+            self._sign_out()  # lock held by the paused sealer: times out, then clears anyway
+            self.assertFalse(self.seal.exists())
+            resume.set()
+            sealer.join(15)
+        self.assertEqual(results, [False])
+        self.assertFalse(self.seal.exists(), "seal written after sign-out returned")
+        # Credentials read before sign-out never reach the share, even briefly (a crash then would keep them).
+        self.assertNotIn(self.seal, replaced)
+
+    def test_sign_out_is_final_against_seal_write_stuck_in_io(self):
+        # A seal write that is still in flight when sign-out gives up waiting for it is removed once it lands.
+        writing, resume = threading.Event(), threading.Event()
+        real_replace = hosted._replace_private
+
+        def slow_replace(files):
+            writing.set()
+            resume.wait(10)
+            return real_replace(files)
+
+        results = []
+        with patch.object(hosted, "_replace_private", slow_replace), patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.3):
+            sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
+            sealer.start()
+            self.assertTrue(writing.wait(5))
+            self._sign_out()
+            resume.set()
+            sealer.join(15)
+        self.assertEqual(results, [False])
+        self.assertFalse(self.seal.exists(), "seal write that landed after sign-out was kept")
+
+    def test_sign_out_removes_seal_write_that_landed_then_failed(self):
+        # The seal rename lands, then the write reports an error (e.g. an SMB flush failure) after sign-out ran.
+        writing, resume = threading.Event(), threading.Event()
+        real_replace = hosted._replace_private
+
+        def landed_then_failed(files):
+            writing.set()
+            resume.wait(10)
+            real_replace(files)
+            raise OSError(errno.EIO, "I/O error after rename")
+
+        results = []
+        with patch.object(hosted, "_replace_private", landed_then_failed), patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.3):
+            sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
+            sealer.start()
+            self.assertTrue(writing.wait(5))
+            self._sign_out()
+            resume.set()
+            sealer.join(15)
+        self.assertEqual(results, [False])
+        self.assertFalse(self.seal.exists(), "seal that landed before its write failed was kept after sign-out")
+
+    def _observe_sealer_polling(self):
+        """Patch lock creation so ``polling`` is set once the thread named 'sealer' finds the lock busy."""
+        polling = threading.Event()
+        real_create = hosted._exclusive_create
+
+        def observed_create(path, token):
+            created = real_create(path, token)
+            if not created and threading.current_thread().name == "sealer":
+                polling.set()
+            return created
+
+        return patch.object(hosted, "_exclusive_create", observed_create), polling
+
+    def test_sealer_queued_behind_peer_lock_seals_nothing_after_sign_out(self):
+        # The review's sequence: a peer sweep holds our lock, the sealer polls, sign-out runs, the peer releases.
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        self.lock.write_bytes(b"0" * 32)
+        observer, polling = self._observe_sealer_polling()
+        results = []
+        with observer:
+            sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
+            sealer.start()
+            self.assertTrue(polling.wait(5))
+            for f in self.cli.iterdir():
+                f.unlink()
+            self.lock.unlink()
+            hosted.clear_azure_auth_seal()
+            sealer.join(15)
+        self.assertEqual(results, [False])
+        self.assertFalse(self.seal.exists())
+
+    def test_sealer_queued_behind_peer_lock_seals_the_cli_state_current_when_it_gets_the_lock(self):
+        # The CLI state changes (e.g. `az account set`) while a sealer waits on a peer's lock: the seal must hold
+        # the new state, not what was on disk before the wait.
+        self.lock.write_bytes(b"0" * 32)  # fresh peer lock
+        observer, polling = self._observe_sealer_polling()
+        results = []
+        with observer:
+            sealer = threading.Thread(target=lambda: results.append(hosted.seal_azure_auth_cache()), name="sealer")
+            sealer.start()
+            self.assertTrue(polling.wait(5))
+            new_subs = [{"id": "99999999-8888-7777-6666-555555555555", "tenantId": _SEAL_TID}]
+            _write_signed_in_cli(self.cli, "rotated-refresh-secret", subscriptions=new_subs)
+            self.lock.unlink()  # peer releases
+            sealer.join(15)
+        self.assertEqual(results, [True])
+        for f in self.cli.iterdir():
+            f.unlink()
+        self.assertTrue(hosted.restore_azure_auth_cache())
+        self.assertEqual(json.loads((self.cli / "azureProfile.json").read_text())["subscriptions"], new_subs)
+        restored = json.loads((self.cli / "msal_token_cache.json").read_text())
+        self.assertEqual(restored["RefreshToken"]["rt-1"]["secret"], "rotated-refresh-secret")
+
+    def test_sealer_starting_mid_sign_out_finds_nothing_to_seal(self):
+        # A status check that starts sealing at any point during sign-out must not leave a seal behind.
+        real_clear = hosted.clear_azure_auth_seal
+        results = []
+
+        def clear_then_concurrent_sealer(*args, **kwargs):
+            real_clear(*args, **kwargs)
+            results.append(hosted.seal_azure_auth_cache())
+
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        with patch.dict(os.environ, {"HOME": str(self.root / "home")}), \
+                patch.object(hosted, "clear_azure_auth_seal", clear_then_concurrent_sealer):
+            hosted._clear_local_azure_credentials()
+        self.assertEqual(results, [False])
+        self.assertFalse(self.seal.exists(), "sign-out left a seal written from CLI files it had not removed yet")
+        self.assertEqual(list(self.cli.iterdir()), [])
+
+    def test_new_sign_in_after_sign_out_is_sealed(self):
+        self._sign_out()
+        _write_signed_in_cli(self.cli, "second-sign-in-secret")
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        for f in self.cli.iterdir():
+            f.unlink()
+        self.assertTrue(hosted.restore_azure_auth_cache())
+        restored = json.loads((self.cli / "msal_token_cache.json").read_text())
+        self.assertEqual(restored["RefreshToken"]["rt-1"]["secret"], "second-sign-in-secret")
+
+    def test_sign_in_without_subscriptions_is_complete(self):
+        # `az login --allow-no-subscriptions` is a valid sign-in; deploy preflight reports the missing subscription.
+        _write_signed_in_cli(self.cli, subscriptions=[])
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        for f in self.cli.iterdir():
+            f.unlink()
+        self.assertTrue(hosted.restore_azure_auth_cache())
+        self.assertEqual(json.loads((self.cli / "azureProfile.json").read_text()), {"subscriptions": []})
+
+    def test_stale_lock_break_never_admits_two_holders(self):
+        # P2-1: B has judged the lock stale and is about to remove it when A arrives and judges it stale too.
+        self.lock.write_bytes(b"crashed-holder")
+        _age(self.lock, 120)
+        events, guard = [], threading.Lock()
+        b_removing, a_entered, resume_b = threading.Event(), threading.Event(), threading.Event()
+        real_unlink = Path.unlink
+
+        def record(name):
+            with guard:
+                events.append(name)
+
+        def slow_unlink(path_obj, missing_ok=False):
+            if path_obj == self.lock and threading.current_thread().name == "B" and not b_removing.is_set():
+                b_removing.set()
+                resume_b.wait(10)
+            return real_unlink(path_obj, missing_ok=missing_ok)
+
+        def holder(name, entered=None):
+            with hosted._seal_lock(self.seal):
+                record(f"{name} enter")
+                if entered:
+                    entered.set()
+                time.sleep(0.2)
+                record(f"{name} exit")
+
+        with patch.object(Path, "unlink", slow_unlink):
+            b = threading.Thread(target=holder, args=("B",), name="B")
+            b.start()
+            self.assertTrue(b_removing.wait(5))
+            a = threading.Thread(target=holder, args=("A", a_entered), name="A")
+            a.start()
+            a_entered.wait(0.5)
+            resume_b.set()
+            b.join(15)
+            a.join(15)
+        self.assertFalse(a.is_alive() or b.is_alive())
+        self.assertEqual(len(events), 4)
+        for first in range(0, 4, 2):
+            holder_name = events[first].split()[0]
+            self.assertEqual(events[first:first + 2], [f"{holder_name} enter", f"{holder_name} exit"], events)
+        self.assertFalse(self.lock.exists())
+
+    def test_release_after_being_broken_keeps_successor_lock(self):
+        # M07: a holder that outlived the stale limit is broken; its late release must not free the successor's lock.
+        successor_in, successor_go = threading.Event(), threading.Event()
+
+        def successor():
+            with hosted._seal_lock(self.seal):
+                successor_in.set()
+                successor_go.wait(10)
+
+        with hosted._seal_lock(self.seal):
+            _age(self.lock, 120)
+            t = threading.Thread(target=successor)
+            t.start()
+            self.assertTrue(successor_in.wait(5))
+            successor_token = self.lock.read_bytes()
+        self.assertEqual(self.lock.read_bytes() if self.lock.exists() else None, successor_token,
+                         "release removed a lock it no longer owned")
+        with patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.2):
+            self.assertFalse(hosted.seal_azure_auth_cache(), "a third writer entered while the successor held the lock")
+        successor_go.set()
+        t.join(15)
+        self.assertFalse(self.lock.exists())
+
+    def test_abandoned_locks_are_broken(self):
+        # M10: crashed holders (garbage token, empty file, abandoned break election) never wedge the seal.
+        for content in (b"crashed-holder", b"", b"a" * 32):
+            self.lock.write_bytes(content)
+            _age(self.lock, 120)
+            if content == b"a" * 32:
+                election = self.lock.with_name(f"{self.lock.name}.break.{'a' * 32}")
+                election.write_bytes(b"b" * 32)
+                _age(election, 120)
+            started = time.monotonic()
+            self.assertTrue(hosted.seal_azure_auth_cache(), content)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(sorted(p.name for p in self.data.iterdir()), [hosted._SEAL_FILENAME])
+
+    def test_live_lock_is_waited_for_not_broken(self):
+        self.lock.write_bytes(b"c" * 32)
+        with patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.3):
+            started = time.monotonic()
+            self.assertFalse(hosted.seal_azure_auth_cache())
+            self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(self.lock.read_bytes(), b"c" * 32)
+        self.assertFalse(self.seal.exists())
+
+    def test_delete_pending_lock_name_is_retried(self):
+        # P2-2: Linux cifs reports SMB STATUS_DELETE_PENDING as ENOENT while the directory exists.
+        real_open = os.open
+        attempts = []
+
+        def delete_pending(path, flags, *args, **kwargs):
+            if str(path).endswith(".lock"):
+                attempts.append(path)
+                if len(attempts) <= 3:
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        with patch.object(hosted.os, "open", delete_pending):
+            self.assertTrue(hosted.seal_azure_auth_cache())
+        self.assertEqual(len(attempts), 4)
+        self.assertTrue(self.seal.is_file())
+        self.assertFalse(self.lock.exists())
+
+    def test_missing_seal_directory_fails_fast(self):
+        missing = self.root / "gone" / hosted._SEAL_FILENAME
+        started = time.monotonic()
+        with self.assertRaises(FileNotFoundError) as caught:
+            with hosted._seal_lock(missing):
+                self.fail("lock acquired in a missing directory")
+        self.assertIn("directory is missing", str(caught.exception))
+        hosted.clear_azure_auth_seal(self.root / "gone")
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_lock_token_write_failure_leaves_no_lock(self):
+        # P3-1: an ownerless lock file would block every seal operation for the stale limit.
+        real_write = os.write
+        failed = []
+
+        def disk_full_once(fd, data):
+            if not failed and len(data) == 32:
+                failed.append(fd)
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(fd, data)
+
+        with patch.object(hosted.os, "write", disk_full_once):
+            self.assertFalse(hosted.seal_azure_auth_cache())
+        self.assertEqual(len(failed), 1)
+        self.assertFalse(self.lock.exists())
+        with patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.5):
+            self.assertTrue(hosted.seal_azure_auth_cache())
+
+    def test_busy_lock_keeps_seal_on_restore_and_still_signs_out(self):
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        sealed = self.seal.read_bytes()
+        for f in self.cli.iterdir():
+            f.unlink()
+        self.lock.write_bytes(b"d" * 32)  # a peer's sweep holds the lock
+        with patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.2):
+            # M14: a busy lock is not a bad seal.
+            self.assertFalse(hosted.restore_azure_auth_cache())
+            self.assertEqual(self.seal.read_bytes(), sealed)
+            self.assertEqual(list(self.cli.iterdir()), [])
+            # M16: sign-out removes the user's own seal even when it cannot take the lock.
+            hosted.clear_azure_auth_seal()
+        self.assertFalse(self.seal.exists())
+        self.assertEqual(self.lock.read_bytes(), b"d" * 32, "sign-out removed a lock it does not own")
+
+    def test_startup_sweep_waits_two_seconds_per_busy_peer(self):
+        # M20: one busy peer must not hold up startup for the full seal-lock timeout.
+        shared = self.root / "shared"
+        for peer in ("peer-a", "peer-b"):
+            (shared / peer).mkdir(parents=True)
+            (shared / peer / hosted._SEAL_FILENAME).write_bytes(b"HLS1" + os.urandom(40))
+            (shared / peer / (hosted._SEAL_FILENAME + ".lock")).write_bytes(b"e" * 32)
+        clock = [1000.0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        with patch.object(hosted.time, "monotonic", lambda: clock[0]), patch.object(hosted.time, "sleep", fake_sleep):
+            stats = hosted.sweep_legacy_azure_auth_seals(shared)
+        self.assertEqual((stats["scanned"], stats["deleted"], stats["errors"]), (2, 0, 2))
+        self.assertGreaterEqual(clock[0] - 1000.0, 4.0)
+        self.assertLess(clock[0] - 1000.0, 4.5)
+
+    def test_seal_and_restored_files_are_owner_only(self):
+        # M21
+        previous = os.umask(0)
+        self.addCleanup(os.umask, previous)
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        for f in self.cli.iterdir():
+            f.unlink()
+        self.assertTrue(hosted.restore_azure_auth_cache())
+        for path in [self.seal, *self.cli.iterdir()]:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path.name)
+
+    def test_failed_restore_leaves_active_files_and_no_temp_files(self):
+        # M22/M23: restore stages every file before swapping any, and removes staged files on failure.
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        sealed = self.seal.read_bytes()
+        (self.cli / "msal_token_cache.json").unlink()
+        (self.cli / "azureProfile.json").write_text('{"subscriptions": [], "marker": "active"}')
+        active_profile = (self.cli / "azureProfile.json").read_bytes()
+        real_os_open, real_path_open = os.open, Path.open
+
+        def disk_full(name, flags):
+            if "msal_token_cache" in name and flags & os.O_WRONLY:
+                raise OSError(errno.ENOSPC, "No space left on device", name)
+
+        def os_open(path, flags, *args, **kwargs):
+            disk_full(Path(path).name, flags)
+            return real_os_open(path, flags, *args, **kwargs)
+
+        def path_open(path_obj, mode="r", *args, **kwargs):
+            disk_full(path_obj.name, os.O_WRONLY if any(c in mode for c in "wax+") else 0)
+            return real_path_open(path_obj, mode, *args, **kwargs)
+
+        with patch.object(hosted.os, "open", os_open), patch.object(Path, "open", path_open):
+            self.assertFalse(hosted.restore_azure_auth_cache())
+        self.assertEqual((self.cli / "azureProfile.json").read_bytes(), active_profile)
+        self.assertEqual(sorted(p.name for p in self.cli.iterdir()), ["azureProfile.json"])
+        self.assertEqual(self.seal.read_bytes(), sealed)
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), [hosted._SEAL_FILENAME])
+
+    def test_token_contents_never_logged(self):
+        # M25: every warning path that handles credentials logs names and error types only.
+        hosted_log = logging.getLogger(hosted.__name__)
+        records = []
+        handler = logging.Handler(logging.DEBUG)
+        handler.emit = records.append
+        hosted_log.addHandler(handler)
+        previous_level = hosted_log.level
+        hosted_log.setLevel(logging.DEBUG)
+        self.addCleanup(hosted_log.removeHandler, handler)
+        self.addCleanup(hosted_log.setLevel, previous_level)
+
+        cache = self.cli / "msal_token_cache.json"
+        tokens = {"rt-1": {"secret": _SEAL_SECRET}, "rt-2": {"secret": ""}}
+        cache.write_text(json.dumps({"RefreshToken": tokens, "Account": {}, "AppMetadata": {}}))
+        self.assertFalse(hosted.seal_azure_auth_cache())  # incomplete cache
+        _write_signed_in_cli(self.cli)
+        with patch.object(hosted, "_replace_private", side_effect=OSError(errno.EIO, f"I/O error near {_SEAL_SECRET}")):
+            self.assertFalse(hosted.seal_azure_auth_cache())  # write failure
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        for f in self.cli.iterdir():
+            f.unlink()
+        with patch.object(hosted, "_replace_private", side_effect=OSError(errno.EIO, "I/O error")):
+            self.assertFalse(hosted.restore_azure_auth_cache())  # restore write failure
+        self.lock.write_bytes(b"f" * 32)
+        with patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.1):
+            self.assertFalse(hosted.restore_azure_auth_cache())  # busy lock
+            hosted.clear_azure_auth_seal()  # sign-out without the lock
+        self.lock.unlink()
+        with patch.dict(os.environ, {"HLS_GATEWAY_KEY": "another-sandbox-key"}):
+            _write_signed_in_cli(self.root / "peer-cli")
+            self.assertTrue(hosted.seal_azure_auth_cache(cli_dir=self.root / "peer-cli"))
+        self.assertFalse(hosted.restore_azure_auth_cache())  # foreign seal deleted
+        self.assertGreaterEqual(len(records), 5)
+        for record in records:
+            text = record.getMessage() + (logging.Formatter().formatException(record.exc_info) if record.exc_info else "")
+            self.assertNotIn(_SEAL_SECRET, text)
+
+
+class SealEventLoopTests(unittest.IsolatedAsyncioTestCase):
+    """P2-3: waiting on the seal lock must never stall the server's event loop."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.data, self.cli = self.root / "data", self.root / "cli"
+        self.data.mkdir()
+        _write_signed_in_cli(self.cli)
+        environment = patch.dict(os.environ, {**_seal_env(self.data, self.cli), "HOME": str(self.root / "home")})
+        environment.start()
+        self.addCleanup(environment.stop)
+        sessions = patch.dict(hosted._sessions, {}, clear=True)
+        sessions.start()
+        self.addCleanup(sessions.stop)
+        self.seal = self.data / hosted._SEAL_FILENAME
+        self.lock = self.data / (hosted._SEAL_FILENAME + ".lock")
+
+    async def _max_loop_gap_while(self, coroutine):
+        ticks = []
+
+        async def ticker():
+            while True:
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.02)
+
+        task = asyncio.create_task(ticker())
+        await asyncio.sleep(0.05)
+        try:
+            result = await coroutine
+            await asyncio.sleep(0.05)  # let the ticker record a tick after the call, so a stall shows as a gap
+        finally:
+            task.cancel()
+        return result, max(b - a for a, b in zip(ticks, ticks[1:]))
+
+    async def test_sign_in_seal_waits_off_the_event_loop(self):
+        self.lock.write_bytes(b"1" * 32)  # a peer's sweep holds the lock for a moment
+        asyncio.get_running_loop().call_later(0.3, self.lock.unlink)
+        process = AsyncMock()
+        process.stdout = asyncio.StreamReader()
+        process.stdout.feed_data(b"To sign in, use https://microsoft.com/devicelogin and enter the code ABCD12345 to authenticate.")
+        process.stdout.feed_eof()
+        process.returncode = 0
+        session = {"status": "pending", "ready": asyncio.Event()}
+        req = hosted.DeviceLoginRequest(tenant_id=_SEAL_TID, subscription_id="11111111-2222-3333-4444-555555555555", tool="az")
+        run = AsyncMock(side_effect=["", "", json.dumps({"tenantId": _SEAL_TID})])
+        with patch.object(hosted, "_run", run), patch.object(asyncio, "create_subprocess_exec", AsyncMock(return_value=process)), \
+             patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 3.0):
+            _, gap = await self._max_loop_gap_while(hosted._device_login(session, req, lambda: None))
+        self.assertEqual(session["status"], "succeeded")
+        self.assertLess(gap, 0.25)
+        self.assertTrue(self.seal.is_file(), "seal not written once the peer released the lock")
+
+    async def test_sign_out_waits_off_the_event_loop(self):
+        self.assertTrue(hosted.seal_azure_auth_cache())
+        self.lock.write_bytes(b"2" * 32)
+        app = FastAPI()
+        hosted.install_hosted_routes(app, lambda: 0, lambda: None)
+        logout = next(route.endpoint for route in app.routes if route.path == "/api/auth/logout")
+        with patch.object(hosted, "_run", AsyncMock(return_value="")), patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 1.0):
+            response, gap = await self._max_loop_gap_while(logout())
+        self.assertEqual(response, {"status": "signed_out"})
+        self.assertLess(gap, 0.25)
+        self.assertFalse(self.seal.exists())
+        self.assertEqual(list(self.cli.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()
