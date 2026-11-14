@@ -146,6 +146,30 @@ class MaterializeDimPatientTests(unittest.TestCase):
         self.assertIn("Skipping missing table", output)
         self.assertEqual(rows, [])
 
+    def test_table_exists_non_missing_error_fails_and_no_table_written(self) -> None:
+        """tableExists non-missing error raises RuntimeError naming table and writes no table."""
+        mock_spark = MagicMock()
+
+        class FakePermissionException(Exception):
+            def getErrorClass(self):
+                return "INSUFFICIENT_PERMISSIONS"
+
+        mock_spark.catalog.tableExists.side_effect = FakePermissionException(
+            "User does not have permission on table"
+        )
+        mock_df = MagicMock()
+        mock_df.withColumn.return_value = mock_df
+        mock_spark.createDataFrame.return_value = mock_df
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.materialize_dim_patient(
+                mock_spark,
+                "gold",
+                patient_source_tables=["agg_quality_measures"],
+            )
+
+        self.assertIn("agg_quality_measures", str(ctx.exception))
+        mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

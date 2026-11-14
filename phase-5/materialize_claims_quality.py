@@ -225,36 +225,20 @@ PATIENT_SOURCE_TABLES = [
 
 def is_missing_table_error(exc: Exception) -> bool:
     """Return True if exc indicates that a table or view does not exist."""
-    error_class = None
-    if hasattr(exc, "getErrorClass") and callable(exc.getErrorClass):
-        try:
-            error_class = exc.getErrorClass()
-        except Exception:
-            pass
-    if not error_class and hasattr(exc, "condition"):
-        error_class = getattr(exc, "condition")
-    if not error_class and hasattr(exc, "errorClass"):
-        error_class = getattr(exc, "errorClass")
+    get_error_class = getattr(exc, "getErrorClass", None)
+    error_class = get_error_class() if callable(get_error_class) else None
     return error_class in ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND")
 
 
 def check_table_exists(spark, table_name: str, lakehouse: str = "") -> bool:
     """Check if a table exists by using spark.catalog.tableExists."""
     table_ident = f"{lakehouse}.{table_name}" if lakehouse else table_name
-    if hasattr(spark, "catalog") and hasattr(spark.catalog, "tableExists"):
-        try:
-            return bool(spark.catalog.tableExists(table_ident))
-        except Exception as e:
-            if is_missing_table_error(e):
-                return False
-            if lakehouse:
-                try:
-                    return bool(spark.catalog.tableExists(table_name, lakehouse))
-                except Exception as inner_e:
-                    if is_missing_table_error(inner_e):
-                        return False
-    return False
-
+    try:
+        return bool(spark.catalog.tableExists(table_ident))
+    except Exception as e:
+        if is_missing_table_error(e):
+            return False
+        raise RuntimeError(f"Failed to check existence for table '{table_name}': {e}") from e
 
 def materialize_dim_patient(
     spark,
@@ -1975,8 +1959,7 @@ def run_pipeline() -> None:
 
     print("\n--- Step 12: dim_patient ---")
 
-    patient_source_tables = PATIENT_SOURCE_TABLES
-    patient_rows = materialize_dim_patient(spark, GOLD_LAKEHOUSE, patient_source_tables)
+    patient_rows = materialize_dim_patient(spark, GOLD_LAKEHOUSE, PATIENT_SOURCE_TABLES)
 
     # ============================================================================
     # SUMMARY
