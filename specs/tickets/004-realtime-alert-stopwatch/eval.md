@@ -8,9 +8,9 @@
    export AZURE_CONFIG_DIR="$HOME/.azure-isolated/JBATL"
    export HLS_BIND_INTERFACE="en0"
    export FABRIC_WORKSPACE_NAME="med-1103a"
-   export HLS_ALERT_EMAIL="joey@jbatl.dev"
+   export HLS_ALERT_EMAIL="alerts@example.com"
    ```
-   Every CLI check below runs with `HLS_ALERT_EMAIL=joey@jbatl.dev` set, except E-10, which unsets it.
+   Every CLI check below runs with `HLS_ALERT_EMAIL=alerts@example.com` set, except E-10, which unsets it.
 3. Start the Rayfin development server in local data mode on port `<port>`:
    ```bash
    cd rayfin-imaging && ./node_modules/.bin/vite --mode localdata --port <port> --strictPort
@@ -22,7 +22,7 @@
 - Build check:
   `cd rayfin-imaging && ./node_modules/.bin/tsc -b && ./node_modules/.bin/vite build --mode localdata --outDir dist-local && cd rayfin/functions && ./node_modules/.bin/tsc --build` exits 0
 - Unit and integration tests:
-  `cd rayfin-imaging && ./node_modules/.bin/vitest run && cd ../orchestrator && orchestrator/.venv/bin/python -m unittest discover -s tests -p 'test_*.py'` passes, including new tests in `orchestrator/tests/test_alert_stopwatch.py` and `rayfin-imaging/src/components/AlertStopwatchCard.test.tsx`
+  `cd rayfin-imaging && ./node_modules/.bin/vitest run && cd ../orchestrator && .venv/bin/python -m unittest discover -s tests -p 'test_*.py'` passes, including new tests in `orchestrator/tests/test_alert_stopwatch.py` and `rayfin-imaging/src/components/AlertStopwatchCard.test.tsx`
 
 ## Acceptance checks
 
@@ -38,7 +38,7 @@
   - `Associated Device: MASIMO-RADIUS7-0101`
   - `SpO2: 84.0% (CRITICAL)`
   - `Pulse Rate: 115 bpm`
-  - `Recipient: joey@jbatl.dev`
+  - `Recipient: alerts@example.com`
   - `Mode: DRY RUN (no live network writes)`
 
 ### E-2 [U] Rayfin UI AlertStopwatchCard rendering in local mode (covers FR-6, FR-7)
@@ -57,9 +57,9 @@
 - **Steps**:
   1. Attempt to run the alert trigger specifying an unauthorized external email address:
      ```bash
-     orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --email external-user@hospital.org
+     orchestrator/.venv/bin/python scripts/trigger_spo2_alert.py --dry-run --email external-user@example.org
      ```
-- **Expected**: Command immediately exits with returncode 2 and outputs `Error: unauthorized_alert_recipient: Recipient must be joey@jbatl.dev`. No payload is assembled and no network connection is attempted.
+- **Expected**: Command immediately exits with returncode 2 and outputs `Error: unauthorized_alert_recipient: Recipient must be alerts@example.com`. No payload is assembled and no network connection is attempted.
 
 ### E-4 [S] 10-minute alert deduplication suppression (covers FR-3, FR-4)
 - **Type**: CLI
@@ -83,11 +83,11 @@
      orchestrator/.venv/bin/python -c '
 import subprocess, sys
 attacks = [
-    "joey@jbatl.dev\r\nBcc: attacker@evil.com",
-    "joey@jbatl.dev,attacker@evil.com",
-    "joey@jbatl.dev%0d%0aBcc:evil@leak.org",
-    "joey@jbatl.dev; rm -rf /",
-    "\"joey@jbatl.dev\" <attacker@evil.com>"
+    "alerts@example.com\r\nBcc: attacker@evil.com",
+    "alerts@example.com,attacker@evil.com",
+    "alerts@example.com%0d%0aBcc:evil@leak.org",
+    "alerts@example.com; rm -rf /",
+    "\"alerts@example.com\" <attacker@evil.com>"
 ]
 for payload in attacks:
     proc = subprocess.run([
@@ -156,13 +156,13 @@ print("PASSED: All injection attempts blocked")
      ```
 - **Expected**: Both commands exit with returncode 2 and print `Error: no_alert_recipient_configured`. No network connection is attempted.
 
-## Live checks (added by the router; med-1103a, capacity Active, `HLS_ALERT_EMAIL=joey@jbatl.dev`)
+## Live checks (added by the router; med-1103a, capacity Active, `HLS_ALERT_EMAIL=alerts@example.com`)
 
 ### E-11 [U] Live: the Activator exists with the right rule (covers FR-3)
 - **Type**: CLI
 - **Steps**:
-  1. `AZURE_CONFIG_DIR=$HOME/.azure-isolated/JBATL HLS_BIND_INTERFACE=en0 HLS_ALERT_EMAIL=joey@jbatl.dev <python> scripts/deploy_clinical_activator.py --live --workspace med-1103a`, run twice.
-  2. Read the Reflex definition back with `POST /v1/workspaces/f306e105-78fd-4b16-bfbe-2b556d493cb7/items/<id>/getDefinition` and decode it.
+  1. `AZURE_CONFIG_DIR=$HOME/.azure-isolated/JBATL HLS_BIND_INTERFACE=en0 HLS_ALERT_EMAIL=alerts@example.com <python> scripts/deploy_clinical_activator.py --live --workspace med-1103a`, run twice.
+  2. Read the Reflex definition back with `POST /v1/workspaces/<workspace-id>/items/<id>/getDefinition` and decode it.
 - **Expected**: Both runs exit 0; the second run reports no change or an update, never a second item. Exactly one Reflex named `ClinicalAlertActivator` exists. The decoded definition contains:
   - `Device` object entity keyed by `device_id`.
   - `alert_active` attribute entity selecting from `fn_ClinicalAlerts` state query.

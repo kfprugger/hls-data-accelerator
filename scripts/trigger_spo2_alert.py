@@ -44,16 +44,32 @@ if os.environ.get("HLS_BIND_INTERFACE") and sys.platform == "darwin":
         pass
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 FABRIC_API_BASE = "https://api.fabric.microsoft.com/v1"
 
 EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
 
-# Activator poll interval P = 60.0 seconds from Reflex executionIntervalInSeconds.
-# Ingestion latency allowance L = 10.0 seconds based on the 70.0 second settle wait
-# (60s Activator polling cycle + 10s Eventstream ingestion and indexing buffer)
-# used in scripts/trigger_spo2_alert.py, specs/README.md Component 9, and simulation S11.
-ACTIVATOR_POLL_INTERVAL_SECONDS = 60.0
-INGEST_LATENCY_ALLOWANCE_SECONDS = 10.0
+try:
+    from scripts.deploy_clinical_activator import (
+        ACTIVATOR_POLL_INTERVAL_SECONDS,
+        INGEST_LATENCY_ALLOWANCE_SECONDS,
+        REFLEX_SETTLE_SECONDS,
+        ALERT_TIERS,
+        tiers_at_or_above,
+        DEFAULT_COOLDOWN_MINUTES,
+        DEFAULT_MIN_TIER,
+    )
+except ImportError:
+    from deploy_clinical_activator import (
+        ACTIVATOR_POLL_INTERVAL_SECONDS,
+        INGEST_LATENCY_ALLOWANCE_SECONDS,
+        REFLEX_SETTLE_SECONDS,
+        ALERT_TIERS,
+        tiers_at_or_above,
+        DEFAULT_COOLDOWN_MINUTES,
+        DEFAULT_MIN_TIER,
+    )
 
 
 def validate_recipient_allowlist(email_arg: Optional[str] = None) -> str:
@@ -283,9 +299,9 @@ def run_trigger(
     workspace_name: Optional[str] = None,
     current_time_epoch: Optional[float] = None,
     previous_alert_epoch: Optional[float] = None,
-    cooldown_minutes: int = 10,
+    cooldown_minutes: int = DEFAULT_COOLDOWN_MINUTES,
+    min_tier: str = DEFAULT_MIN_TIER,
     settle_seconds: float = 0.0,
-    history: Optional[Dict[str, float]] = None,
     eventhub_namespace: Optional[str] = None,
     resource_group: Optional[str] = None,
     eventhouse_query_uri: Optional[str] = None,
@@ -301,13 +317,17 @@ def run_trigger(
       eventhouse_query_uri: Eventhouse KQL cluster query URI (defaults to EVENTHOUSE_QUERY_URI env var).
       eventhub_name: Event Hub entity name (defaults to EVENTHUB_NAME or EVENT_HUB_NAME env var or 'telemetry-stream').
       cooldown_minutes: Cooldown window in minutes (1..1440, default: 10).
+      min_tier: Lowest alert tier to qualify (default: 'URGENT', which includes CRITICAL and URGENT).
       settle_seconds: Optional delay in seconds before baseline check and drop.
       previous_alert_epoch: Optional epoch timestamp of previous alert for testing or override.
       sleep_fn: Sleep callable for testing / live delays (defaults to time.sleep).
       time_fn: Clock callable for testing / stopwatch timestamps (defaults to time.time).
     """
     if cleanup:
-        return {"status": "CLEANED", "message": "Synthetic alert events and stopwatch state reset."}
+        return {
+            "status": "UNSUPPORTED_CLEANUP",
+            "message": "Cleanup cannot reset Eventhouse deduplication state: synthetic telemetry rows persist in Eventhouse TelemetryRaw and cannot be safely pruned without deleting emulator rows.",
+        }
 
     if not (1 <= cooldown_minutes <= 1440):
         sys.stderr.write(f"Error: cooldown_minutes must be between 1 and 1440, got {cooldown_minutes}\n")
@@ -331,6 +351,8 @@ def run_trigger(
     graph_msg: Any = None
     graph_error: Optional[str] = None
     baseline_seeded = False
+    history_query_failed = False
+    history_query_error: Optional[str] = None
 
     t0 = current_time_epoch if current_time_epoch is not None else clock()
     t0_dt = dt.datetime.fromtimestamp(t0, dt.timezone.utc)
@@ -472,17 +494,24 @@ def run_trigger(
                 sys.stderr.write(f"ERROR: Baseline telemetry row with timestamp {base_timestamp} not queryable in TelemetryRaw after 30s deadline for device {device_id}\n")
                 sys.exit(1)
 
-            # Wait one Activator evaluation interval (60s) plus 10s before drop
-            sleeper(ACTIVATOR_POLL_INTERVAL_SECONDS + INGEST_LATENCY_ALLOWANCE_SECONDS)
+            # Wait one Activator evaluation interval plus ingestion latency before drop (P + L)
+            sleeper(REFLEX_SETTLE_SECONDS)
 
         # Query previous alert from Eventhouse if not explicitly provided
+        history_query_failed = False
+        history_query_error: Optional[str] = None
         if previous_alert_epoch is None:
-            lookback_minutes = max(cooldown_minutes + 5, 15)
+            tier_filter = ", ".join(f"'{tier}'" for tier in tiers_at_or_above(min_tier))
             csl_prev = (
-                f"fn_ClinicalAlerts({lookback_minutes})\n"
-                f"| where tostring(device_id) == '{device_id}' and alert_tier in ('CRITICAL', 'URGENT')\n"
-                f"| project alert_time, device_id, alert_tier\n"
-                f"| top 1 by alert_time desc"
+                f"TelemetryRaw\n"
+                f"| where todatetime(timestamp) > ago({cooldown_minutes}m)\n"
+                f"| where tostring(device_id) == '{device_id}'\n"
+                f"| extend spo2 = todouble(telemetry.spo2), pr = toint(telemetry.pr)\n"
+                f"| extend spo2_tier = case(spo2 > 0 and spo2 < 85, 'CRITICAL', spo2 > 0 and spo2 < 90, 'URGENT', spo2 > 0 and spo2 < 94, 'WARNING', '')\n"
+                f"| extend pr_tier = case(pr > 150 or (pr > 0 and pr < 40), 'CRITICAL', pr > 130 or (pr > 0 and pr < 45), 'URGENT', pr > 110 or (pr > 0 and pr < 50), 'WARNING', '')\n"
+                f"| extend alert_tier = case(spo2_tier == 'CRITICAL' or pr_tier == 'CRITICAL', 'CRITICAL', spo2_tier == 'URGENT' or pr_tier == 'URGENT', 'URGENT', spo2_tier == 'WARNING' or pr_tier == 'WARNING', 'WARNING', 'NORMAL')\n"
+                f"| where alert_tier in ({tier_filter})\n"
+                f"| summarize max(todatetime(timestamp))"
             )
             try:
                 res_prev = requests.post(
@@ -495,9 +524,17 @@ def run_trigger(
                     frames_prev = res_prev.json()
                     primary_prev = next((f for f in frames_prev if f.get("TableKind") == "PrimaryResult"), None)
                     if primary_prev and primary_prev.get("Rows") and len(primary_prev["Rows"]) > 0:
-                        previous_alert_epoch = parse_kql_timestamp(primary_prev["Rows"][0][0])
-            except Exception:
-                pass
+                        val = primary_prev["Rows"][0][0]
+                        if val is not None:
+                            previous_alert_epoch = parse_kql_timestamp(val)
+                else:
+                    history_query_failed = True
+                    history_query_error = f"HTTP {res_prev.status_code}: {res_prev.text}"
+                    sys.stderr.write(f"WARNING: Eventhouse alert history query failed: {history_query_error}\n")
+            except Exception as e:
+                history_query_failed = True
+                history_query_error = str(e)
+                sys.stderr.write(f"WARNING: Eventhouse alert history query failed: {history_query_error}\n")
 
         # 1. Send SpO2 drop telemetry to Event Hub
         t0_live = clock()
@@ -521,13 +558,16 @@ def run_trigger(
         t0_epoch = t0_live
 
         # Classify alert outcome against Eventhouse history at drop time
-        status_str, is_suppressed, email_queued = classify_alert_outcome(
-            drop_epoch=t0_epoch,
-            previous_alert_epoch=previous_alert_epoch,
-            cooldown_minutes=cooldown_minutes,
-            poll_interval_seconds=ACTIVATOR_POLL_INTERVAL_SECONDS,
-            latency_allowance_seconds=INGEST_LATENCY_ALLOWANCE_SECONDS,
-        )
+        if history_query_failed:
+            status_str, is_suppressed, email_queued = ("UNCERTAIN_BOUNDARY", False, False)
+        else:
+            status_str, is_suppressed, email_queued = classify_alert_outcome(
+                drop_epoch=t0_epoch,
+                previous_alert_epoch=previous_alert_epoch,
+                cooldown_minutes=cooldown_minutes,
+                poll_interval_seconds=ACTIVATOR_POLL_INTERVAL_SECONDS,
+                latency_allowance_seconds=INGEST_LATENCY_ALLOWANCE_SECONDS,
+            )
         # 2. Wait and query Eventhouse KQL for ingestion_time() with deadline
         sleeper(3.0)
         # Query TelemetryRaw for T1 (up to 30s deadline)
@@ -671,6 +711,7 @@ def run_trigger(
         "email_queued": email_queued,
         "baseline_seeded": baseline_seeded,
         "cooldown_minutes": cooldown_minutes,
+        "min_tier": min_tier,
         "mode": "DRY RUN (no live network writes)" if (dry_run or not live) else "LIVE",
         "t_ingest": latencies["t_ingest"],
         "t_detect": latencies["t_detect"],
@@ -684,8 +725,10 @@ def run_trigger(
         "payload": payload,
     }
     if status_str == "UNCERTAIN_BOUNDARY":
-        result["boundary_notice"] = "Drop occurred within Activator boundary window (W - L to W + P + L); email expectation unknown; T3 measurement skipped."
-
+        if history_query_failed:
+            result["boundary_notice"] = f"Eventhouse alert history query failed ({history_query_error}); outcome classified as UNCERTAIN_BOUNDARY."
+        else:
+            result["boundary_notice"] = "Drop occurred within Activator boundary window (W - L to W + P + L); email expectation unknown; T3 measurement skipped."
     return result
 
 def main() -> int:
@@ -694,14 +737,15 @@ def main() -> int:
     parser.add_argument("--email", help="Notification recipient email (must match HLS_ALERT_EMAIL allowlist)")
     parser.add_argument("--dry-run", action="store_true", default=True, help="Dry run mode (default: True)")
     parser.add_argument("--live", action="store_true", help="Live execution against Event Hub and Eventhouse")
-    parser.add_argument("--cleanup", action="store_true", help="Reset alert history and synthetic records")
+    parser.add_argument("--cleanup", action="store_true", help="Report cleanup status (Eventhouse dedupe state cannot be reset)")
+    parser.add_argument("--min-tier", default=DEFAULT_MIN_TIER, choices=list(ALERT_TIERS), help="Lowest alert tier to qualify (default: URGENT, which includes CRITICAL and URGENT)")
     parser.add_argument("--json", action="store_true", help="Output JSON only")
     parser.add_argument("--workspace-name", "--workspace", dest="workspace_name", default=os.environ.get("FABRIC_WORKSPACE_NAME"), help="Fabric workspace name")
     parser.add_argument("--eventhub-namespace", default=os.environ.get("EVENTHUB_NAMESPACE") or os.environ.get("EVENT_HUB_NAMESPACE"), help="Event Hub namespace via EVENTHUB_NAMESPACE or EVENT_HUB_NAMESPACE env var (required in --live)")
     parser.add_argument("--resource-group", default=os.environ.get("RESOURCE_GROUP"), help="Azure resource group (required in --live)")
     parser.add_argument("--eventhouse-query-uri", default=os.environ.get("EVENTHOUSE_QUERY_URI"), help="Eventhouse KQL cluster query URI (required in --live)")
     parser.add_argument("--eventhub-name", default=os.environ.get("EVENTHUB_NAME") or os.environ.get("EVENT_HUB_NAME") or "telemetry-stream", help="Event Hub entity name via EVENTHUB_NAME or EVENT_HUB_NAME env var (default: telemetry-stream)")
-    parser.add_argument("--cooldown-minutes", type=int, default=10, help="Alert deduplication cooldown window in minutes (1..1440, default: 10)")
+    parser.add_argument("--cooldown-minutes", type=int, default=DEFAULT_COOLDOWN_MINUTES, help="Alert deduplication cooldown window in minutes (1..1440, default: 10)")
     parser.add_argument("--settle-seconds", type=float, default=0.0, help="Optional delay in seconds to allow Activator to settle before baseline/drop (default: 0.0)")
     args = parser.parse_args()
     if args.live:
@@ -733,8 +777,15 @@ def main() -> int:
         eventhouse_query_uri=args.eventhouse_query_uri,
         eventhub_name=args.eventhub_name,
         cooldown_minutes=args.cooldown_minutes,
+        min_tier=args.min_tier,
         settle_seconds=args.settle_seconds,
     )
+    if args.cleanup:
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(res.get("message", "Cleanup cannot reset Eventhouse deduplication state."))
+        return 1
 
     t1_beat = next((b for b in res.get("beats", []) if b.get("id") == "eventstream_enqueued"), None)
     t2_beat = next((b for b in res.get("beats", []) if b.get("id") == "kql_detected"), None)
@@ -745,11 +796,6 @@ def main() -> int:
         if args.live and not (t1_observed and t2_observed):
             return 1
         return 0
-
-    if args.cleanup:
-        print("Cleanup completed successfully.")
-        return 0
-
     print("==================================================================")
     print("           REAL-TIME CLINICAL ALERT TRIGGER & STOPWATCH           ")
     print("==================================================================")

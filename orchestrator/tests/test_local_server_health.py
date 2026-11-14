@@ -715,8 +715,8 @@ class LocalServerHealthTests(unittest.TestCase):
         base = {
             "fabric_workspace_name": "med-1028",
             "resource_group_name": "rg-med-1028",
-            "expected_tenant_id": "8d038e6a-9b7d-4cb8-bbcf-e84dff156478",
-            "expected_subscription_id": "9bbee190-dc61-4c58-ab47-1275cb04018f",
+            "expected_tenant_id": "00000000-0000-0000-0000-000000000001",
+            "expected_subscription_id": "00000000-0000-0000-0000-000000000002",
         }
         valid = self.local_server.DeployRequest(**base, cardiology_prefix="cardioed1028")
         self.assertEqual(valid.cardiology_prefix, "cardioed1028")
@@ -759,8 +759,8 @@ class LocalServerHealthTests(unittest.TestCase):
         req = self.local_server.DeployRequest(
             fabric_workspace_name="med-1102",
             resource_group_name="rg-med-1102",
-            expected_tenant_id="c77e97fc-1859-4575-8c8b-53d74bc35a63",
-            expected_subscription_id="0525a464-e087-4084-a24e-a90396a83c15",
+            expected_tenant_id="11111111-2222-4333-8444-555555555555",
+            expected_subscription_id="22222222-3333-4444-8555-666666666666",
             continue_from_instance_id="run-b",
         )
         with (

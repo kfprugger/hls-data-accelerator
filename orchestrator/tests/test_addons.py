@@ -728,7 +728,7 @@ class FreshDatabricksExportTests(unittest.IsolatedAsyncioTestCase):
         ])
         with patch.object(addons, "az_json", return_value={"identity": {"principalId": "88888888-8888-4888-8888-888888888888"}}):
             url = await runner.ensure_onelake_databricks_storage(
-                {"expected_tenant_id": "c77e97fc-1859-4575-8c8b-53d74bc35a63"},
+                {"expected_tenant_id": "11111111-2222-4333-8444-555555555555"},
                 "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Databricks/accessConnectors/ac",
             )
         self.assertEqual(
@@ -988,10 +988,10 @@ class WowDemoAddonWiringTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(substeps.get("rayfin-imaging: deploy clinical activator reflex"), "succeeded")
         self.assertEqual(substeps.get("rayfin-imaging: trigger SpO2 alert stopwatch"), "succeeded")
 
-    async def test_alert_stopwatch_passes_configured_cooldown(self):
+    async def test_alert_stopwatch_passes_configured_min_tier(self):
         runner = self.make_runner({
             "alert_email": "nurse@hospital.example",
-            "alert_cooldown_minutes": 15,
+            "alert_min_tier": "CRITICAL",
             "seed_tcga_cohort": False,
             "enable_researcher_persona": False,
         })
@@ -1012,13 +1012,14 @@ class WowDemoAddonWiringTests(unittest.IsolatedAsyncioTestCase):
         act_args = executed_sequence[act_idx][1]
         trig_args = executed_sequence[trig_idx][1]
 
-        self.assertIn("--cooldown-minutes", act_args)
-        self.assertEqual(act_args[act_args.index("--cooldown-minutes") + 1], "15")
-        self.assertIn("--cooldown-minutes", trig_args)
-        self.assertEqual(trig_args[trig_args.index("--cooldown-minutes") + 1], "15")
+        self.assertIn("--min-tier", act_args)
+        self.assertEqual(act_args[act_args.index("--min-tier") + 1], "CRITICAL")
+        self.assertIn("--min-tier", trig_args)
+        self.assertEqual(trig_args[trig_args.index("--min-tier") + 1], "CRITICAL")
+        self.assertNotIn("--cooldown-minutes", act_args)
+        self.assertNotIn("--cooldown-minutes", trig_args)
         self.assertIn("--settle-seconds", trig_args)
         self.assertEqual(trig_args[trig_args.index("--settle-seconds") + 1], "70")
-
     async def test_databricks_interop_invoked_in_sequence(self):
         runner = self.make_runner({"verify_databricks_interop": True})
         executed_sequence = []

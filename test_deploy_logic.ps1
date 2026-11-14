@@ -274,6 +274,23 @@ $rangeArgs = @($rangeAttr.PositionalArguments | ForEach-Object { $_.Extent.Text 
 if ($rangeArgs[0] -ne "1" -or $rangeArgs[1] -ne "1440") {
     throw "AlertCooldownMinutes range must be 1..1440, got $($rangeArgs -join '..')"
 }
+$actCallAst = $daAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.CommandAst] -and
+    ($node.CommandElements | Where-Object { $_.Extent.Text -eq '$activatorScript' })
+}, $true) | Select-Object -First 1
+if (-not $actCallAst) {
+    throw "Deploy-All.ps1 is missing the `$activatorScript invocation in AST"
+}
+$actElements = @($actCallAst.CommandElements | ForEach-Object { $_.Extent.Text })
+$cdIdx = [array]::IndexOf($actElements, "--cooldown-minutes")
+if ($cdIdx -lt 0 -or ($cdIdx + 1) -ge $actElements.Count -or $actElements[$cdIdx + 1] -ne '$AlertCooldownMinutes') {
+    throw "Deploy-All.ps1 activator invocation must pass '--cooldown-minutes `$AlertCooldownMinutes', got: $($actElements -join ' ')"
+}
+$mtIdx = [array]::IndexOf($actElements, "--min-tier")
+if ($mtIdx -lt 0 -or ($mtIdx + 1) -ge $actElements.Count -or $actElements[$mtIdx + 1] -ne '$AlertTierThreshold') {
+    throw "Deploy-All.ps1 activator invocation must pass '--min-tier `$AlertTierThreshold', got: $($actElements -join ' ')"
+}
 Write-Output "Deploy-All.ps1 AlertCooldownMinutes parameter tests passed."
 Write-Output "Deploy-All.ps1 AST, phase switches, and device-count argument tests passed."
 
