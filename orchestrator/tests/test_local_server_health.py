@@ -1270,6 +1270,139 @@ class LocalServerHealthTests(unittest.TestCase):
         ):
             asyncio.run(scenario())
 
+    # ── History mutation must never hide a live run from the estate guard ──
+
+    def _history_store(self, *records: dict) -> dict:
+        """Back the history routes with an in-memory deployments table holding copies of ``records``."""
+        store = {record["instanceId"]: dict(record) for record in records}
+
+        def clear() -> int:
+            count = len(store)
+            store.clear()
+            return count
+
+        for name, fake in (("db_list_deployments", lambda: list(store.values())),
+                           ("db_delete_deployment", lambda instance_id: store.pop(instance_id, None) is not None),
+                           ("db_clear_all", clear), ("get_deployment", store.get)):
+            patcher = patch.object(self.local_server, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return store
+
+    def test_history_delete_refuses_a_record_whose_worker_still_runs_whatever_its_status(self) -> None:
+        from fastapi import HTTPException
+
+        started = self._record_started_tasks()
+        server = self.local_server
+        addon = self._active_record("P1-addon", workspace="ws-a", group="rg-a", status="Completed")
+        teardown = self._active_record("teardownFull-b", workspace="ws-b", group="rg-b", status="Failed", runType="teardown")
+        cancelled = self._active_record("teardownFull-c", workspace="ws-c", group="rg-c", status="Terminated", runType="teardown")
+        running = self._active_record("P1-running", workspace="ws-d", group="rg-d")
+        store = self._history_store(addon, teardown, cancelled, running)
+
+        async def refused_delete(instance_id: str) -> None:
+            with self.assertRaises(HTTPException) as raised:
+                await server.delete_deployment_endpoint(instance_id)
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertIn(instance_id, server.deployments)
+            self.assertIn(instance_id, store)
+
+        async def refused_start(workspace: str, group: str) -> None:
+            with self.assertRaises(HTTPException) as raised:
+                await server.start_teardown(self._teardown(workspace, group))
+            self._assert_estate_conflict(raised.exception)
+
+        async def scenario():
+            gate = asyncio.Event()
+            addon_worker, teardown_worker, cancelled_worker = (asyncio.create_task(gate.wait()) for _ in range(3))
+            server._track_addon_task("P1-addon", addon_worker)
+            server._teardown_tasks["teardownFull-b"] = teardown_worker
+            server._teardown_tasks["teardownFull-c"] = cancelled_worker
+            await asyncio.sleep(0)
+
+            for instance_id, workspace, group in (("P1-addon", "WS-A", ""), ("teardownFull-b", "", "RG-B"),
+                                                  ("teardownFull-c", "ws-c", ""), ("P1-running", "", "rg-d")):
+                with self.subTest(instance_id=instance_id):
+                    await refused_delete(instance_id)
+                    await refused_start(workspace, group)
+            self.assertEqual(started, [])
+
+            gate.set()
+            await asyncio.gather(addon_worker, teardown_worker, cancelled_worker)
+            for instance_id in ("P1-addon", "teardownFull-b", "teardownFull-c"):
+                with self.subTest(released=instance_id):
+                    self.assertEqual(await server.delete_deployment_endpoint(instance_id), {"message": "Deleted"})
+                    self.assertNotIn(instance_id, server.deployments)
+                    self.assertNotIn(instance_id, store)
+            await refused_delete("P1-running")
+            freed = await server.start_teardown(self._teardown("ws-a", "rg-b"))
+            self.assertEqual(started, [f"teardown:{freed['instanceId']}"])
+
+        asyncio.run(scenario())
+
+    def test_history_clear_retains_active_records_and_removes_inactive_ones(self) -> None:
+        from fastapi import HTTPException
+
+        started = self._record_started_tasks()
+        server = self.local_server
+        records = [
+            self._active_record("P1-addon", workspace="ws-a", group="rg-a", status="Completed"),
+            self._active_record("teardownFull-b", workspace="ws-b", group="rg-b", status="Terminated", runType="teardown"),
+            self._active_record("P1-running", workspace="ws-c", group="rg-c", status="Pending"),
+            self._active_record("P1-peer", workspace="ws-d", group="rg-d", importedFrom="peer-sandbox"),
+            self._active_record("P1-done", workspace="ws-e", group="rg-e", status="Completed"),
+            self._active_record("P1-failed", workspace="ws-f", group="rg-f", status="Failed"),
+            self._active_record("teardownFull-old", workspace="ws-g", group="rg-g", status="Failed", runType="teardown"),
+        ]
+        store = self._history_store(*records, {"instanceId": "P1-db-only", "runtimeStatus": "Completed",
+                                               "customStatus": {"workspaceName": "ws-h"}})
+        active = {"P1-addon", "teardownFull-b", "P1-running"}
+
+        async def refused_start(workspace: str, group: str) -> None:
+            with self.assertRaises(HTTPException) as raised:
+                await server.start_teardown(self._teardown(workspace, group))
+            self._assert_estate_conflict(raised.exception)
+
+        async def scenario():
+            gate = asyncio.Event()
+            addon_worker, teardown_worker = asyncio.create_task(gate.wait()), asyncio.create_task(gate.wait())
+            finished_addon, finished_teardown = asyncio.create_task(asyncio.sleep(0)), asyncio.create_task(asyncio.sleep(0))
+            await asyncio.gather(finished_addon, finished_teardown)
+            server._track_addon_task("P1-addon", addon_worker)
+            server._teardown_tasks["teardownFull-b"] = teardown_worker
+            server._track_addon_task("P1-done", finished_addon)
+            server._teardown_tasks["teardownFull-old"] = finished_teardown
+
+            self.assertEqual(await server.clear_all_deployments_endpoint(), {"message": "Cleared 5 deployments"})
+            self.assertEqual(set(server.deployments), active)
+            self.assertEqual(set(store), active)
+            await refused_start("ws-a", "")
+            await refused_start("", "RG-B")
+            await refused_start("WS-C", "")
+            self.assertEqual(started, [])
+
+            gate.set()
+            await asyncio.gather(addon_worker, teardown_worker)
+            self.assertEqual(await server.clear_all_deployments_endpoint(), {"message": "Cleared 2 deployments"})
+            self.assertEqual(set(server.deployments), {"P1-running"})
+            self.assertEqual(set(store), {"P1-running"})
+            await refused_start("ws-c", "")
+            freed = await server.start_teardown(self._teardown("ws-a", "rg-b"))
+            self.assertEqual(started, [f"teardown:{freed['instanceId']}"])
+
+        asyncio.run(scenario())
+
+    def test_history_clear_without_active_work_clears_everything(self) -> None:
+        self._record_started_tasks()
+        self._active_record("P1-done", workspace="ws-a", group="rg-a", status="Completed")
+        self._active_record("teardownFull-old", workspace="ws-b", group="rg-b", status="Failed", runType="teardown")
+        store = self._history_store(*self.local_server.deployments.values(),
+                                    {"instanceId": "P1-db-only", "runtimeStatus": "Terminated", "customStatus": {}})
+
+        self.assertEqual(asyncio.run(self.local_server.clear_all_deployments_endpoint()), {"message": "Cleared 3 deployments"})
+        self.assertEqual(self.local_server.deployments, {})
+        self.assertEqual(store, {})
+
 
 if __name__ == "__main__":
     unittest.main()
