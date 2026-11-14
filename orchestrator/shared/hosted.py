@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -9,6 +10,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 import zlib
@@ -90,11 +92,25 @@ def _saved_target() -> dict | None:
 _SEAL_FILENAME = ".encrypted-azure-auth.bin"
 # Seal writers, restorers and cross-sandbox sweepers serialize on an O_EXCL lock file beside the seal.
 # Azure Files is mounted with ``nobrl``, so fcntl/flock locks are not shared between sandboxes; exclusive
-# create is atomic on SMB and on local filesystems. Critical sections are a few KB of I/O, so a lock older
-# than the stale limit belongs to a crashed holder and is broken.
+# create is atomic on SMB and on local filesystems. The lock file holds its owner's random token.
+# Critical sections are a few KB of I/O, so a lock older than the stale limit belongs to a crashed holder.
+# A lock instance is only ever unlinked by the single winner of an exclusive-create election file named
+# after that instance (``<lock>.break.<instance>``), which the winner re-checks before unlinking. Breaking a
+# stale lock and releasing one's own lock both go through that election, so no check-then-delete can remove
+# a successor's lock. An election file abandoned by a crashed winner is itself broken the same way.
 _SEAL_LOCK_STALE_SECONDS = 60.0
 _SEAL_LOCK_TIMEOUT_SECONDS = 10.0
 _SWEEP_LOCK_TIMEOUT_SECONDS = 2.0
+_SEAL_LOCK_RELEASE_SECONDS = 2.0
+_SEAL_LOCK_POLL_SECONDS = 0.05
+_LOCK_TOKEN = re.compile(rb"[0-9a-f]{32}")
+# Sign-out vs. this sandbox's own sealers (auth-status worker threads, device sign-in). Each sign-out bumps
+# the generation and unlinks the seal, holding the guard when it can get it within the lock timeout. A sealer
+# reads the CLI files under the seal lock, writes only while holding the guard and only if no sign-out
+# happened since before it read them, and removes its own write if a sign-out ran while it was writing.
+_seal_write_guard = threading.Lock()
+_seal_generation_lock = threading.Lock()
+_seal_clear_generation = 0
 
 
 def _seal_path(data_dir: Path | None = None) -> Path | None:
@@ -102,45 +118,111 @@ def _seal_path(data_dir: Path | None = None) -> Path | None:
     return (root / _SEAL_FILENAME) if root else None
 
 
-@contextlib.contextmanager
-def _seal_lock(seal_file: Path, timeout: float = _SEAL_LOCK_TIMEOUT_SECONDS):
-    """Hold the per-directory seal lock. Raises TimeoutError (an OSError) when it cannot be acquired.
+def _lock_instance(path: Path) -> tuple[str, float] | None:
+    """Return ``(instance id, age in seconds)`` of the lock-style file at ``path``, or None when it is absent.
 
-    Not re-entrant: callers take it once and do all seal-file reads, replaces and unlinks inside.
+    Content is read before metadata: a stale age then always belongs to the instance whose content was read,
+    because any later instance is younger. A file with no valid token (holder crashed before writing it) is
+    identified by its inode and mtime.
     """
-    lock = seal_file.with_name(seal_file.name + ".lock")
-    token = uuid.uuid4().hex.encode()
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except (FileExistsError, PermissionError):
-            # PermissionError covers SMB delete-pending locks; a truly unwritable directory times out.
-            try:
-                if time.time() - lock.stat().st_mtime > _SEAL_LOCK_STALE_SECONDS:
-                    _log.warning("Breaking stale Azure auth seal lock at %s", lock)
-                    lock.unlink(missing_ok=True)
-                    continue
-            except FileNotFoundError:
-                pass  # Released between attempts, or creation is denied outright; retry only until the deadline.
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Azure auth seal lock busy at {lock}")
-            time.sleep(0.05)
-            continue
+    try:
+        content = path.read_bytes()
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    if _LOCK_TOKEN.fullmatch(content):
+        instance = content.decode("ascii")
+    else:
+        instance = "x" + hashlib.sha256(content + f":{st.st_ino}:{st.st_mtime_ns}".encode()).hexdigest()[:31]
+    return instance, time.time() - st.st_mtime
+
+
+def _exclusive_create(path: Path, token: bytes) -> bool:
+    """Create ``path`` holding ``token``. Returns False when it exists or is still being deleted.
+
+    Linux cifs reports an SMB delete-pending name as ENOENT, so ENOENT with the directory present is "busy".
+    A missing directory raises FileNotFoundError. A failed token write removes the file before raising.
+    """
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except (FileExistsError, PermissionError):
+        return False  # PermissionError: SMB sharing/delete-pending denial; a truly unwritable directory times out.
+    except FileNotFoundError as exc:
+        if not path.parent.is_dir():
+            raise FileNotFoundError(errno.ENOENT, "Azure auth seal directory is missing", str(path.parent)) from exc
+        return False
+    try:
         try:
             os.write(fd, token)
         finally:
             os.close(fd)
-        break
+    except BaseException:
+        path.unlink(missing_ok=True)  # Never leave an ownerless lock that would wedge the directory.
+        raise
+    return True
+
+
+def _remove_lock_instance(path: Path, instance: str, token: bytes, deadline: float) -> bool:
+    """Unlink ``path`` only while it is still ``instance``. True once that instance is gone; False on timeout.
+
+    Only the winner of the exclusive-create election file for ``instance`` may unlink it. The instance's
+    owner (if alive) and every other remover lose that election, so the re-check below cannot go stale
+    before the unlink.
+    """
+    election = path.with_name(f"{path.name}.break.{instance}")
+    while not _exclusive_create(election, token):
+        try:
+            holder = _lock_instance(election)
+        except OSError:
+            holder = None
+        if holder is not None and holder[1] > _SEAL_LOCK_STALE_SECONDS:
+            _log.warning("Breaking abandoned Azure auth seal lock election at %s", election)
+            _remove_lock_instance(election, holder[0], token, deadline)
+        elif time.monotonic() < deadline:
+            time.sleep(_SEAL_LOCK_POLL_SECONDS)
+        if time.monotonic() >= deadline:
+            return False
+    try:
+        current = _lock_instance(path)
+        if current is not None and current[0] == instance:
+            path.unlink(missing_ok=True)
+        return True
+    finally:
+        election.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def _seal_lock(seal_file: Path, timeout: float | None = None):
+    """Hold the per-directory seal lock. Raises TimeoutError (an OSError) when it cannot be acquired.
+
+    Raises FileNotFoundError at once when the seal directory does not exist. Not re-entrant: callers take
+    it once and do all seal-file reads, replaces and unlinks inside. Blocking: never call on the event loop.
+    """
+    lock = seal_file.with_name(seal_file.name + ".lock")
+    token = uuid.uuid4().hex.encode("ascii")
+    deadline = time.monotonic() + (_SEAL_LOCK_TIMEOUT_SECONDS if timeout is None else timeout)
+    while not _exclusive_create(lock, token):
+        try:
+            current = _lock_instance(lock)
+        except OSError:
+            current = None  # Unreadable right now (SMB sharing violation): treat as busy.
+        if current is not None and current[1] > _SEAL_LOCK_STALE_SECONDS:
+            _log.warning("Breaking stale Azure auth seal lock at %s", lock)
+            _remove_lock_instance(lock, current[0], token, deadline)
+        elif time.monotonic() < deadline:
+            time.sleep(_SEAL_LOCK_POLL_SECONDS)
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Azure auth seal lock busy at {lock}")
     try:
         yield
     finally:
         try:
-            # Only release our own lock; a holder that outlived the stale limit must not drop a successor's.
-            if lock.read_bytes() == token:
-                lock.unlink(missing_ok=True)
+            # Only our own instance is removed: if we outlived the stale limit and were broken, a successor's
+            # lock carries a different token and stays.
+            if not _remove_lock_instance(lock, token.decode("ascii"), token, time.monotonic() + _SEAL_LOCK_RELEASE_SECONDS):
+                _log.warning("Azure auth seal lock at %s not released: its break election stayed busy", lock)
         except OSError as exc:
-            _log.warning("Failed to release Azure auth seal lock at %s: %s", lock, exc)
+            _log.warning("Failed to release Azure auth seal lock at %s: %s", lock, type(exc).__name__)
 
 
 def _valid_auth_payload(prof, msal) -> bool:
@@ -210,55 +292,92 @@ def _derive_seal_keys() -> list[bytes]:
     return [current]
 
 
+def _sealed_blob(cfg_dir: Path, key: bytes) -> bytes | None:
+    """Read, validate and encrypt the active CLI sign-in. None when it is absent or incomplete."""
+    prof_path = cfg_dir / "azureProfile.json"
+    msal_path = cfg_dir / "msal_token_cache.json"
+    try:
+        prof_raw, msal_raw = prof_path.read_bytes(), msal_path.read_bytes()
+    except FileNotFoundError:
+        return None  # Signed out (or never signed in) since the caller looked.
+    prof = json.loads(prof_raw.decode("utf-8-sig"))
+    msal = json.loads(msal_raw.decode("utf-8-sig"))
+    if not _valid_auth_payload(prof, msal):
+        _log.warning("Not sealing Azure CLI credentials from %s: profile or refresh-token cache is incomplete", cfg_dir)
+        return None
+    # Strip short-lived access/ID tokens so only refresh tokens and account metadata are sealed
+    msal_compact = {
+        "AccessToken": {},
+        "IdToken": {},
+        "RefreshToken": msal["RefreshToken"],
+        "Account": msal.get("Account", {}),
+        "AppMetadata": msal.get("AppMetadata", {}),
+    }
+    payload_obj: dict = {
+        "version": 2,
+        "sealedAt": datetime.now(timezone.utc).isoformat(),
+        "azureProfile": prof,
+        "msalTokenCache": msal_compact,
+    }
+    azps_path = cfg_dir / "azps-context.json"
+    if azps_path.is_file():
+        try:
+            azps = json.loads(azps_path.read_bytes().decode("utf-8-sig"))
+            if isinstance(azps, dict):
+                payload_obj["azpsContext"] = azps
+        except Exception as exc:
+            _log.warning("Sealing without Az PowerShell context from %s: %s", azps_path, type(exc).__name__)
+    plaintext = zlib.compress(json.dumps(payload_obj, sort_keys=True).encode("utf-8"))
+    nonce = os.urandom(12)
+    return b"HLS2" + nonce + AESGCM(key).encrypt(nonce, plaintext, b"hls-azure-auth-v2")
+
+
+def _seal_generation() -> int:
+    with _seal_generation_lock:
+        return _seal_clear_generation
+
+
 def seal_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None = None) -> bool:
     """Encrypt and persist the Azure CLI MSAL refresh token cache and profile to HLS_DATA_DIR.
 
     Incomplete CLI state (no usable refresh token, malformed profile) never replaces an existing seal.
+    The CLI files are read under the seal lock, and the seal is written only if no sign-out has cleared the
+    seal since this call started, so a sign-out can never be undone by credentials read before it.
+    Blocking: async callers must use ``asyncio.to_thread``.
     """
     keys = _derive_seal_keys()
     seal_file = _seal_path(data_dir)
     if not keys or not seal_file:
         return False
-    key = keys[0]
     cfg_dir = cli_dir or Path(os.environ.get("AZURE_CONFIG_DIR") or (Path.home() / ".azure"))
-    prof_path = cfg_dir / "azureProfile.json"
-    msal_path = cfg_dir / "msal_token_cache.json"
-    if not prof_path.is_file() or not msal_path.is_file():
-        return False
+    if not (cfg_dir / "azureProfile.json").is_file() or not (cfg_dir / "msal_token_cache.json").is_file():
+        return False  # Cheap pre-check only; the sealing decision is re-made under the lock.
+    generation = _seal_generation()
     try:
-        prof = json.loads(prof_path.read_bytes().decode("utf-8-sig"))
-        msal = json.loads(msal_path.read_bytes().decode("utf-8-sig"))
-        if not _valid_auth_payload(prof, msal):
-            _log.warning("Not sealing Azure CLI credentials from %s: profile or refresh-token cache is incomplete", cfg_dir)
-            return False
-        # Strip short-lived access/ID tokens so only refresh tokens and account metadata are sealed
-        msal_compact = {
-            "AccessToken": {},
-            "IdToken": {},
-            "RefreshToken": msal["RefreshToken"],
-            "Account": msal.get("Account", {}),
-            "AppMetadata": msal.get("AppMetadata", {}),
-        }
-        payload_obj: dict = {
-            "version": 2,
-            "sealedAt": datetime.now(timezone.utc).isoformat(),
-            "azureProfile": prof,
-            "msalTokenCache": msal_compact,
-        }
-        azps_path = cfg_dir / "azps-context.json"
-        if azps_path.is_file():
-            try:
-                azps = json.loads(azps_path.read_bytes().decode("utf-8-sig"))
-                if isinstance(azps, dict):
-                    payload_obj["azpsContext"] = azps
-            except Exception:
-                pass
-        plaintext = zlib.compress(json.dumps(payload_obj, sort_keys=True).encode("utf-8"))
-        nonce = os.urandom(12)
-        ciphertext = AESGCM(key).encrypt(nonce, plaintext, b"hls-azure-auth-v2")
         seal_file.parent.mkdir(parents=True, exist_ok=True)
         with _seal_lock(seal_file):
-            _replace_private({seal_file: b"HLS2" + nonce + ciphertext})
+            blob = _sealed_blob(cfg_dir, keys[0])
+            if blob is None:
+                return False
+            if not _seal_write_guard.acquire(timeout=_SEAL_LOCK_TIMEOUT_SECONDS):
+                raise TimeoutError("Azure auth seal write guard busy")
+            try:
+                if _seal_generation() != generation:
+                    _log.info("Not sealing Azure CLI credentials to %s: signed out after they were read", seal_file)
+                    return False
+                try:
+                    _replace_private({seal_file: blob})
+                finally:
+                    # A sign-out that could not wait for this write unlinked first; remove whatever the write left,
+                    # including a write that landed and then raised.
+                    signed_out = _seal_generation() != generation
+                    if signed_out:
+                        seal_file.unlink(missing_ok=True)
+                        _log.info("Removed Azure auth seal at %s: signed out while it was being written", seal_file)
+                if signed_out:
+                    return False
+            finally:
+                _seal_write_guard.release()
         return True
     except Exception as exc:
         _log.warning("Failed to seal Azure CLI credentials to %s: %s", seal_file, type(exc).__name__)
@@ -347,20 +466,40 @@ def restore_azure_auth_cache(cli_dir: Path | None = None, data_dir: Path | None 
         _log.warning("Azure auth seal at %s left in place; lock unavailable: %s", seal_file, exc)
         return False
 
+def _unlink_seal_for_sign_out(seal_file: Path) -> None:
+    """Invalidate in-flight sealers of this sandbox, then delete the seal, serialized with their writes."""
+    global _seal_clear_generation
+    guarded = _seal_write_guard.acquire(timeout=_SEAL_LOCK_TIMEOUT_SECONDS)
+    try:
+        with _seal_generation_lock:
+            _seal_clear_generation += 1
+        if not guarded:
+            # A writer stuck in I/O holds the guard; it re-checks the generation after writing and removes its seal.
+            _log.warning("Clearing Azure auth seal at %s while a seal write is still in progress", seal_file)
+        seal_file.unlink(missing_ok=True)
+    finally:
+        if guarded:
+            _seal_write_guard.release()
+
+
 def clear_azure_auth_seal(data_dir: Path | None = None) -> None:
+    """Sign-out: delete this sandbox's seal so no sealer can re-create it from earlier credentials.
+
+    Callers remove the active CLI files first. Blocking: async callers must use ``asyncio.to_thread``.
+    """
     seal_file = _seal_path(data_dir)
     if not seal_file:
         return
     try:
         with _seal_lock(seal_file):
-            seal_file.unlink(missing_ok=True)
+            _unlink_seal_for_sign_out(seal_file)
             return
     except FileNotFoundError:
-        pass  # data directory itself is gone: nothing to clear
+        pass  # data directory itself is gone: nothing on disk to clear, but in-flight sealers still must stop
     except OSError as exc:
         # Sign-out must still remove the user's own seal even when the lock is wedged.
-        _log.warning("Clearing Azure auth seal at %s without its lock: %s", seal_file, exc)
-    seal_file.unlink(missing_ok=True)
+        _log.warning("Clearing Azure auth seal at %s without its lock: %s", seal_file, type(exc).__name__)
+    _unlink_seal_for_sign_out(seal_file)
 
 def _sweep_seal_locked(seal_file: Path) -> str:
     """Classify and maybe delete one seal; caller holds its lock. Returns the stats key to count."""
@@ -487,7 +626,8 @@ async def _device_login(session: dict, req: DeviceLoginRequest, invalidate, on_t
         else:
             account = {"tenantId": tenant, "subscriptionId": subscription}
         session.update(status="succeeded", account=account)
-        seal_azure_auth_cache()
+        # The seal lock can wait up to its timeout: keep it off the event loop.
+        await asyncio.to_thread(seal_azure_auth_cache)
         if on_target_authenticated is not None:
             try:
                 # Blocking SQLite/share I/O: keep it off the event loop.
@@ -509,6 +649,19 @@ async def _device_login(session: dict, req: DeviceLoginRequest, invalidate, on_t
             await process.wait()
         session.pop("process", None)
         session["ready"].set()
+
+
+def _clear_local_azure_credentials() -> None:
+    """Remove the active Azure CLI / Az PowerShell caches, then the seal; that order lets a concurrent sealer
+    that reads after the seal is cleared find nothing to seal."""
+    # Az.Accounts token caches are local to HOME, never the mounted history.
+    shutil.rmtree(Path.home() / ".Azure", ignore_errors=False) if (Path.home() / ".Azure").exists() else None
+    cli_dir = Path(os.environ.get("AZURE_CONFIG_DIR") or Path.home() / ".azure")
+    for pattern in ("msal*", "azureProfile.json", "accessTokens.json", "azps-context.json"):
+        for cache in cli_dir.glob(pattern):
+            if cache.is_file():
+                cache.unlink()
+    clear_azure_auth_seal()
 
 
 def install_hosted_routes(app, active_runs, invalidate, on_target_authenticated=None):
@@ -610,14 +763,8 @@ def install_hosted_routes(app, active_runs, invalidate, on_target_authenticated=
                 await _run(*args)
             except Exception as exc:
                 errors.append(str(exc))
-        # Az.Accounts token caches are local to HOME, never the mounted history.
-        shutil.rmtree(Path.home() / ".Azure", ignore_errors=False) if (Path.home() / ".Azure").exists() else None
-        cli_dir = Path(os.environ.get("AZURE_CONFIG_DIR") or Path.home() / ".azure")
-        for pattern in ("msal*", "azureProfile.json", "accessTokens.json", "azps-context.json"):
-            for cache in cli_dir.glob(pattern):
-                if cache.is_file():
-                    cache.unlink()
-        clear_azure_auth_seal()
+        # File I/O and the seal lock wait (up to its timeout) must not block the event loop.
+        await asyncio.to_thread(_clear_local_azure_credentials)
         _sessions.clear()
         invalidate()
         if errors:
