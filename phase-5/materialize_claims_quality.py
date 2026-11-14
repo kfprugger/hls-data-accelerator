@@ -212,6 +212,100 @@ EXPECTED_TABLE_SCHEMAS = {
     "star_rating_simulation": [("measure_id", "string"), ("measure_name", "string"), ("gaps_to_close", "int64"), ("closeable_gaps", "int64"), ("current_rate", "double"), ("simulated_rate", "double"), ("current_star", "int64"), ("simulated_star", "int64"), ("measure_weight", "int64"), ("total_open_gaps", "int64"), ("load_timestamp", "dateTime")],
 }
 
+PATIENT_SOURCE_TABLES = [
+    "agg_quality_measures",
+    "care_gaps",
+    "agg_medication_adherence",
+    "agg_risk_scores",
+    "readmission_risk_scores",
+    "agg_high_cost_claimants",
+    "fact_claim",
+]
+
+
+def is_missing_table_error(exc: Exception) -> bool:
+    """Return True if exc indicates that a table or view does not exist."""
+    get_error_class = getattr(exc, "getErrorClass", None)
+    error_class = get_error_class() if callable(get_error_class) else None
+    return error_class in ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND")
+
+
+def materialize_dim_patient(
+    spark,
+    gold_lakehouse: str,
+    patient_source_tables: list[str] | None = None,
+) -> list[tuple[str]]:
+    """Build and write dim_patient from available gold patient source tables.
+
+    Skip missing tables and list them in the step output.
+    Fail the run if any other read or count error occurs.
+    Name the failing table in the error message.
+    """
+    if patient_source_tables is None:
+        patient_source_tables = PATIENT_SOURCE_TABLES
+
+    patient_sources = []
+    skipped_tables = []
+    for tbl in patient_source_tables:
+        table_ident = f"{gold_lakehouse}.{tbl}" if gold_lakehouse else tbl
+        try:
+            tbl_df = spark.read.format("delta").table(table_ident)
+            if "patient_id" in tbl_df.columns:
+                p_rows = (
+                    tbl_df.select("patient_id")
+                    .filter(F.col("patient_id").isNotNull() & (F.trim(F.col("patient_id")) != ""))
+                    .distinct()
+                    .collect()
+                )
+                patient_sources.append(p_rows)
+            elif "patient_ref" in tbl_df.columns:
+                p_rows = (
+                    tbl_df.select(
+                        F.regexp_extract(F.col("patient_ref"), r"Patient/(.*)", 1).alias("patient_id")
+                    )
+                    .filter(F.col("patient_id").isNotNull() & (F.trim(F.col("patient_id")) != ""))
+                    .distinct()
+                    .collect()
+                )
+                patient_sources.append(p_rows)
+        except Exception as e:
+            if is_missing_table_error(e):
+                skipped_tables.append(tbl)
+                print(f"  ℹ Skipping missing table for dim_patient: {tbl}")
+                continue
+            raise RuntimeError(f"Failed to read patient source table '{tbl}' for dim_patient: {e}") from e
+
+    skipped_summary = ", ".join(skipped_tables) if skipped_tables else "none"
+    print(f"  ℹ Skipped missing patient source tables: {skipped_summary}")
+
+    patient_rows = build_dim_patient_rows(*patient_sources)
+
+    if not patient_rows:
+        fact_has_rows = False
+        for tbl in patient_source_tables:
+            table_ident = f"{gold_lakehouse}.{tbl}" if gold_lakehouse else tbl
+            try:
+                if spark.read.format("delta").table(table_ident).count() > 0:
+                    fact_has_rows = True
+                    break
+            except Exception as e:
+                if is_missing_table_error(e):
+                    continue
+                raise RuntimeError(f"Failed to count rows in patient source table '{tbl}': {e}") from e
+
+        if fact_has_rows:
+            raise RuntimeError("dim_patient is empty despite non-empty patient-level fact tables")
+    dim_patient_schema = StructType([
+        StructField("patient_id", StringType(), False),
+    ])
+    dim_patient_df = spark.createDataFrame(patient_rows, dim_patient_schema)
+    dim_patient_df = dim_patient_df.withColumn("load_timestamp", F.current_timestamp())
+    target_table = f"{gold_lakehouse}.dim_patient" if gold_lakehouse else "dim_patient"
+    dim_patient_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true") \
+        .saveAsTable(target_table)
+    print(f"  ✓ dim_patient: {len(patient_rows)} unique patients")
+    return patient_rows
+
 
 def run_pipeline() -> None:
     import notebookutils
@@ -1850,62 +1944,7 @@ def run_pipeline() -> None:
 
     print("\n--- Step 12: dim_patient ---")
 
-    patient_source_tables = [
-        "agg_quality_measures",
-        "care_gaps",
-        "agg_medication_adherence",
-        "agg_risk_scores",
-        "readmission_risk_scores",
-        "agg_high_cost_claimants",
-        "fact_claim",
-    ]
-    patient_sources = []
-    for tbl in patient_source_tables:
-        try:
-            tbl_df = spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.{tbl}")
-            if "patient_id" in tbl_df.columns:
-                p_rows = (
-                    tbl_df.select("patient_id")
-                    .filter(F.col("patient_id").isNotNull() & (F.trim(F.col("patient_id")) != ""))
-                    .distinct()
-                    .collect()
-                )
-                patient_sources.append(p_rows)
-            elif "patient_ref" in tbl_df.columns:
-                p_rows = (
-                    tbl_df.select(
-                        F.regexp_extract(F.col("patient_ref"), r"Patient/(.*)", 1).alias("patient_id")
-                    )
-                    .filter(F.col("patient_id").isNotNull() & (F.trim(F.col("patient_id")) != ""))
-                    .distinct()
-                    .collect()
-                )
-                patient_sources.append(p_rows)
-        except Exception as e:
-            print(f"  ⚠ Could not read {tbl} for dim_patient: {e}")
-
-    patient_rows = build_dim_patient_rows(*patient_sources)
-
-    if not patient_rows:
-        fact_has_rows = False
-        for tbl in patient_source_tables:
-            try:
-                if spark.read.format("delta").table(f"{GOLD_LAKEHOUSE}.{tbl}").count() > 0:
-                    fact_has_rows = True
-                    break
-            except Exception:
-                pass
-        if fact_has_rows:
-            raise RuntimeError("dim_patient is empty despite non-empty patient-level fact tables")
-
-    dim_patient_schema = StructType([
-        StructField("patient_id", StringType(), False),
-    ])
-    dim_patient_df = spark.createDataFrame(patient_rows, dim_patient_schema)
-    dim_patient_df = dim_patient_df.withColumn("load_timestamp", F.current_timestamp())
-    dim_patient_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true") \
-        .saveAsTable(f"{GOLD_LAKEHOUSE}.dim_patient")
-    print(f"  ✓ dim_patient: {len(patient_rows)} unique patients")
+    patient_rows = materialize_dim_patient(spark, GOLD_LAKEHOUSE, PATIENT_SOURCE_TABLES)
 
     # ============================================================================
     # SUMMARY

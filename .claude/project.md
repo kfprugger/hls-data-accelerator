@@ -22,7 +22,7 @@ Run these from the worktree root unless the command changes directory itself.
 | Install | `cd rayfin-imaging && npm ci --registry=https://registry.npmjs.org/ --no-audit --no-fund && cd rayfin/functions && npm ci --registry=https://registry.npmjs.org/ --no-audit --no-fund` |
 | Lint | none (`rayfin-imaging` has no ESLint flat config; `npm run lint` fails before this change set) |
 | Build | `cd rayfin-imaging && ./node_modules/.bin/tsc -b && ./node_modules/.bin/vite build --mode localdata --outDir dist-local && cd rayfin/functions && ./node_modules/.bin/tsc --build` |
-| Tests | `cd rayfin-imaging && ./node_modules/.bin/vitest run && cd ../orchestrator && /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -m unittest discover -s tests -p 'test_*.py'` |
+| Tests | `cd rayfin-imaging && ./node_modules/.bin/vitest run && cd ../orchestrator && /Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/bin/python -m unittest discover -s tests -p 'test_*.py' && cd .. && pwsh -NoProfile -File ./test_deploy_logic.ps1` |
 | Start the app on a port | `cd rayfin-imaging && ./node_modules/.bin/vite --mode localdata --port <port> --strictPort` |
 | App is up when | `curl -s -o /dev/null -w '%{http_code}' http://localhost:<port>/` prints 200 |
 

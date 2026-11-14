@@ -1,3 +1,5 @@
+$ErrorActionPreference = 'Stop'
+
 $scriptPath = Join-Path $PSScriptRoot "phase-1/deploy-fhir.ps1"
 $tokens = $null
 $parseErrors = $null
@@ -274,3 +276,107 @@ if ($rangeArgs[0] -ne "1" -or $rangeArgs[1] -ne "1440") {
 }
 Write-Output "Deploy-All.ps1 AlertCooldownMinutes parameter tests passed."
 Write-Output "Deploy-All.ps1 AST, phase switches, and device-count argument tests passed."
+
+# ── FabricDicomCohortingToolkit Parity Validation ───────────────────────────
+$preflightPath = Join-Path $PSScriptRoot "Preflight-Check.ps1"
+$pcTokens = $null
+$pcErrors = $null
+$pcAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    $preflightPath,
+    [ref]$pcTokens,
+    [ref]$pcErrors
+)
+
+if ($pcErrors.Count -gt 0) {
+    throw "Preflight-Check.ps1 has parse errors: $($pcErrors.Message -join '; ')"
+}
+
+# 1. Condition parity for $requiresDicomToolkit
+$daToolkitCondAssign = $daAst.Find({
+    $n = $args[0]
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq "requiresDicomToolkit"
+}, $true)
+
+if (-not $daToolkitCondAssign) {
+    throw "Deploy-All.ps1 does not assign `$requiresDicomToolkit in AST"
+}
+
+$pcToolkitCondAssign = $pcAst.Find({
+    $n = $args[0]
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq "requiresDicomToolkit"
+}, $true)
+
+if (-not $pcToolkitCondAssign) {
+    throw "Preflight-Check.ps1 does not assign `$requiresDicomToolkit in AST"
+}
+
+$daToolkitCond = ($daToolkitCondAssign.Right.Extent.Text -replace '\s+', ' ').Trim().ToLowerInvariant()
+$pcToolkitCond = ($pcToolkitCondAssign.Right.Extent.Text -replace '\s+', ' ').Trim().ToLowerInvariant()
+
+if ($daToolkitCond -ne $pcToolkitCond) {
+    throw "Deploy-All.ps1 and Preflight-Check.ps1 have divergent `$requiresDicomToolkit conditions:`n  Deploy-All: $daToolkitCond`n  Preflight:  $pcToolkitCond"
+}
+
+# 2. Clone URL parity for $DicomToolkitRepoUrl
+$expectedRepoUrl = "https://github.com/kfprugger/FabricDicomCohortingToolkit.git"
+
+$daUrlAssign = $daAst.Find({
+    $n = $args[0]
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq "DicomToolkitRepoUrl"
+}, $true)
+
+if (-not $daUrlAssign) {
+    throw "Deploy-All.ps1 does not assign `$DicomToolkitRepoUrl in AST"
+}
+
+$pcUrlAssign = $pcAst.Find({
+    $n = $args[0]
+    $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $n.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+    $n.Left.VariablePath.UserPath -eq "DicomToolkitRepoUrl"
+}, $true)
+
+if (-not $pcUrlAssign) {
+    throw "Preflight-Check.ps1 does not assign `$DicomToolkitRepoUrl in AST"
+}
+
+$daUrl = $daUrlAssign.Right.Extent.Text.Trim("'`" ")
+$pcUrl = $pcUrlAssign.Right.Extent.Text.Trim("'`" ")
+
+if ($daUrl -ne $expectedRepoUrl) {
+    throw "Deploy-All.ps1 `$DicomToolkitRepoUrl is '$daUrl', expected '$expectedRepoUrl'"
+}
+if ($pcUrl -ne $expectedRepoUrl) {
+    throw "Preflight-Check.ps1 `$DicomToolkitRepoUrl is '$pcUrl', expected '$expectedRepoUrl'"
+}
+
+# 3. Default sibling path resolution in Resolve-DicomToolkitPath
+foreach ($scriptName in @("Deploy-All.ps1", "Preflight-Check.ps1")) {
+    $targetAst = if ($scriptName -eq "Deploy-All.ps1") { $daAst } else { $pcAst }
+    $func = $targetAst.Find({
+        $n = $args[0]
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -eq "Resolve-DicomToolkitPath"
+    }, $true)
+    if (-not $func) {
+        throw "$scriptName is missing function Resolve-DicomToolkitPath"
+    }
+    $joinPathCall = $func.Find({
+        $n = $args[0]
+        $n -is [System.Management.Automation.Language.CommandAst] -and
+        $n.GetCommandName() -eq "Join-Path" -and
+        $n.Extent.Text -like "*Split-Path -Parent `$ScriptDir*" -and
+        $n.Extent.Text -like "*FabricDicomCohortingToolkit*"
+    }, $true)
+    if (-not $joinPathCall) {
+        throw "$scriptName Resolve-DicomToolkitPath does not resolve sibling path ../FabricDicomCohortingToolkit"
+    }
+}
+
+Write-Output "FabricDicomCohortingToolkit parity tests passed."
