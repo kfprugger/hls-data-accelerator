@@ -335,5 +335,40 @@ class ClaimsQualityDataModelTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx:
                     mod.run_pipeline()
                 self.assertIn("dim_patient is empty despite non-empty patient-level fact tables", str(ctx.exception))
+
+    def test_run_pipeline_skips_missing_optional_gold_source_on_onelake_route(self):
+        """F-1: run_pipeline OneLake read route skips missing optional Gold table (PATH_NOT_FOUND)."""
+        saved_tables = {}
+        modules_patch, mock_resp = self._build_pipeline_mocks(saved_tables)
+
+        class PathNotFound(Exception):
+            def getErrorClass(self):
+                return "PATH_NOT_FOUND"
+
+        reader = modules_patch["pyspark.sql"].SparkSession.builder.getOrCreate.return_value.read.format.return_value
+        orig_load = reader.load.side_effect
+
+        def mock_load(path, *args, **kwargs):
+            if str(path).endswith("/agg_medication_adherence") and "healthcare1_reporting_gold.agg_medication_adherence" not in saved_tables:
+                raise PathNotFound(f"[PATH_NOT_FOUND] Path does not exist: {path}.")
+            return orig_load(path, *args, **kwargs)
+
+        reader.load.side_effect = mock_load
+
+        with patch.dict(sys.modules, modules_patch), patch("requests.get", return_value=mock_resp):
+            mod = _load_materialize_module()
+            mod.F = modules_patch["pyspark.sql.functions"]
+            mod.run_pipeline()
+
+        dim_patient_save = saved_tables.get("healthcare1_reporting_gold.dim_patient")
+        self.assertIsNotNone(dim_patient_save, "dim_patient was not saved in run_pipeline()")
+        self.assertEqual(dim_patient_save["mode"], "overwrite")
+        self.assertEqual(dim_patient_save["options"].get("overwriteSchema"), "true")
+        self.assertEqual(dim_patient_save["rows"], [("pt-01",), ("pt-02",)])
+        self.assertIn(
+            "healthcare1_reporting_gold.agg_medication_adherence",
+            saved_tables,
+            "optional placeholder for agg_medication_adherence was not created",
+        )
 if __name__ == "__main__":
     unittest.main()

@@ -227,7 +227,14 @@ def is_missing_table_error(exc: Exception) -> bool:
     """Return True if exc indicates that a table or view does not exist."""
     get_error_class = getattr(exc, "getErrorClass", None)
     error_class = get_error_class() if callable(get_error_class) else None
-    return error_class in ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND")
+    if error_class in ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND", "PATH_NOT_FOUND"):
+        return True
+    if error_class is None:
+        msg = str(exc)
+        for ec in ("TABLE_OR_VIEW_NOT_FOUND", "SCHEMA_NOT_FOUND", "PATH_NOT_FOUND"):
+            if f"[{ec}]" in msg:
+                return True
+    return False
 
 
 def materialize_dim_patient(
@@ -250,6 +257,14 @@ def materialize_dim_patient(
         table_ident = f"{gold_lakehouse}.{tbl}" if gold_lakehouse else tbl
         try:
             tbl_df = spark.read.format("delta").table(table_ident)
+        except Exception as e:
+            if is_missing_table_error(e):
+                skipped_tables.append(tbl)
+                print(f"  ℹ Skipping missing table for dim_patient: {tbl}")
+                continue
+            raise RuntimeError(f"Failed to read patient source table '{tbl}' for dim_patient: {e}") from e
+
+        try:
             if "patient_id" in tbl_df.columns:
                 p_rows = (
                     tbl_df.select("patient_id")
@@ -269,10 +284,6 @@ def materialize_dim_patient(
                 )
                 patient_sources.append(p_rows)
         except Exception as e:
-            if is_missing_table_error(e):
-                skipped_tables.append(tbl)
-                print(f"  ℹ Skipping missing table for dim_patient: {tbl}")
-                continue
             raise RuntimeError(f"Failed to read patient source table '{tbl}' for dim_patient: {e}") from e
 
     skipped_summary = ", ".join(skipped_tables) if skipped_tables else "none"
@@ -285,12 +296,17 @@ def materialize_dim_patient(
         for tbl in patient_source_tables:
             table_ident = f"{gold_lakehouse}.{tbl}" if gold_lakehouse else tbl
             try:
-                if spark.read.format("delta").table(table_ident).count() > 0:
-                    fact_has_rows = True
-                    break
+                tbl_df = spark.read.format("delta").table(table_ident)
             except Exception as e:
                 if is_missing_table_error(e):
                     continue
+                raise RuntimeError(f"Failed to count rows in patient source table '{tbl}': {e}") from e
+
+            try:
+                if tbl_df.count() > 0:
+                    fact_has_rows = True
+                    break
+            except Exception as e:
                 raise RuntimeError(f"Failed to count rows in patient source table '{tbl}': {e}") from e
 
         if fact_has_rows:

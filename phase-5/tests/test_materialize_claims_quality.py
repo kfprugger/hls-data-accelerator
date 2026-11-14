@@ -171,6 +171,86 @@ class MaterializeDimPatientTests(unittest.TestCase):
         self.assertIn("agg_quality_measures", str(ctx.exception))
         mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
 
+    def test_missing_table_path_not_found_is_skipped(self) -> None:
+        """Spark AnalysisException with PATH_NOT_FOUND (OneLake read route) is skipped."""
+        mock_spark = MagicMock()
+
+        class FakePathNotFoundException(Exception):
+            def getErrorClass(self):
+                return "PATH_NOT_FOUND"
+
+        mock_spark.read.format.return_value.table.side_effect = FakePathNotFoundException(
+            "[PATH_NOT_FOUND] Path does not exist: abfss://.../agg_medication_adherence"
+        )
+
+        mock_df = MagicMock()
+        mock_spark.createDataFrame.return_value = mock_df
+        mock_df.withColumn.return_value = mock_df
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rows = self.mod.materialize_dim_patient(
+                mock_spark,
+                "gold",
+                patient_source_tables=["agg_medication_adherence"],
+            )
+
+        output = stdout.getvalue()
+        self.assertIn("agg_medication_adherence", output)
+        self.assertIn("Skipping missing table", output)
+        self.assertIn("Skipped missing patient source tables: agg_medication_adherence", output)
+        self.assertEqual(rows, [])
+
+    def test_invalid_delta_folder_without_delta_log_fails(self) -> None:
+        """DELTA_TABLE_NOT_FOUND (existing directory lacking _delta_log) fails and is not skipped."""
+        mock_spark = MagicMock()
+
+        class FakeDeltaTableNotFoundException(Exception):
+            def getErrorClass(self):
+                return "DELTA_TABLE_NOT_FOUND"
+
+        mock_spark.read.format.return_value.table.side_effect = FakeDeltaTableNotFoundException(
+            "Delta table does not exist"
+        )
+        mock_df = MagicMock()
+        mock_spark.createDataFrame.return_value = mock_df
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.materialize_dim_patient(
+                mock_spark,
+                "gold",
+                patient_source_tables=["empty_folder"],
+            )
+
+        self.assertIn("empty_folder", str(ctx.exception))
+        self.assertIn("Failed to read patient source table", str(ctx.exception))
+        mock_df.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
+
+    def test_action_time_lost_data_file_fails(self) -> None:
+        """Action-time failure (e.g. deleted Parquet data file) fails and names the table."""
+        mock_spark = MagicMock()
+
+        mock_df = MagicMock()
+        mock_df.columns = ["patient_id"]
+        mock_df.select.return_value.filter.return_value.distinct.return_value.collect.side_effect = (
+            RuntimeError("java.io.FileNotFoundException: lost parquet file")
+        )
+        mock_spark.read.format.return_value.table.return_value = mock_df
+
+        mock_out = MagicMock()
+        mock_spark.createDataFrame.return_value = mock_out
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.materialize_dim_patient(
+                mock_spark,
+                "gold",
+                patient_source_tables=["lost_file_table"],
+            )
+
+        self.assertIn("lost_file_table", str(ctx.exception))
+        self.assertIn("Failed to read patient source table", str(ctx.exception))
+        mock_out.write.format.return_value.mode.return_value.option.return_value.saveAsTable.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
