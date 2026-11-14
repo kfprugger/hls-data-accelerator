@@ -425,7 +425,7 @@ Measurable verification criteria:
   - Resource group: `rg-hls-deployer` (westus2).
   - Gateway: `hls-gateway` with external HTTPS ingress and custom domain.
   - Sandboxes: `hls-sbx-{user.key}` (where `user.key` is first 12 hex chars of SHA256(`tid:oid`)), 2 vCPU / 4 GiB, max 5 concurrent.
-  - `-DeploymentProfile`: A profile name resolved under `hosted/profiles/` or a path to a `.psd1` file (relative, absolute, or `~`). Operators keep their own profile outside Git, for example `~/.config/hls-hosted/profiles/<name>.psd1`; `hosted/profiles/example.psd1` is the template.
+  - `-DeploymentProfile`: A profile name resolved under `hosted/profiles/` or a path to a `.psd1` file (relative, absolute, or `~`). Operator profiles live outside Git (`hosted/profiles/example.psd1` is the template; see `hosted/README.md`).
   - `-GitHubRepo`: GitHub repository (`<owner>/<repo>`), verified with `gh` admin access.
   - `-DnsZone`: Cloudflare DNS zone for automated custom domain DNS.
   - Parameterized names: `-Registry`, `-Vault`, `-Storage`, defaulting to deterministic names (`acrhls<hash>`, `kv-hls-<hash>`, `sthls<hash>`).

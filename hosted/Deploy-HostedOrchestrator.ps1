@@ -567,36 +567,31 @@ if ($exists) {
 }
 
 # Consumer Microsoft-account tenants are refused for AllowedTenants and AllowedDomains
-$consumerTenants = @(
-    '9188040d-6c67-4c5b-b112-36a304b66dad', # Personal Microsoft Accounts
-    'f8cdef31-a31e-4b4a-93e4-5f571e91255a'  # Consumers / MSA
-)
+$consumerTenants = Get-ConsumerTenantIds
+$cleanTenants = [System.Collections.Generic.List[string]]::new()
 if ($AllowedTenants) {
     foreach ($t in ($AllowedTenants -split ',')) {
-        $cleanTenant = $t.Trim().ToLowerInvariant()
+        $raw = $t.Trim()
+        if (-not $raw) { continue }
+        $parsedGuid = [guid]::Empty
+        if (-not [guid]::TryParse($raw, [ref]$parsedGuid)) {
+            throw "AllowedTenants entry '$t' is not a valid GUID."
+        }
+        $cleanTenant = $parsedGuid.ToString('D').ToLowerInvariant()
         if ($cleanTenant -in $consumerTenants) {
-            throw "Domain '$cleanTenant' resolved to consumer Microsoft-account tenant '$cleanTenant', which is refused."
+            throw "Tenant '$t' is a consumer Microsoft-account tenant, which is refused."
+        }
+        if (-not $cleanTenants.Contains($cleanTenant)) {
+            $cleanTenants.Add($cleanTenant)
         }
     }
 }
+$AllowedTenants = ($cleanTenants -join ',')
 
 # Validate and resolve AllowedDomains before any Azure writes (H-9)
 if ($AllowedDomains -and $AllowedDomains.Count -gt 0) {
     $AllowedTenants = Resolve-AllowedDomains -Domains $AllowedDomains -CurrentAllowedTenants $AllowedTenants
-} else {
-    # Even if no domains, clean and deduplicate AllowedTenants (H-8)
-    $cleanTenants = [System.Collections.Generic.List[string]]::new()
-    if ($AllowedTenants) {
-        foreach ($t in ($AllowedTenants -split ',')) {
-            $clean = $t.Trim().ToLowerInvariant()
-            if ($clean -and -not $cleanTenants.Contains($clean)) {
-                $cleanTenants.Add($clean)
-            }
-        }
-    }
-    $AllowedTenants = ($cleanTenants -join ',')
 }
-
 # Clean and strip empty entries from AllowedUsers (H-8)
 $cleanUsers = [System.Collections.Generic.List[string]]::new()
 if ($AllowedUsers) {

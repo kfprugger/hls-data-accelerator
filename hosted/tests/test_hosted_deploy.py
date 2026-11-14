@@ -79,38 +79,6 @@ def get_clean_env() -> dict[str, str]:
     return env
 
 
-def ensure_repo_git(repo_dir: Path):
-    git_dir = repo_dir / ".git"
-    if not git_dir.exists():
-        try:
-            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_dir, check=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True)
-            subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True)
-            subprocess.run(
-                ["git", "remote", "add", "origin", "https://github.com/kfprugger/hls-data-accelerator.git"],
-                cwd=repo_dir,
-                check=True,
-            )
-            subprocess.run(["git", "add", "-A"], cwd=repo_dir, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "archive commit"], cwd=repo_dir, check=True)
-        except Exception:
-            pass
-    else:
-        check_remote = subprocess.run(
-            ["git", "-C", str(repo_dir), "config", "--get", "remote.origin.url"],
-            capture_output=True,
-            text=True,
-        )
-        if check_remote.returncode != 0 or not check_remote.stdout.strip():
-            subprocess.run(
-                ["git", "-C", str(repo_dir), "remote", "add", "origin", "https://github.com/kfprugger/hls-data-accelerator.git"],
-                check=False,
-            )
-
-
-# Ensure git repo with origin remote exists at REPO_ROOT (for git archive / tmp runs)
-ensure_repo_git(REPO_ROOT)
-
 
 def run_pwsh(script: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Execute pwsh command with HostedDeployHelper module imported."""
@@ -218,6 +186,26 @@ $tenantId = '{tenant_id}'
 {gh_vars_ps}
 $global:ghSetVars = @{{}}
 $global:fedCredBody = $null
+
+# The deploy script reads the HLS checkout through git. Stub those calls so tests
+# never depend on, or change, the repository checkout. Other paths reach real git.
+$global:stubRepoRoot = [System.IO.Path]::GetFullPath('{Path(deploy_script_path).resolve().parents[1]}').TrimEnd('/', '\\')
+$global:realGit = (Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+function global:git {{
+    if ($args.Count -ge 2 -and $args[0] -eq '-C' -and
+        [System.IO.Path]::GetFullPath([string]$args[1]).TrimEnd('/', '\\') -eq $global:stubRepoRoot) {{
+        $rest = @($args | Select-Object -Skip 2)
+        $global:LASTEXITCODE = 0
+        if ($rest[0] -eq 'config' -and $rest -contains 'remote.origin.url') {{
+            return 'https://github.com/kfprugger/hls-data-accelerator.git'
+        }}
+        if ($rest[0] -eq 'rev-parse' -and $rest -contains '--short') {{ return 'abc1234' }}
+        if ($rest[0] -eq 'rev-parse') {{ return ('a' * 40) }}
+        throw "Unexpected git call against the HLS checkout in tests: git $($args -join ' ')"
+    }}
+    if (-not $global:realGit) {{ throw 'git is not installed.' }}
+    & $global:realGit.Source @args
+}}
 
 function global:az {{
     $global:LASTEXITCODE = 0
@@ -486,12 +474,12 @@ class TestDomainValidation:
         ("common", "reserved entra meta-tenant"),
         ("organizations", "reserved entra meta-tenant"),
         ("consumers", "reserved entra meta-tenant"),
-        ("contoso.com/path", "invalid characters"),
-        ("contoso.com?query", "invalid characters"),
-        ("contoso.com#frag", "invalid characters"),
-        ("user@contoso.com", "invalid characters"),
-        ("contoso.com:8080", "invalid characters"),
-        ("contoso .com", "invalid characters"),
+        ("example.com/path", "invalid characters"),
+        ("example.com?query", "invalid characters"),
+        ("example.com#frag", "invalid characters"),
+        ("user@example.com", "invalid characters"),
+        ("example.com:8080", "invalid characters"),
+        ("example .com", "invalid characters"),
         ("singlelabel", "at least two labels"),
         (".leadingdot.com", "label with invalid length"),
         ("trailingdot.com.", "label with invalid length"),
@@ -509,11 +497,11 @@ class TestDomainValidation:
         assert expected_phrase in combined
 
     @pytest.mark.parametrize("valid_domain", [
-        ("contoso.com"),
-        ("sub.domain.contoso.com"),
-        ("CONTOSO.COM"),
-        ("my-domain.org"),
-        ("123domain.io"),
+        ("example.com"),
+        ("sub.domain.example.com"),
+        ("EXAMPLE.COM"),
+        ("example.org"),
+        ("123domain.example"),
     ])
     def test_valid_domains_accepted(self, valid_domain: str):
         script = f'Test-AllowedDomain -Domain "{valid_domain}"'
@@ -554,9 +542,9 @@ Resolve-AllowedDomain -Domain 'live.com' -HttpFetcher $mockFetch
         script = """
 $mockFetch = {
     param($url, $domain)
-    return @{ issuer = 'https://evil.attacker.com/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0' }
+    return @{ issuer = 'https://evil.example.org/72f988bf-86f1-41af-91ab-2d7cd011db47/v2.0' }
 }
-Resolve-AllowedDomain -Domain 'attacker.com' -HttpFetcher $mockFetch
+Resolve-AllowedDomain -Domain 'example.org' -HttpFetcher $mockFetch
 """
         res = run_pwsh(script, check=False)
         assert res.returncode != 0
@@ -678,6 +666,49 @@ try {
         combined = " ".join(f"{res.stdout} {res.stderr}".split())
         assert "Unknown key 'InvalidUnknownKey'" in combined
 
+
+    def test_bare_name_ignores_cwd_file_and_directory_and_loads_from_profiles_dir(self, tmp_path: Path):
+        profiles_dir = tmp_path / "profiles"
+        profiles_dir.mkdir()
+        (profiles_dir / "op.psd1").write_text("@{ ResourceGroup = 'rg-from-profiles' }", encoding="utf-8")
+        (profiles_dir / "prod.psd1").write_text("@{ ResourceGroup = 'rg-prod-from-profiles' }", encoding="utf-8")
+
+        cwd_dir = tmp_path / "cwd"
+        cwd_dir.mkdir()
+        (cwd_dir / "op.psd1").write_text("@{ ResourceGroup = 'rg-from-cwd-shadow' }", encoding="utf-8")
+        (cwd_dir / "prod").mkdir()
+        (cwd_dir / "rel").mkdir()
+        (cwd_dir / "rel" / "local.psd1").write_text("@{ ResourceGroup = 'rg-from-rel-path' }", encoding="utf-8")
+
+        home_dir = Path(get_hermetic_home())
+        (home_dir / "home-prof.psd1").write_text("@{ ResourceGroup = 'rg-from-tilde' }", encoding="utf-8")
+
+        script = f"""
+Push-Location -LiteralPath '{cwd_dir}'
+try {{
+    $p1 = Import-DeploymentProfile -Name 'op' -ProfilesDir '{profiles_dir}'
+    $p2 = Import-DeploymentProfile -Name 'op.psd1' -ProfilesDir '{profiles_dir}'
+    $p3 = Import-DeploymentProfile -Name 'prod' -ProfilesDir '{profiles_dir}'
+    $p4 = Import-DeploymentProfile -Name './rel/local.psd1' -ProfilesDir '{profiles_dir}'
+    $p5 = Import-DeploymentProfile -Name '~/home-prof.psd1' -ProfilesDir '{profiles_dir}'
+    @{{
+        p1 = $p1.ResourceGroup
+        p2 = $p2.ResourceGroup
+        p3 = $p3.ResourceGroup
+        p4 = $p4.ResourceGroup
+        p5 = $p5.ResourceGroup
+    }} | ConvertTo-Json -Compress
+}} finally {{
+    Pop-Location
+}}
+"""
+        res = run_pwsh(script, check=True)
+        out = json.loads(res.stdout.strip())
+        assert out["p1"] == "rg-from-profiles"
+        assert out["p2"] == "rg-from-profiles"
+        assert out["p3"] == "rg-prod-from-profiles"
+        assert out["p4"] == "rg-from-rel-path"
+        assert out["p5"] == "rg-from-tilde"
     def test_profile_precedence_parameter_beats_profile_beats_default(self):
         res, params = run_deploy_script(
             [
@@ -701,7 +732,7 @@ try {
                             "image": "acrhlsdeployer.azurecr.io/hls-gateway:live",
                             "env": [
                                 {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
-                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:live-user-only@contoso.com"},
+                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:live-user-only@example.com"},
                                 {"name": "HLS_ALLOWED_TENANTS", "value": "33333333-4444-5555-6666-777777777777"},
                             ],
                         }
@@ -719,7 +750,7 @@ try {
         )
         assert res.returncode == 0
         assert params is not None
-        assert params["allowedUsers"]["value"] == "11111111-2222-3333-4444-555555555555:live-user-only@contoso.com"
+        assert params["allowedUsers"]["value"] == "11111111-2222-3333-4444-555555555555:live-user-only@example.com"
         assert params["allowedTenants"]["value"] == "33333333-4444-5555-6666-777777777777"
 
     def test_redeploy_live_empty_string_env_var_beats_profile(self):
@@ -829,19 +860,52 @@ class TestFreshDeployAllowlistRefusal:
 
     @pytest.mark.parametrize("consumer_guid", [
         "9188040d-6c67-4c5b-b112-36a304b66dad",
+        "9188040D-6C67-4C5B-B112-36A304B66DAD",
+        "{9188040d-6c67-4c5b-b112-36a304b66dad}",
+        "9188040d6c674c5bb11236a304b66dad",
         "f8cdef31-a31e-4b4a-93e4-5f571e91255a",
+        "F8CDEF31-A31E-4B4A-93E4-5F571E91255A",
+        "{f8cdef31-a31e-4b4a-93e4-5f571e91255a}",
+        "f8cdef31a31e4b4a93e45f571e91255a",
     ])
     def test_allowed_tenants_refuses_consumer_tenant_guids(self, consumer_guid: str):
-        res, _ = run_deploy_script(
+        res, params = run_deploy_script(
             [
                 "-AllowedTenants", consumer_guid,
                 "-SkipImages",
                 "-ClientId", "11111111-2222-3333-4444-555555555555",
             ]
         )
+        assert res.returncode != 0
+        assert params is None
         combined = " ".join(f"{res.stdout} {res.stderr}".split()).lower()
         assert "consumer" in combined and "microsoft-account tenant" in combined
+        assert "domain '" not in combined
 
+    def test_allowed_tenants_refuses_non_guid_entry(self):
+        res, params = run_deploy_script(
+            [
+                "-AllowedTenants", "not-a-valid-guid",
+                "-SkipImages",
+                "-ClientId", "11111111-2222-3333-4444-555555555555",
+            ]
+        )
+        assert res.returncode != 0
+        assert params is None
+        combined = " ".join(f"{res.stdout} {res.stderr}".split())
+        assert "not-a-valid-guid" in combined and "not a valid GUID" in combined
+
+    def test_allowed_tenants_normalizes_braced_and_nodash_guids(self):
+        res, params = run_deploy_script(
+            [
+                "-AllowedTenants", "{72F988BF-86F1-41AF-91AB-2D7CD011DB47},72f988bf86f141af91ab2d7cd011db47",
+                "-SkipImages",
+                "-ClientId", "11111111-2222-3333-4444-555555555555",
+            ]
+        )
+        assert res.returncode == 0
+        assert params is not None
+        assert params["allowedTenants"]["value"] == "72f988bf-86f1-41af-91ab-2d7cd011db47"
 class TestDeployScriptScenarios:
     def test_profile_reproduces_exact_live_allowlist_and_names(self):
         existing_app = {
@@ -856,8 +920,8 @@ class TestDeployScriptScenarios:
                                 {
                                     "name": "HLS_ALLOWED_USERS",
                                     "value": (
-                                        "11111111-2222-3333-4444-555555555555:user1@contoso.com,"
-                                        "22222222-3333-4444-5555-666666666666:user2@contoso.com"
+                                        "11111111-2222-3333-4444-555555555555:user1@example.com,"
+                                        "22222222-3333-4444-5555-666666666666:user2@example.com"
                                     ),
                                 },
                                 {"name": "HLS_ALLOWED_TENANTS", "value": "72f988bf-86f1-41af-91ab-2d7cd011db47"},
@@ -883,8 +947,8 @@ class TestDeployScriptScenarios:
         assert params is not None
         assert params["allowedTenants"]["value"] == "72f988bf-86f1-41af-91ab-2d7cd011db47"
         assert params["allowedUsers"]["value"] == (
-            "11111111-2222-3333-4444-555555555555:user1@contoso.com,"
-            "22222222-3333-4444-5555-666666666666:user2@contoso.com"
+            "11111111-2222-3333-4444-555555555555:user1@example.com,"
+            "22222222-3333-4444-5555-666666666666:user2@example.com"
         )
         assert params["registryName"]["value"] == "acrhlsdeployer"
         assert params["keyVaultName"]["value"] == "kv-hls-deployer"
@@ -928,7 +992,7 @@ class TestDeployScriptScenarios:
                 "-PublishWardflowBundle",
                 "-SkipImages",
                 "-ClientId", "11111111-2222-3333-4444-555555555555",
-                "-AllowedUsers", "11111111-2222-3333-4444-555555555555:admin@contoso.com",
+                "-AllowedUsers", "11111111-2222-3333-4444-555555555555:admin@example.com",
             ],
             gh_vars={"WARDFLOW_REF": "0123456789abcdef0123456789abcdef01234567"},
         )
@@ -945,7 +1009,7 @@ class TestDeployScriptScenarios:
                 "-GitHubRepo", "KfPrugger/HLS-Data-Accelerator",
                 "-SkipImages",
                 "-ClientId", "11111111-2222-3333-4444-555555555555",
-                "-AllowedUsers", "11111111-2222-3333-4444-555555555555:admin@contoso.com",
+                "-AllowedUsers", "11111111-2222-3333-4444-555555555555:admin@example.com",
             ]
         )
         assert res.returncode == 0
@@ -963,7 +1027,7 @@ class TestDeployScriptScenarios:
                             "image": "acrhlsdeployer.azurecr.io/hls-gateway:live-gw-tag-999",
                             "env": [
                                 {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
-                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:u1@contoso.com"},
+                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:u1@example.com"},
                                 {"name": "HLS_SANDBOX_IMAGE", "value": "acrhlsdeployer.azurecr.io/hls-orchestrator-sandbox:live-sbx-tag-888"},
                             ],
                         }
@@ -991,7 +1055,7 @@ class TestDeployScriptScenarios:
                             "image": "acrhlsdeployer.azurecr.io/hls-gateway:live",
                             "env": [
                                 {"name": "HLS_CLIENT_ID", "value": "11111111-2222-3333-4444-555555555555"},
-                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:u1@contoso.com"},
+                                {"name": "HLS_ALLOWED_USERS", "value": "11111111-2222-3333-4444-555555555555:u1@example.com"},
                                 {"name": "HLS_ALLOWED_TENANTS", "value": ""},
                             ],
                         }
@@ -1037,7 +1101,7 @@ class TestDeployScriptScenarios:
 
     def test_existing_resources_different_names_throw_error_before_write(self):
         res, _ = run_deploy_script(
-            ["-AllowedUsers", "11111111-2222-3333-4444-555555555555:test-u@contoso.com", "-SkipImages", "-ClientId", "11111111-2222-3333-4444-555555555555"],
+            ["-AllowedUsers", "11111111-2222-3333-4444-555555555555:test-u@example.com", "-SkipImages", "-ClientId", "11111111-2222-3333-4444-555555555555"],
             group_exists=True,
             existing_app=None,
             mock_acrs=[{"name": "differingacr"}],
