@@ -155,14 +155,19 @@ Measurable verification criteria:
   | 6 | Population Health & Quality | 23 CMS quality measure tables, Power BI Direct Lake report | `-Phase5` | `phase-5/materialize_claims_quality.py` |
   | 7 | Payer RTI & Ops | Claim Event Hub, claim emulator, ClaimsRTIStream, Eventhouse `claims_events`, agent backfills | `-Phase7` | `phase-7/deploy-payer-rti.ps1` |
 - **Inputs and Configuration**:
-  - Required: `-FabricWorkspaceName`, `-Location`, `-AdminSecurityGroup` (unless `-Teardown` or continuation).
+  - Required PowerShell parameters: `-FabricWorkspaceName`, `-Location`, `-ExpectedTenantId`, `-ExpectedSubscriptionId`. `-AdminSecurityGroup` defaults to `sg-msft-hds-dicom-project`.
   - Mode switches: `-ScaffoldingOnly`, `-Teardown`, `-RunEval`.
   - Continuation switches: `-Phase2`, `-Phase3`, `-Phase4`, `-Phase5`, `-Phase7`.
+  - Resource and capacity selection: `-ResourceGroupName` (default `rg-medtech-rti-fhir`), `-CapacitySubscriptionId`, `-CapacityResourceGroup`, `-CapacityName`, `-SourceResourceGroup`, `-SilverLakehouseId`, `-SilverLakehouseName`.
+  - Reuse and data replacement: `-ReuseFabricRti`, `-ReusePatients`, `-ReseedData`, `-UseCachedSynthea`, `-RebuildContainers`. `-ReusePatients` and `-ReseedData` are mutually exclusive. `-UseCachedSynthea` fixes `PatientCount` at 100. `-ReseedData` replaces the FHIR patient set.
   - Demonstration parameters: `-SeedTcgaCohort <bool>` (default `$false`), `-DeviceCount <int>`, `-PatientCount <int>`.
-  - Alert parameters: `-AlertEmail <string>`, `-AlertCooldownMinutes <int>` (default 10), `-AlertTierThreshold <string>` (`WARNING`, `URGENT`, `CRITICAL`; default `URGENT`), `-PayerOpsEmail <string>`.
+  - Alert and claim parameters: `-AlertEmail <string>`, `-AlertCooldownMinutes <int>` (1–1440; default 10), `-AlertTierThreshold <string>` (`WARNING`, `URGENT`, `CRITICAL`; default `URGENT`), `-PayerOpsEmail <string>` (falls back to `AlertEmail` when empty), `-ClaimEventRatePerMinute <int>` (default 60).
   - Row-count gates: `-RequireBronzeClinicalFhir`, `-RequireBronzeImagingDicom`.
-  - Identity & Subscription guards: `-ExpectedSubscriptionId`, `-ExpectedTenantId`.
-  - Granular skips: `-SkipBaseInfra`, `-SkipFhir`, `-SkipDicom`, `-SkipFabric`, `-SkipSynthea`, `-SkipImaging`, `-SkipOntology`, `-SkipActivator`, `-SkipQualityMeasures`, `-SkipPhase7`, `-SkipPayerRti`, `-SkipPayerActivator`, `-SkipOpsAgent`, `-SkipDeviceAssoc`, `-SkipRtiPhase2`, `-SkipHdsPipelines`, `-SkipHdsSource`, `-SkipDataAgents`.
+  - Imaging and ontology selection: `-DicomToolkitPath`, `-DicomViewerResourceGroup` (default `rg-hds-dicom-viewer`), `-ReplaceOntology` (delete and recreate the ontology).
+  - Export controls: `-SkipFhirExport`, `-SnapshotFhirExportForDatabricks` (preserve the export before HDS moves its source blobs).
+  - Service principal credentials: `-SpnClientId`, `-SpnClientSecret`, `-SpnTenantId`. Keep credential values outside tracked profiles.
+  - Logging and resource metadata: `-JsonLogs`, `-Tags`. The entry point always sets `SecurityControl=Ignore` in the resource tags.
+  - Granular skips: `-SkipBaseInfra`, `-SkipFhir`, `-SkipDicom`, `-SkipFabric`, `-SkipSynthea`, `-SkipImaging`, `-SkipOntology`, `-SkipActivator`, `-SkipQualityMeasures`, `-SkipPhase7`, `-SkipPayerRti`, `-SkipPayerActivator`, `-SkipOpsAgent`, `-SkipGraphAgent`, `-SkipDeviceAssoc`, `-SkipRtiPhase2`, `-SkipHdsPipelines`, `-SkipHdsSource`, `-SkipDataAgents`.
 - **Behavior Contract**:
   1. Validates prerequisites before it changes any resource. It uses its own function `Test-Prerequisites`: PowerShell 7, Az module, Azure CLI, Bicep, Azure sign-in, the setup-managed Python, Git, the admin security group, a Fabric API token, the imaging toolkit (`Ensure-DicomToolkitRepo`, when Phase 3 imaging is required), and Azure Health Data Services region availability. On failure it calls `exit 1`. `-Teardown` skips `Test-Prerequisites`. `Deploy-All.ps1` does not run `Preflight-Check.ps1`.
   2. Emits structured phase boundary events `@@PHASE|<id>|<label>|<stepCount>@@` consumed by UI and streaming logs.
@@ -293,11 +298,11 @@ Measurable verification criteria:
 - **Behavior Contract**:
   1. Deploys Patient 360, Clinical Triage, and Graph Data Agents with structured system instructions, schema bindings, and few-shot examples.
   2. Protocol Compliance: Data Agent evaluation queries agents via standard Fabric Model Context Protocol (MCP) JSON-RPC (`tools/list` and `tools/call`), avoiding deprecated OpenAI Assistants endpoints.
-  3. Dynamic Capacity Resolution: Derives capacity ARM ID via Azure Resource Graph and auto-resumes paused capacity before evaluation unless `--no-capacity-resume` is supplied. The capacity check is SKU-agnostic (supporting any paid F-SKU F2 or higher), resuming whichever capacity backs the workspace.
+  3. Dynamic Capacity Resolution: Derives the assigned capacity ARM ID via Azure Resource Graph and resumes an inactive capacity before evaluation unless `--no-capacity-resume` is supplied. The check reads capacity state; it does not validate the SKU or prove that the selected SKU supports every probed feature.
   4. Surface Probes: Probes DAX expressions against Direct Lake models, checks Eventstream node status and event freshness in `TelemetryRaw` and `claims_events`, and verifies device association counts.
   5. Runtime preparation is mutating: the harness can start stopped producer containers, resume paused Eventstreams with `startType: Now`, and pause stale streams before resuming them from Now. That resume skips queued history. `--no-capacity-resume` disables capacity resumption only; it does not disable producer or Eventstream changes. Run these checks only on an estate authorized for those changes.
 - **Verification Commands**: See [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests).
-- **Known Limits**: Agent polling can take up to 4 minutes per question during cold start on F2 capacities. The deployment harness is not a read-only health check; its Eventstream reset policy skips queued history.
+- **Known Limits**: Capacity readiness is a state check, not a SKU compatibility check. The deployment harness is not a read-only health check; its Eventstream reset policy skips queued history.
 - **Status**: Implemented. Verified by [Verification §4](#4-orchestrator-backend-add-on--quality-model-tests). Open: none.
 
 ---
@@ -336,6 +341,7 @@ Measurable verification criteria:
   - Claim emulator: Container instance `claim-emulator-grp` emitting `-ClaimEventRatePerMinute` claims/min (default 60; configurable via `CLAIM_EVENT_RATE_PER_MINUTE`).
   - Claim emulator environment (`phase-7/claim-emulator/claim_emulator.py`): `PATIENT_COUNT` (default 100), `FRAUD_VELOCITY_PROVIDER_ID` (default `TEST-PROVIDER`), `FRAUD_AMOUNT_MULTIPLIER` (default 6). Values below 1 for `PATIENT_COUNT` and `FRAUD_AMOUNT_MULTIPLIER` become 1.
   - Eventstream: `ClaimsRTIStream` routing to Eventhouse table `claims_events`.
+  - Definition-only controls: `-SkipClaimEmulator`, `-SkipSnapshotMaterialization`. With payer RTI enabled, `-SkipClaimEmulator` stops an existing `claim-emulator-grp` instead of deploying a producer. `-SkipSnapshotMaterialization` defers Gold Lakehouse bindings and snapshot materialization while preserving schemas, functions and grounding definitions.
 - **Behavior Contract**:
   1. Provisions dedicated Azure Event Hub `claim-stream` and claim emulator ACI.
   2. Deploys Fabric Eventstream `ClaimsRTIStream` isolated from device telemetry stream (each topology owns its own `DefaultStream`).
@@ -518,6 +524,7 @@ Measurable verification criteria:
   - Add-on toggles: `deploy_databricks`, `deploy_rayfin_apps`, `deploy_cardiology`.
   - Serialized execution order: `cardiology` -> `rayfin` -> `databricks` (`ADDON_FLAGS`).
   - Environment variable: `WARDFLOW_ROOT`.
+  - Add-on subfeatures: `seed_tcga_cohort`, `enable_alert_stopwatch`, `verify_databricks_interop` default to enabled; `enable_researcher_persona` requires explicit opt-in. The enabled-by-default flags accept an absent value, `None`, `True`, or trimmed case-insensitive strings `true`, `1`, `yes`; other values disable them. The researcher flag accepts only `True` or those strings. `researcher_persona_nurse_upn` optionally selects the nurse identity; otherwise the runner uses the deployer UPN.
 - **Behavior Contract**:
   1. Post-completion independence: Add-ons execute only after core Phases 1–7 complete; add-on failures do not invalidate the core deployment.
   2. **WARDFLOW_ROOT Resolver**: `resolve_wardflow_root` in `orchestrator/activities/addons.py` searches in order:
@@ -530,8 +537,11 @@ Measurable verification criteria:
   4. Rayfin imaging cache: only hosted runs (`HLS_HOSTED=1`) use the shared cache on `/data-share`; a cache miss builds the missing artifacts and attempts to populate it. Non-hosted runs do not access the shared cache. Both modes can reuse manifests and artifacts in their persistent per-instance working copy.
   5. Rayfin publishable keys: Client-side keys (`publishable_key` in `rayfin.yml`) are stripped for fresh deployments.
   6. **Rayfin Imaging Lint**: `rayfin-imaging` uses an ESLint 9 flat configuration (`rayfin-imaging/eslint.config.js`) with `@eslint/js` and `typescript-eslint`.
+  7. With `seed_tcga_cohort` enabled and either the Patient 360 seed script or `resource_group_name` present, Rayfin imaging seeds synthetic TCGA FHIR patients and baseline telemetry, exports them to `fhir-export`, runs the HDS clinical ingestion pipeline and reporting notebook, checks Silver TCGA patients, and refreshes Gold SQL metadata. Each Fabric ingestion job has a 3600 s timeout. Researcher opt-in creates the persona and seeds the de-identified clinical silo.
+  8. With `enable_alert_stopwatch` enabled and a non-empty `alert_email`, Rayfin imaging deploys the clinical Activator and runs the live SpO2 stopwatch. A missing email skips these steps. Lookup or subprocess failures fail the add-on; warnings do not hide those failures.
+  9. With `verify_databricks_interop` enabled, Databricks relists workspace items after deployment validation and runs `azure-databricks/implementation/scripts/09-onelake-interop-proof.py --live`. Missing `clinical_lakehouse`, `imaging_lakehouse` or `patient360` marks this step skipped with a warning and instructions to deploy Rayfin and rerun Databricks.
 - **Verification Commands**: See [Verification §4, §5, §6](#4-orchestrator-backend-add-on--quality-model-tests).
-- **Known Limits**: Total runtime is cumulative (15–25 minutes); cardiology requires private WardFlow source repository.
+- **Known Limits**: Add-ons run serially, so their runtimes accumulate. Cardiology requires the private WardFlow source repository.
 - **Status**: Implemented. Verified by [Verification §4, §5, §6](#4-orchestrator-backend-add-on--quality-model-tests). Open: none.
 
 ---

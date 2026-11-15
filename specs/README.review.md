@@ -117,6 +117,15 @@ Decisions pending: 3
 
 The round-9 alert review confirmed that the production history query matches the deployed high-risk tier escalation, that poll errors remain visible, and that the add-on uses one cooldown constant. It found no production defect or P0/P1 issue. Its two test-only suggestions are rejected: forwarding-argument assertions and source-text parity assertions do not test consumer behavior. The retained behavioral tests cover escalated readings, unknown escalation, failed history queries and observed delivery. The optional Silver-table failure remains fail-closed as documented; it is not replaced with an inferred non-escalating path.
 
+## Final bounded source comparison (2026-11-14)
+
+| # | Finding | Action | Source |
+|---|---|---|---|
+| B1 | Deployment inputs omitted mandatory tenant/subscription guards, reuse and replacement controls, and several accepted switches | FIX: Component 1 lists the accepted parameter groups, the mutually exclusive reuse/reseed modes, and the canonical cached fixture size | `Deploy-All.ps1:41-150` |
+| B2 | Capacity state readiness was presented as proof of F-SKU compatibility | FIX: Component 6 states that the check reads and resumes capacity state; it does not validate feature availability for a SKU | `eval/deployment_eval_harness.py:126-170` |
+| B3 | Payer definition-only behavior was omitted | FIX: Component 8 documents stopping an existing emulator and deferring Gold bindings and snapshot materialization | `phase-7/deploy-payer-rti.ps1:11-14,834-842,861-866,1043-1049` |
+| B4 | Default-on add-on subfeatures and their data writes were not documented | FIX: Component 13 describes TCGA seed/export/HDS/Gold work, researcher opt-in, live alert stopwatch, and Databricks OneLake interop with its missing-Lakehouse skip | `orchestrator/activities/addons.py:897-928,1396-1511` |
+
 ## Escalations
 1. AlertEngine: Keep both platform-specific alert definitions: Fabric Activator for the core path, and the Databricks SQL alert inside the opt-in Databricks add-on, with its SQL schedule left paused until an operator activates it for a registered workspace user? · Recommended: yes; setting `ALERT_EMAIL` alone does not activate it. · Why: each platform needs its own engine, and activation must be deliberate. Source reconciliation: `sql.yml:32` always pauses the SQL alert; `05-deploy-bundle.sh` supplies the recipient and does not unpause the alert; `06-run-and-gate.sh:68` unpauses only the streaming job. The round-3 ledger above retains the original reviewer text.
 2. DataShare: Accept the shared `/data-share` mount for the reference deployment (every sandbox can read the share; isolation is application code plus sealed credentials) while access stays limited to Microsoft accounts? · Recommended: yes, and revisit before admitting other tenants · Why: it carries three owner-requested features; per-sandbox shares would drop ETA pooling and peer-history import.
