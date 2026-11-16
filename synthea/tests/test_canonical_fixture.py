@@ -78,6 +78,37 @@ class CanonicalFixtureTests(unittest.TestCase):
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("checksum mismatch", rejected.stderr)
 
+    def test_explanation_of_benefit_insurance_matches_fhir_r4(self) -> None:
+        generated = self.root / "generated"
+        self.run_cli("generate_cached_bundles.py", "--output-root", generated)
+        bundle_paths = sorted((generated / "prepackaged").glob("*.json"))
+        resources = [
+            entry["resource"]
+            for path in bundle_paths
+            for entry in json.loads(path.read_text())["entry"]
+        ]
+        claims = [resource for resource in resources if resource["resourceType"] == "Claim"]
+        eobs = [resource for resource in resources if resource["resourceType"] == "ExplanationOfBenefit"]
+        self.assertTrue(claims and eobs)
+        self.assertTrue(all(entry["sequence"] == 1 for claim in claims for entry in claim["insurance"]))
+        self.assertTrue(all(eob["insurance"] and "sequence" not in entry for eob in eobs for entry in eob["insurance"]))
+
+        # A fixture whose checksums match but whose EOB carries Claim-only insurance.sequence must fail closed.
+        manifest_path = generated / "canonical-fixture-manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        for path in bundle_paths:
+            bundle = json.loads(path.read_text())
+            eob = next((entry["resource"] for entry in bundle["entry"] if entry["resource"]["resourceType"] == "ExplanationOfBenefit"), None)
+            if eob is not None:
+                eob["insurance"][0]["sequence"] = 1
+                path.write_text(json.dumps(bundle))
+                manifest["files"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+                break
+        manifest_path.write_text(json.dumps(manifest))
+        rejected = self.run_cli("validate_canonical_fixture.py", "--root", generated, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("insurance has sequence", rejected.stdout + rejected.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

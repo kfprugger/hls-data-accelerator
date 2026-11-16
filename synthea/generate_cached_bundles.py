@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-FIXTURE_VERSION = "1.0.0"
+FIXTURE_VERSION = "1.0.1"
 AS_OF_DATE = datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)
 FIXTURE_NAMESPACE = uuid.UUID("7f3f0f14-c8f2-4a57-8d44-a1306fa8cb8e")
 PATIENT_COUNT = 100
@@ -246,10 +246,11 @@ def claim_resources(idx: int, sequence: int, patient_id: str, encounter_id: str,
         "provider": {"reference": f"Practitioner?identifier=http://hl7.org/fhir/sid/us-npi|99998{idx + 10000}"},
         "facility": {"reference": f"Location?identifier=https://brakekat.example/location|{ATLANTA_HOSPITALS[idx % len(ATLANTA_HOSPITALS)]}"},
         "billablePeriod": {"start": iso(service_date), "end": iso(service_date + timedelta(days=1))},
-        "insurance": [{"sequence": 1, "focal": True, "coverage": {"reference": f"urn:uuid:{coverage_id}", "display": payer_name}}],
     }
-    claim = {"resourceType": "Claim", "id": claim_id, "use": "claim", "created": iso(service_date), "priority": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/processpriority", "code": "normal"}]}, "total": {"value": amount, "currency": "USD"}, **common}
-    eob = {"resourceType": "ExplanationOfBenefit", "id": eob_id, "use": "claim", "outcome": "complete", "created": iso(service_date), "insurer": {"reference": f"Organization/{payer_id}", "display": payer_name}, "claim": {"reference": f"urn:uuid:{claim_id}"}, "payment": {"amount": {"value": round(amount * 0.82, 2), "currency": "USD"}}, "total": [{"category": {"coding": [{"code": "submitted"}]}, "amount": {"value": amount, "currency": "USD"}}], **common}
+    coverage = {"reference": f"urn:uuid:{coverage_id}", "display": payer_name}
+    # FHIR R4 Claim.insurance requires sequence; ExplanationOfBenefit.insurance has no sequence element.
+    claim = {"resourceType": "Claim", "id": claim_id, "use": "claim", "created": iso(service_date), "priority": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/processpriority", "code": "normal"}]}, "total": {"value": amount, "currency": "USD"}, "insurance": [{"sequence": 1, "focal": True, "coverage": coverage}], **common}
+    eob = {"resourceType": "ExplanationOfBenefit", "id": eob_id, "use": "claim", "outcome": "complete", "created": iso(service_date), "insurer": {"reference": f"Organization/{payer_id}", "display": payer_name}, "claim": {"reference": f"urn:uuid:{claim_id}"}, "payment": {"amount": {"value": round(amount * 0.82, 2), "currency": "USD"}}, "total": [{"category": {"coding": [{"code": "submitted"}]}, "amount": {"value": amount, "currency": "USD"}}], "insurance": [{"focal": True, "coverage": coverage}], **common}
     return claim, eob
 
 
