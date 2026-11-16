@@ -1472,6 +1472,8 @@ async def start_addons(instance_id: str, body: dict):
             other_cs.get("workspaceName") == cs.get("workspaceName") or other_cs.get("resourceGroupName") == cs.get("resourceGroupName")
         ):
             raise HTTPException(409, "Another deployment or teardown is active for this estate")
+    if _estate_reserved(_estate_names(cs)):
+        raise HTTPException(409, "A continuation for this estate is already starting")
     config.update({key: value for key, value in body.items() if key in _ADDON_OPTIONS})
     config.update({flag: name in names for name, flag in ADDON_FLAGS.items()})
     # Base-run phase filters do not constrain add-later execution.
@@ -2068,8 +2070,28 @@ async def continue_phase7(instance_id: str, req: Phase7ContinuationRequest | Non
         prior_config["claim_event_rate_per_minute"] = req.claim_event_rate_per_minute
     return await start_deploy(DeployRequest(**prior_config))
 
+class ContinueFailedRequest(BaseModel):
+    expected_tenant_id: str = ""
+    expected_subscription_id: str = ""
+
+# Estates (lower-cased workspace and resource group names) whose continuation is starting, keyed by the failed run.
+# start_deploy awaits preflight before it registers the new run, so the estate stays reserved until then.
+_continuing_failed: dict[str, set[str]] = {}
+
+
+def _estate_names(custom_status: dict) -> set[str]:
+    return {
+        str(custom_status.get(key) or "").strip().lower()
+        for key in ("workspaceName", "resourceGroupName")
+    } - {""}
+
+
+def _estate_reserved(estate: set[str]) -> bool:
+    return any(estate & reserved for reserved in _continuing_failed.values())
+
+
 @app.post("/api/deploy/{instance_id}/continue-failed")
-async def continue_failed_deployment(instance_id: str):
+async def continue_failed_deployment(instance_id: str, req: ContinueFailedRequest | None = None):
     dep = deployments.get(instance_id)
     if not dep:
         raise HTTPException(404, "Instance not found")
@@ -2079,6 +2101,23 @@ async def continue_failed_deployment(instance_id: str):
     prior_config = ((dep.get("customStatus") or {}).get("deployConfig") or {}).copy()
     if not prior_config:
         raise HTTPException(422, "No deployment configuration is stored for this run")
+    if req:
+        for field in ("expected_tenant_id", "expected_subscription_id"):
+            requested = getattr(req, field).strip().lower()
+            if requested and requested != str(prior_config.get(field) or "").strip().lower():
+                raise HTTPException(409, "The selected tenant and subscription do not match the deployment being continued")
+    if ((dep.get("customStatus") or {}).get("reconciledFrom")) == "state-tracking":
+        raise HTTPException(422, "This run was rebuilt from state files and has no complete deployment configuration to reuse")
+    cs = dep.get("customStatus") or {}
+    estate = _estate_names(cs)
+    for other_id, other in deployments.items():
+        if other_id == instance_id or other.get("runtimeStatus") not in {"Running", "Pending"}:
+            continue
+        other_cs = other.get("customStatus") or {}
+        if other_cs.get("continuedFrom") == instance_id or estate & _estate_names(other_cs):
+            raise HTTPException(409, "Another deployment or teardown is active for this estate")
+    if instance_id in _continuing_failed or _estate_reserved(estate):
+        raise HTTPException(409, "A continuation for this estate is already starting")
     phases = ((dep.get("output") or {}).get("phases") or [])
     if any(
         phase.get("status") == "succeeded"
@@ -2087,7 +2126,11 @@ async def continue_failed_deployment(instance_id: str):
     ):
         prior_config["skip_hds_source"] = True
     prior_config["continue_from_instance_id"] = instance_id
-    return await start_deploy(DeployRequest(**prior_config))
+    _continuing_failed[instance_id] = estate
+    try:
+        return await start_deploy(DeployRequest(**prior_config))
+    finally:
+        _continuing_failed.pop(instance_id, None)
 
 
 @app.get("/api/auth/context")

@@ -62,9 +62,12 @@ interface HistoryInputProps {
   suggestions?: string[];
   /** Label shown above the extra suggestions section. */
   suggestionsLabel?: string;
+  /** Render a multi-line text area (one value per line). */
+  multiline?: boolean;
+  rows?: number;
 }
 
-export function HistoryInput({ id, field, value, onChange, onCommit, placeholder, disabled, type, suggestions, suggestionsLabel, }: HistoryInputProps) {
+export function HistoryInput({ id, field, value, onChange, onCommit, placeholder, disabled, type, suggestions, suggestionsLabel, multiline, rows, }: HistoryInputProps) {
     const styles = useStyles();
     const [history, setHistory] = useState<string[]>([]);
     const [showSuggestions, setShowSuggestions] = useState(false);
@@ -112,7 +115,8 @@ export function HistoryInput({ id, field, value, onChange, onCommit, placeholder
     };
     const handleKeyDown = (e: React.KeyboardEvent) => {
         const totalItems = filtered.length + filteredSuggestions.length;
-        if (!showSuggestions || totalItems === 0)
+        // In a text area, arrows move the caret and Enter adds a line; suggestions stay mouse-only.
+        if (multiline || !showSuggestions || totalItems === 0)
             return;
         if (e.key === "ArrowDown") {
             e.preventDefault();
@@ -137,7 +141,7 @@ export function HistoryInput({ id, field, value, onChange, onCommit, placeholder
             onChange(d.value);
             setShowSuggestions(true);
             setActiveIndex(-1);
-        }} onFocus={() => setShowSuggestions(true)} onBlur={handleBlur} onKeyDown={handleKeyDown} placeholder={placeholder} type={type} disabled={disabled} fullWidth size="small"/>
+        }} onFocus={() => setShowSuggestions(true)} onBlur={handleBlur} onKeyDown={handleKeyDown} placeholder={placeholder} type={type} disabled={disabled} multiline={multiline} rows={rows} fullWidth size="small"/>
       {showSuggestions && hasDropdownItems && !disabled && (<div className={styles.suggestions}>
           {filtered.map((s, i) => (<div key={s} className={`${styles.suggestion} ${i === activeIndex ? styles.suggestionActive : ""}`} onMouseDown={() => handleSelect(s)}>
               <span className={styles.suggestionIcon}>&#x1F552;</span>

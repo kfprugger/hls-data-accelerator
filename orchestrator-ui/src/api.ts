@@ -315,11 +315,18 @@ export async function continueDatabricksAddon(instanceId: string): Promise<void>
   });
 }
 
+export interface DeploymentTarget {
+  expected_tenant_id: string;
+  expected_subscription_id: string;
+}
+
 export async function continueFailedDeployment(
-  instanceId: string
+  instanceId: string,
+  target?: DeploymentTarget
 ): Promise<{ instanceId: string; statusUrl: string }> {
   return requestJson(`${API_BASE}/deploy/${encodeURIComponent(instanceId)}/continue-failed`, {
     method: "POST",
+    ...(target ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(target) } : {}),
     timeoutMs: 30000,
   });
 }
