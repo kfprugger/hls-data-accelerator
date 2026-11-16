@@ -1906,7 +1906,9 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
             }
         }
 
-        # Fabric returns 202 for assignToCapacity and provisionIdentity; the work can still fail afterward.
+        # Fabric returns 202 for assignToCapacity and provisionIdentity, and the work can still fail afterward.
+        # When the 202 carries an operation, poll it. assignToCapacity sends no operation header, so callers
+        # always confirm the result from the workspace details as well.
         function Invoke-WorkspaceFabricOperation([string]$Uri, [string]$Label, $Body) {
             $request = @{ Uri = $Uri; Headers = $fabHeaders; Method = 'POST'; UseBasicParsing = $true }
             if ($null -ne $Body) { $request.Body = ($Body | ConvertTo-Json); $request.ContentType = 'application/json' }
@@ -1917,7 +1919,7 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
                 $opId = [string]($response.Headers['x-ms-operation-id'] | Select-Object -First 1)
                 if (-not [string]::IsNullOrWhiteSpace($opId)) { $location = "$fabBase/operations/$opId" }
             }
-            if ([string]::IsNullOrWhiteSpace($location)) { throw "$Label returned HTTP 202 without a Location or x-ms-operation-id header." }
+            if ([string]::IsNullOrWhiteSpace($location)) { return }
             for ($attempt = 1; $attempt -le 60; $attempt++) {
                 Start-Sleep -Seconds 5
                 $operation = Invoke-RestMethod -Uri $location -Headers $fabHeaders
@@ -1929,18 +1931,31 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
             throw "$Label operation did not complete within 5 minutes."
         }
 
+        function Set-WorkspaceCapacity($Capacity) {
+            Invoke-WorkspaceFabricOperation "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" 'Capacity assignment' @{ capacityId = $Capacity.id }
+            for ($attempt = 1; $attempt -le 60; $attempt++) {
+                $current = Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)" -Headers $fabHeaders
+                if ($current.capacityId -eq $Capacity.id -and $current.capacityAssignmentProgress -eq 'Completed') { return }
+                if ($current.capacityAssignmentProgress -eq 'Failed') {
+                    throw "Fabric failed to assign workspace '$FabricWorkspaceName' to capacity '$($Capacity.displayName)'."
+                }
+                Start-Sleep -Seconds 5
+            }
+            throw "Capacity assignment to '$($Capacity.displayName)' did not complete within 5 minutes."
+        }
+
         if ($selectedCapacitySpecified) {
             if ($wsDetail.capacityId -ne $targetCap.id) {
                 $capacityVerb = if ($wsDetail.capacityId) { "Reassigning" } else { "Assigning" }
                 Write-Host "  $capacityVerb workspace to selected capacity: $($targetCap.displayName) (SKU: $($targetCap.sku))..." -ForegroundColor White
-                Invoke-WorkspaceFabricOperation "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" 'Capacity assignment' @{ capacityId = $targetCap.id }
+                Set-WorkspaceCapacity $targetCap
                 Write-Host "  ✓ Selected capacity assigned" -ForegroundColor Green
             } else {
                 Write-Host "  ✓ Workspace already assigned to selected capacity: $CapacityName" -ForegroundColor Green
             }
         } elseif (-not $wsDetail.capacityId) {
             Write-Host "  Assigning capacity: $($targetCap.displayName) (SKU: $($targetCap.sku))..." -ForegroundColor White
-            Invoke-WorkspaceFabricOperation "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" 'Capacity assignment' @{ capacityId = $targetCap.id }
+            Set-WorkspaceCapacity $targetCap
             Write-Host "  ✓ Capacity assigned" -ForegroundColor Green
         } else {
             Write-Host "  ✓ Capacity already assigned" -ForegroundColor Green
