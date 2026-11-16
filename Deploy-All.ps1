@@ -1906,43 +1906,71 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
             }
         }
 
+        # Fabric returns 202 for assignToCapacity and provisionIdentity; the work can still fail afterward.
+        function Invoke-WorkspaceFabricOperation([string]$Uri, [string]$Label, $Body) {
+            $request = @{ Uri = $Uri; Headers = $fabHeaders; Method = 'POST'; UseBasicParsing = $true }
+            if ($null -ne $Body) { $request.Body = ($Body | ConvertTo-Json); $request.ContentType = 'application/json' }
+            $response = Invoke-WebRequest @request
+            if ([int]$response.StatusCode -ne 202) { return }
+            $location = [string]($response.Headers['Location'] | Select-Object -First 1)
+            if ([string]::IsNullOrWhiteSpace($location)) {
+                $opId = [string]($response.Headers['x-ms-operation-id'] | Select-Object -First 1)
+                if (-not [string]::IsNullOrWhiteSpace($opId)) { $location = "$fabBase/operations/$opId" }
+            }
+            if ([string]::IsNullOrWhiteSpace($location)) { throw "$Label returned HTTP 202 without a Location or x-ms-operation-id header." }
+            for ($attempt = 1; $attempt -le 60; $attempt++) {
+                Start-Sleep -Seconds 5
+                $operation = Invoke-RestMethod -Uri $location -Headers $fabHeaders
+                if ($operation.status -eq 'Succeeded') { return }
+                if ($operation.status -in @('Failed', 'Cancelled')) {
+                    throw "$Label operation $($operation.status): $($operation.error | ConvertTo-Json -Compress)"
+                }
+            }
+            throw "$Label operation did not complete within 5 minutes."
+        }
+
         if ($selectedCapacitySpecified) {
             if ($wsDetail.capacityId -ne $targetCap.id) {
                 $capacityVerb = if ($wsDetail.capacityId) { "Reassigning" } else { "Assigning" }
                 Write-Host "  $capacityVerb workspace to selected capacity: $($targetCap.displayName) (SKU: $($targetCap.sku))..." -ForegroundColor White
-                Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" `
-                    -Headers $fabHeaders -Method POST `
-                    -Body (@{ capacityId = $targetCap.id } | ConvertTo-Json) | Out-Null
-                Start-Sleep -Seconds 5
+                Invoke-WorkspaceFabricOperation "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" 'Capacity assignment' @{ capacityId = $targetCap.id }
                 Write-Host "  ✓ Selected capacity assigned" -ForegroundColor Green
             } else {
                 Write-Host "  ✓ Workspace already assigned to selected capacity: $CapacityName" -ForegroundColor Green
             }
         } elseif (-not $wsDetail.capacityId) {
             Write-Host "  Assigning capacity: $($targetCap.displayName) (SKU: $($targetCap.sku))..." -ForegroundColor White
-            Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" `
-                -Headers $fabHeaders -Method POST `
-                -Body (@{ capacityId = $targetCap.id } | ConvertTo-Json) | Out-Null
-            Start-Sleep -Seconds 5
+            Invoke-WorkspaceFabricOperation "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" 'Capacity assignment' @{ capacityId = $targetCap.id }
             Write-Host "  ✓ Capacity assigned" -ForegroundColor Green
         } else {
             Write-Host "  ✓ Capacity already assigned" -ForegroundColor Green
         }
 
-        # Provision workspace managed identity
-        Write-Host "  Provisioning workspace managed identity..." -ForegroundColor White
-        try {
-            Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)/provisionIdentity" `
-                -Headers $fabHeaders -Method POST | Out-Null
-            Write-Host "  ✓ Workspace identity provisioned" -ForegroundColor Green
-        } catch {
-            $provisionError = $_.Exception.Message
-            $identitySpId = az ad sp list --display-name $FabricWorkspaceName --query "[0].id" -o tsv 2>$null
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($identitySpId)) {
-                Write-Host "  ✓ Workspace identity already exists ($identitySpId)" -ForegroundColor Green
-            } else {
-                throw "Workspace identity provisioning failed and no existing identity could be verified: $provisionError"
+        # Later steps (RTI, trusted workspace access) need the identity's service principal, so 1a
+        # succeeds only when Fabric reports workspaceIdentity.servicePrincipalId.
+        $existingIdentity = $wsDetail.workspaceIdentity
+        if ($existingIdentity -and $existingIdentity.servicePrincipalId) {
+            Write-Host "  ✓ Workspace identity already exists ($($existingIdentity.servicePrincipalId))" -ForegroundColor Green
+        } else {
+            Write-Host "  Provisioning workspace managed identity..." -ForegroundColor White
+            $provisionError = $null
+            try {
+                Invoke-WorkspaceFabricOperation "$fabBase/workspaces/$($script:fabricWorkspaceId)/provisionIdentity" 'Workspace identity provisioning' $null
+            } catch {
+                $provisionError = "$($_.Exception.Message) $($_.ErrorDetails.Message)".Trim()
             }
+            $identitySpId = $null
+            for ($attempt = 1; $attempt -le 6 -and [string]::IsNullOrWhiteSpace($identitySpId); $attempt++) {
+                $identitySpId = (Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)" -Headers $fabHeaders).workspaceIdentity.servicePrincipalId
+                if ([string]::IsNullOrWhiteSpace($identitySpId) -and $attempt -lt 6) { Start-Sleep -Seconds 10 }
+            }
+            if ([string]::IsNullOrWhiteSpace($identitySpId)) {
+                throw ("Fabric could not create the workspace identity for '$FabricWorkspaceName' ($provisionError). " +
+                    "Real-time intelligence and trusted workspace access need it. If this is the first workspace identity in the tenant, " +
+                    "Microsoft's guidance is: wait an hour, remove the identity in Workspace settings > Workspace identity, wait 5 minutes, then create it again. " +
+                    "Or rerun with a new workspace name.")
+            }
+            Write-Host "  ✓ Workspace identity provisioned ($identitySpId)" -ForegroundColor Green
         }
 
         Write-Host ""

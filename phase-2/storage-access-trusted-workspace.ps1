@@ -1598,42 +1598,21 @@ try {
     $earlyFabToken = Get-FabricApiAccessToken
     $earlyFabHeaders = Get-FabricApiHeaders -AccessToken $earlyFabToken
 
-    # Try provisionIdentity (returns identity if already exists or creates one)
-    try {
-        $identityResult = Invoke-FabricApiRequest -Method Post `
-            -Uri "$FabricManagementEndpoint/v1/workspaces" `
-            -Headers $earlyFabHeaders -Description 'List workspaces for identity'
-
-        # Actually, let's get workspace list first to find our workspace ID, then query identity
-        $wsListResult = Invoke-FabricApiRequest -Method Get `
-            -Uri "$FabricManagementEndpoint/v1/workspaces" `
-            -Headers $earlyFabHeaders -Description 'List workspaces'
-        $targetWs = $wsListResult.Response.value | Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
-        if ($targetWs) {
-            $earlyWsId = $targetWs.id
-            # Try to provision identity (will return existing or create new)
-            try {
-                $idResult = Invoke-FabricApiRequest -Method Post `
-                    -Uri "$FabricManagementEndpoint/v1/workspaces/$earlyWsId/provisionIdentity" `
-                    -Headers $earlyFabHeaders -Description 'Provision workspace identity'
-                if ($idResult.Response) {
-                    $workspacePrincipalId = $idResult.Response.servicePrincipalId
-                    $workspaceAppId = $idResult.Response.applicationId
-                }
-            } catch {
-                # Identity already exists — try getting workspace details
-                try {
-                    $wsDetailResult = Invoke-FabricApiRequest -Method Get `
-                        -Uri "$FabricManagementEndpoint/v1/workspaces/$earlyWsId" `
-                        -Headers $earlyFabHeaders -Description 'Get workspace details'
-                    if ($wsDetailResult.Response.identity) {
-                        $workspacePrincipalId = $wsDetailResult.Response.identity.servicePrincipalId
-                        $workspaceAppId = $wsDetailResult.Response.identity.applicationId
-                    }
-                } catch {}
-            }
+    # Step 1a provisions the identity; read it from the workspace details.
+    $wsListResult = Invoke-FabricApiRequest -Method Get `
+        -Uri "$FabricManagementEndpoint/v1/workspaces" `
+        -Headers $earlyFabHeaders -Description 'List workspaces'
+    $targetWs = $wsListResult.Response.value | Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
+    if ($targetWs) {
+        $wsDetailResult = Invoke-FabricApiRequest -Method Get `
+            -Uri "$FabricManagementEndpoint/v1/workspaces/$($targetWs.id)" `
+            -Headers $earlyFabHeaders -Description 'Get workspace details'
+        $workspaceIdentity = $wsDetailResult.Response.workspaceIdentity
+        if ($workspaceIdentity) {
+            $workspacePrincipalId = $workspaceIdentity.servicePrincipalId
+            $workspaceAppId = $workspaceIdentity.applicationId
         }
-    } catch {}
+    }
 } catch {
     Write-Log "  Could not query Fabric API for workspace identity: $($_.Exception.Message)" 'DEBUG'
 }
