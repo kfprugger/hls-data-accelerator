@@ -210,7 +210,7 @@ function Invoke-FabricApiRequest {
             $json = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 10 }
             $invokeParams['Body'] = $json
             $invokeParams['ContentType'] = 'application/json'
-            Write-Log "  Body: $json" 'DEBUG'
+            Write-Log "  Body: $($json -replace '(\\?"(key|password)\\?"\s*:\s*\\?")[^"\\]*', '$1***')" 'DEBUG'
         }
         $cmd = Get-Command Invoke-WebRequest
         if ($cmd.Parameters.ContainsKey('SkipHttpErrorCheck')) { $invokeParams['SkipHttpErrorCheck'] = $true }
@@ -1098,17 +1098,18 @@ function Test-FabricAdlsConnectionMatch {
     param(
         [AllowNull()][object]$Connection,
         [Parameter(Mandatory)][string]$StorageAccountName,
-        [Parameter(Mandatory)][string]$ContainerName
+        [Parameter(Mandatory)][string]$ContainerName,
+        [ValidateSet('WorkspaceIdentity', 'Key')][string[]]$AllowedCredentialTypes = @('WorkspaceIdentity')
     )
     if (-not $Connection) { return $false }
     $expectedPath = "https://$StorageAccountName.dfs.core.windows.net/$ContainerName"
     $actualPath = [string]$Connection.connectionDetails.path
     $connectionType = [string]$Connection.connectionDetails.type
-    $credentialType = [string]$Connection.credentialDetails.credentialType
+    $actualCredentialType = [string]$Connection.credentialDetails.credentialType
     return (
         $actualPath.TrimEnd('/') -ieq $expectedPath.TrimEnd('/') -and
         $connectionType -match 'AdlsGen2|AzureDataLakeStorage' -and
-        $credentialType -eq 'WorkspaceIdentity'
+        $AllowedCredentialTypes -contains $actualCredentialType
     )
 }
 
@@ -1134,18 +1135,26 @@ function New-FabricAdlsConnection {
         [Parameter(Mandatory)][string]$AccessToken,
         [Parameter(Mandatory)][string]$DisplayName,
         [Parameter(Mandatory)][string]$StorageAccountName,
-        [Parameter(Mandatory)][string]$ContainerName
+        [Parameter(Mandatory)][string]$ContainerName,
+        # Set only when the workspace has no identity; the connection then authenticates with the account key.
+        [string]$AccountKey
     )
 
     $dfsHost = "$StorageAccountName.dfs.core.windows.net"
     $dfsUrl  = "https://$dfsHost"
+    $credentialType = if ($AccountKey) { 'Key' } else { 'WorkspaceIdentity' }
+    $credentials = if ($AccountKey) { @{ credentialType = 'Key'; key = $AccountKey } } else { @{ credentialType = 'WorkspaceIdentity' } }
+    # A Key connection from an earlier run without an identity still works once the workspace has one,
+    # so reuse it. Without an identity, only a Key connection can authenticate.
+    $allowedCredentialTypes = if ($AccountKey) { @('Key') } else { @('WorkspaceIdentity', 'Key') }
+    $allowedLabel = $allowedCredentialTypes -join ' or '
 
-    # Reuse only an exact account/container WorkspaceIdentity connection. A
-    # matching display name with stale details would make Fabric write elsewhere.
+    # Reuse only an exact account/container connection with an allowed credential type.
+    # A matching display name with stale details would make Fabric write elsewhere.
     $existing = Get-FabricConnectionByDisplayName -AccessToken $AccessToken -DisplayName $DisplayName
     if ($existing -and $existing.PSObject.Properties['id']) {
-        if (-not (Test-FabricAdlsConnectionMatch -Connection $existing -StorageAccountName $StorageAccountName -ContainerName $ContainerName)) {
-            throw "Existing Fabric connection '$DisplayName' does not match ADLS target '$dfsUrl/$ContainerName' with WorkspaceIdentity credentials."
+        if (-not (Test-FabricAdlsConnectionMatch -Connection $existing -StorageAccountName $StorageAccountName -ContainerName $ContainerName -AllowedCredentialTypes $allowedCredentialTypes)) {
+            throw "Existing Fabric connection '$DisplayName' does not match ADLS target '$dfsUrl/$ContainerName' with $allowedLabel credentials. Delete connection '$DisplayName' and the shortcuts that use it, then rerun."
         }
         Write-Log "  Reusing verified connection '$DisplayName' (ID: $($existing.id))." 'INFO'
         return [string]$existing.id
@@ -1158,7 +1167,7 @@ function New-FabricAdlsConnection {
     if ($typesResult.Response.PSObject.Properties['value']) { $entries = @($typesResult.Response.value) }
 
     $adlsMeta = $entries | Where-Object {
-        $_.type -match 'AdlsGen2|AzureDataLakeStorage' -and $_.supportedCredentialTypes -contains 'WorkspaceIdentity'
+        $_.type -match 'AdlsGen2|AzureDataLakeStorage' -and $_.supportedCredentialTypes -contains $credentialType
     } | Select-Object -First 1
 
     $connType = if ($adlsMeta) { $adlsMeta.type } else { 'AdlsGen2' }
@@ -1219,11 +1228,11 @@ function New-FabricAdlsConnection {
             singleSignOnType     = 'None'
             connectionEncryption = $encOption
             skipTestConnection   = $false
-            credentials          = @{ credentialType = 'WorkspaceIdentity' }
+            credentials          = $credentials
         }
     }
 
-    Write-Log "  Creating ADLS connection '$DisplayName' (type=$connType, method=$methodName)..." 'INFO'
+    Write-Log "  Creating ADLS connection '$DisplayName' (type=$connType, method=$methodName, credential=$credentialType)..." 'INFO'
 
     $uri = "$FabricManagementEndpoint/v1/connections"
     try {
@@ -1233,8 +1242,8 @@ function New-FabricAdlsConnection {
             Write-Log "  Connection '$DisplayName' already exists (409). Looking up and validating its target..." 'WARN'
             $retry = Get-FabricConnectionByDisplayName -AccessToken $AccessToken -DisplayName $DisplayName
             if ($retry -and $retry.PSObject.Properties['id']) {
-                if (-not (Test-FabricAdlsConnectionMatch -Connection $retry -StorageAccountName $StorageAccountName -ContainerName $ContainerName)) {
-                    throw "Duplicate Fabric connection '$DisplayName' does not match ADLS target '$dfsUrl/$ContainerName' with WorkspaceIdentity credentials."
+                if (-not (Test-FabricAdlsConnectionMatch -Connection $retry -StorageAccountName $StorageAccountName -ContainerName $ContainerName -AllowedCredentialTypes $allowedCredentialTypes)) {
+                    throw "Duplicate Fabric connection '$DisplayName' does not match ADLS target '$dfsUrl/$ContainerName' with $allowedLabel credentials. Delete connection '$DisplayName' and the shortcuts that use it, then rerun."
                 }
                 return [string]$retry.id
             }
@@ -1556,7 +1565,7 @@ if (-not $storageAccountName) {
 Write-Log "  Storage Account: $storageAccountName" 'INFO'
 
 # Verify the storage account has HNS enabled (ADLS Gen2)
-$saJson = az storage account show -g $ResourceGroupName -n $storageAccountName --query "{id:id, isHnsEnabled:isHnsEnabled}" -o json 2>&1
+$saJson = az storage account show -g $ResourceGroupName -n $storageAccountName --query "{id:id, isHnsEnabled:isHnsEnabled, allowSharedKeyAccess:allowSharedKeyAccess}" -o json 2>&1
 if ($LASTEXITCODE -ne 0) {
     throw "Storage account '$storageAccountName' not found in '$ResourceGroupName': $($saJson -join ' ')"
 }
@@ -1589,11 +1598,13 @@ Record-Step -Name 'Resolve Infrastructure' -Status 'OK' -Seconds $step1Timer.Ela
 $step2Timer = [System.Diagnostics.Stopwatch]::StartNew()
 Write-Log '─── Step 2: Resolving Fabric workspace identity ───' 'INFO'
 
-# Get workspace identity from Fabric API (preferred) with az ad fallback
+# Get workspace identity from Fabric API. When Fabric answers and reports no identity (some
+# tenants, such as GCC, cannot create one), Fabric connections fall back to the storage
+# account key instead of an identity. The az ad lookup runs only when Fabric can't be queried.
 $workspacePrincipalId = $null
 $workspaceAppId = $null
+$fabricIdentityChecked = $false
 
-# First, try Fabric API to get workspace identity
 try {
     $earlyFabToken = Get-FabricApiAccessToken
     $earlyFabHeaders = Get-FabricApiHeaders -AccessToken $earlyFabToken
@@ -1607,7 +1618,9 @@ try {
         $wsDetailResult = Invoke-FabricApiRequest -Method Get `
             -Uri "$FabricManagementEndpoint/v1/workspaces/$($targetWs.id)" `
             -Headers $earlyFabHeaders -Description 'Get workspace details'
-        $workspaceIdentity = $wsDetailResult.Response.workspaceIdentity
+        $fabricIdentityChecked = $true
+        $identityProperty = $wsDetailResult.Response.PSObject.Properties['workspaceIdentity']
+        $workspaceIdentity = if ($identityProperty) { $identityProperty.Value } else { $null }
         if ($workspaceIdentity) {
             $workspacePrincipalId = $workspaceIdentity.servicePrincipalId
             $workspaceAppId = $workspaceIdentity.applicationId
@@ -1617,8 +1630,7 @@ try {
     Write-Log "  Could not query Fabric API for workspace identity: $($_.Exception.Message)" 'DEBUG'
 }
 
-# Fallback to az ad if Fabric API didn't return the SP ID
-if (-not $workspacePrincipalId) {
+if (-not $workspacePrincipalId -and -not $fabricIdentityChecked) {
     Write-Log "  Falling back to az ad sp lookup..." 'INFO'
     $spRaw = az ad sp list --display-name $FabricWorkspaceName --query "[0].{id:id, appId:appId}" -o json 2>$null
     if ($LASTEXITCODE -eq 0 -and $spRaw) {
@@ -1630,13 +1642,27 @@ if (-not $workspacePrincipalId) {
     }
 }
 
-if (-not $workspacePrincipalId) {
+$storageAccountKey = $null
+if ($workspacePrincipalId) {
+    Write-Log "  Workspace '$FabricWorkspaceName' → Service Principal ID: $workspacePrincipalId" 'INFO'
+    if ($workspaceAppId) { Write-Log "    App ID: $workspaceAppId" 'INFO' }
+    $identityStatus = 'OK'
+} elseif ($fabricIdentityChecked) {
+    if ($storageAccountInfo.allowSharedKeyAccess -eq $false) {
+        throw "Workspace '$FabricWorkspaceName' has no workspace identity, and storage account '$storageAccountName' blocks shared key access, so no Fabric connection can reach it. Create the workspace identity or allow shared key access, then rerun."
+    }
+    $storageAccountKey = az storage account keys list --resource-group $ResourceGroupName --account-name $storageAccountName --query "[0].value" -o tsv 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($storageAccountKey)) {
+        throw "Workspace '$FabricWorkspaceName' has no workspace identity, and the storage account key for '$storageAccountName' could not be read. You need the Microsoft.Storage/storageAccounts/listKeys/action permission."
+    }
+    $storageAccountKey = $storageAccountKey.Trim()
+    Write-Log "  ⚠ Workspace '$FabricWorkspaceName' has no workspace identity. Fabric ADLS connections will use the '$storageAccountName' account key." 'WARN'
+    $identityStatus = 'ACCOUNT KEY'
+} else {
     throw "Cannot find service principal for workspace '$FabricWorkspaceName'. Ensure workspace managed identity exists."
 }
-Write-Log "  Workspace '$FabricWorkspaceName' → Service Principal ID: $workspacePrincipalId" 'INFO'
-if ($workspaceAppId) { Write-Log "    App ID: $workspaceAppId" 'INFO' }
 $step2Timer.Stop()
-Record-Step -Name 'Resolve Workspace Identity' -Status 'OK' -Seconds $step2Timer.Elapsed.TotalSeconds
+Record-Step -Name 'Resolve Workspace Identity' -Status $identityStatus -Seconds $step2Timer.Elapsed.TotalSeconds
 
 # ── Step 3: RBAC — Storage Blob Data Contributor on storage account ──
 $step3Timer = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1644,12 +1670,14 @@ Write-Log '─── Step 3: Ensuring RBAC role assignment ───' 'INFO'
 
 $rbacChanged = $false
 
-$result1 = Ensure-RoleAssignment -Scope $storageAccount.Id `
-    -PrincipalId $workspacePrincipalId `
-    -RoleDefinitionName 'Storage Blob Data Contributor' `
-    -PrincipalType 'ServicePrincipal' `
-    -Description "workspace identity '$FabricWorkspaceName'"
-if ($result1) { $rbacChanged = $true }
+if ($workspacePrincipalId) {
+    $result1 = Ensure-RoleAssignment -Scope $storageAccount.Id `
+        -PrincipalId $workspacePrincipalId `
+        -RoleDefinitionName 'Storage Blob Data Contributor' `
+        -PrincipalType 'ServicePrincipal' `
+        -Description "workspace identity '$FabricWorkspaceName'"
+    if ($result1) { $rbacChanged = $true }
+}
 
 # Also ensure the current user has Storage Blob Data Owner (required for ACL operations)
 $signedInUserRaw = az ad signed-in-user show --query "{id:id, upn:userPrincipalName}" -o json 2>$null
@@ -1677,8 +1705,9 @@ Record-Step -Name 'RBAC Role Assignment' -Status $(if ($rbacChanged) { 'ASSIGNED
 
 # ── Step 4: ADLS Gen2 ACLs on dicom-output container ──
 $step4Timer = [System.Diagnostics.Stopwatch]::StartNew()
-if ($SkipImagingPipeline) {
-    Write-Log '─── Step 4: Skipping DICOM ACLs (imaging ingestion disabled) ───' 'INFO'
+if ($SkipImagingPipeline -or -not $workspacePrincipalId) {
+    $aclSkipReason = if ($SkipImagingPipeline) { 'imaging ingestion disabled' } else { 'account key connection; no workspace identity' }
+    Write-Log "─── Step 4: Skipping DICOM ACLs ($aclSkipReason) ───" 'INFO'
     $step4Timer.Stop()
     Record-Step -Name 'ADLS Gen2 ACLs' -Status 'SKIPPED' -Seconds $step4Timer.Elapsed.TotalSeconds
 } else {
@@ -1769,7 +1798,8 @@ $connectionDisplayName = "fab-$storageAccountName-dicom-adls-conn"
 $connectionId = New-FabricAdlsConnection -AccessToken $fabricToken `
     -DisplayName $connectionDisplayName `
     -StorageAccountName $storageAccountName `
-    -ContainerName $DicomContainerName
+    -ContainerName $DicomContainerName `
+    -AccountKey $storageAccountKey
 
 Write-Log "  Connection ID: $connectionId" 'INFO'
 $step7Timer.Stop()
@@ -1841,11 +1871,15 @@ if ($existingShortcut) {
             Write-Host \"    6. Connection URL: $dfsUrl\" -ForegroundColor Cyan
             Write-Host \"    7. Container/subpath: $DicomContainerName\" -ForegroundColor Cyan
             Write-Host \"    8. Shortcut name: $ShortcutName\" -ForegroundColor Cyan
-            Write-Host \"    9. Auth: Workspace Identity\" -ForegroundColor Gray
-            Write-Host \"\" -ForegroundColor White
-            Write-Host \"  Workspace Identity Details:\" -ForegroundColor White
-            Write-Host \"    SP Object ID: $workspacePrincipalId\" -ForegroundColor Cyan
-            if ($workspaceAppId) { Write-Host \"    App ID:       $workspaceAppId\" -ForegroundColor Cyan }
+            if ($storageAccountKey) {
+                Write-Host \"    9. Auth: Account key (workspace '$FabricWorkspaceName' has no workspace identity)\" -ForegroundColor Gray
+            } else {
+                Write-Host \"    9. Auth: Workspace Identity\" -ForegroundColor Gray
+                Write-Host \"\" -ForegroundColor White
+                Write-Host \"  Workspace Identity Details:\" -ForegroundColor White
+                Write-Host \"    SP Object ID: $workspacePrincipalId\" -ForegroundColor Cyan
+                if ($workspaceAppId) { Write-Host \"    App ID:       $workspaceAppId\" -ForegroundColor Cyan }
+            }
             Write-Host \"\" -ForegroundColor White
             Write-Host \"  After creating the shortcut, re-run:\" -ForegroundColor White
             Write-Host \"    .\\storage-access-trusted-workspace.ps1 -FabricWorkspaceName '$FabricWorkspaceName'\" -ForegroundColor Cyan
@@ -2660,7 +2694,8 @@ if ($ciPipeline -and $clinicalCompleted) {
         $ciConnectionId = New-FabricAdlsConnection -AccessToken $fabricToken `
             -DisplayName $ciConnectionName `
             -StorageAccountName $storageAccountName `
-            -ContainerName $CustomerInsightsContainerName
+            -ContainerName $CustomerInsightsContainerName `
+            -AccountKey $storageAccountKey
 
         $ciExpectedLocation = "https://$storageAccountName.dfs.core.windows.net"
         $ciShortcut = Ensure-FabricAdlsShortcut `
@@ -2746,7 +2781,7 @@ Write-Host "  Step Summary:" -ForegroundColor White
 Write-Host "  $('─' * 55)" -ForegroundColor DarkGray
 
 foreach ($r in $stepResults) {
-    $icon = if ($r.Status -in @('OK','EXISTS','COMPLETED','INVOKED','SKIPPED','ALREADY RUNNING','ASSIGNED','OVERWRITTEN/BOUND')) { '✓' } else { '✗' }
+    $icon = if ($r.Status -in @('OK','EXISTS','COMPLETED','INVOKED','SKIPPED','ALREADY RUNNING','ASSIGNED','OVERWRITTEN/BOUND','ACCOUNT KEY')) { '✓' } else { '✗' }
     $color = if ($icon -eq '✓') { 'Green' } else { 'Yellow' }
     $line = "  $icon  $($r.Step.PadRight(30)) $($r.Status.PadRight(15)) $($r.Duration)"
     Write-Host $line -ForegroundColor $color

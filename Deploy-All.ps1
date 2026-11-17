@@ -1961,8 +1961,8 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
             Write-Host "  ✓ Capacity already assigned" -ForegroundColor Green
         }
 
-        # Later steps (RTI, trusted workspace access) need the identity's service principal, so 1a
-        # succeeds only when Fabric reports workspaceIdentity.servicePrincipalId.
+        # Fabric ADLS connections (FHIR export, DICOM, Customer Insights) authenticate as the identity's
+        # service principal. Without one, they fall back to the storage account key.
         $existingIdentity = $wsDetail.workspaceIdentity
         if ($existingIdentity -and $existingIdentity.servicePrincipalId) {
             Write-Host "  ✓ Workspace identity already exists ($($existingIdentity.servicePrincipalId))" -ForegroundColor Green
@@ -1980,12 +1980,13 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
                 if ([string]::IsNullOrWhiteSpace($identitySpId) -and $attempt -lt 6) { Start-Sleep -Seconds 10 }
             }
             if ([string]::IsNullOrWhiteSpace($identitySpId)) {
-                throw ("Fabric could not create the workspace identity for '$FabricWorkspaceName' ($provisionError). " +
-                    "Real-time intelligence and trusted workspace access need it. If this is the first workspace identity in the tenant, " +
-                    "Microsoft's guidance is: wait an hour, remove the identity in Workspace settings > Workspace identity, wait 5 minutes, then create it again. " +
-                    "Or rerun with a new workspace name.")
+                # Some tenants (for example GCC) cannot create workspace identities. The later
+                # Fabric ADLS connections detect the missing identity and use the storage account key.
+                Write-Host "  ⚠ Fabric could not create the workspace identity for '$FabricWorkspaceName' ($provisionError)." -ForegroundColor Yellow
+                Write-Host "    Continuing without it: Fabric ADLS connections will use the storage account key." -ForegroundColor Yellow
+            } else {
+                Write-Host "  ✓ Workspace identity provisioned ($identitySpId)" -ForegroundColor Green
             }
-            Write-Host "  ✓ Workspace identity provisioned ($identitySpId)" -ForegroundColor Green
         }
 
         Write-Host ""

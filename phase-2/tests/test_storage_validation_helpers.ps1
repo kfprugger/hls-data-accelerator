@@ -275,6 +275,75 @@ $verifiedDuplicateId = New-FabricAdlsConnection -AccessToken 'token' -DisplayNam
 Assert-Equal -Expected 'verified-duplicate-id' -Actual $verifiedDuplicateId `
     -Message 'Duplicate-name race may reuse only an exact validated connection.'
 
+# Workspaces without an identity (GCC tenants) connect with the storage account key.
+$script:ConnectionLookupCount = 0
+$script:DuplicateConnection = $null
+$script:PostConflict = $false
+$script:PostedConnectionBody = $null
+function Invoke-FabricApiRequest {
+    param([string]$Method, [string]$Uri, [hashtable]$Headers, [object]$Body, [string]$Description = '')
+    if ($Method -eq 'Get' -and $Uri -like '*supportedConnectionTypes') {
+        return [pscustomobject]@{ Response = [pscustomobject]@{ value = @([pscustomobject]@{
+            type = 'AzureDataLakeStorage'; supportedCredentialTypes = @('Key', 'WorkspaceIdentity')
+        }) }; StatusCode = 200; Headers = @{} }
+    }
+    if ($Method -eq 'Post' -and $Uri -like '*/connections') {
+        if ($script:PostConflict) { throw 'FABRIC API Post connection returned 409 DuplicateConnectionName' }
+        $script:PostedConnectionBody = $Body
+        return [pscustomobject]@{ Response = [pscustomobject]@{ id = 'key-connection-id' }; StatusCode = 201; Headers = @{} }
+    }
+    throw "Unexpected connection API call: $Method $Uri"
+}
+$keyConnectionId = New-FabricAdlsConnection -AccessToken 'token' -DisplayName 'dicom' -StorageAccountName 'storage' -ContainerName 'dicom-output' -AccountKey 'account-key-value'
+Assert-Equal -Expected 'key-connection-id' -Actual $keyConnectionId -Message 'Account-key connection should return the created connection ID.'
+Assert-Equal -Expected 'Key' -Actual $script:PostedConnectionBody.credentialDetails.credentials.credentialType `
+    -Message 'A workspace without an identity must create a Key connection.'
+Assert-Equal -Expected 'account-key-value' -Actual $script:PostedConnectionBody.credentialDetails.credentials.key `
+    -Message 'The Key connection must carry the storage account key.'
+
+$script:ConnectionLookupCount = 1
+$script:DuplicateConnection = [pscustomobject]@{
+    id = 'identity-connection-id'
+    connectionDetails = [pscustomobject]@{ path = 'https://storage.dfs.core.windows.net/dicom-output'; type = 'AzureDataLakeStorage' }
+    credentialDetails = [pscustomobject]@{ credentialType = 'WorkspaceIdentity' }
+}
+Assert-ThrowsLike `
+    -ScriptBlock { New-FabricAdlsConnection -AccessToken 'token' -DisplayName 'dicom' -StorageAccountName 'storage' -ContainerName 'dicom-output' -AccountKey 'account-key-value' } `
+    -ExpectedText "with Key credentials" `
+    -Message 'An identity connection cannot be reused when the workspace has no identity.'
+
+# A rerun in a tenant without an identity reuses its Key connection without creating a new one.
+$script:ConnectionLookupCount = 1
+$script:PostedConnectionBody = $null
+$script:DuplicateConnection = [pscustomobject]@{
+    id = 'existing-key-connection-id'
+    connectionDetails = [pscustomobject]@{ path = 'https://storage.dfs.core.windows.net/dicom-output'; type = 'AzureDataLakeStorage' }
+    credentialDetails = [pscustomobject]@{ credentialType = 'Key' }
+}
+$reusedKeyId = New-FabricAdlsConnection -AccessToken 'token' -DisplayName 'dicom' -StorageAccountName 'storage' -ContainerName 'dicom-output' -AccountKey 'account-key-value'
+Assert-Equal -Expected 'existing-key-connection-id' -Actual $reusedKeyId -Message 'A matching Key connection must be reused on rerun.'
+if ($null -ne $script:PostedConnectionBody) { throw 'Reusing a Key connection must not create another connection.' }
+
+# If the identity appears on a later run, the existing Key connection still works and is reused.
+$script:ConnectionLookupCount = 1
+$reusedAfterIdentityId = New-FabricAdlsConnection -AccessToken 'token' -DisplayName 'dicom' -StorageAccountName 'storage' -ContainerName 'dicom-output'
+Assert-Equal -Expected 'existing-key-connection-id' -Actual $reusedAfterIdentityId `
+    -Message 'A workspace that gains an identity must keep its working Key connection.'
+
+# Duplicate-name race without an identity: the retry lookup must still enforce Key credentials.
+$script:ConnectionLookupCount = 0
+$script:PostConflict = $true
+$script:DuplicateConnection = [pscustomobject]@{
+    id = 'race-identity-connection-id'
+    connectionDetails = [pscustomobject]@{ path = 'https://storage.dfs.core.windows.net/dicom-output'; type = 'AzureDataLakeStorage' }
+    credentialDetails = [pscustomobject]@{ credentialType = 'WorkspaceIdentity' }
+}
+Assert-ThrowsLike `
+    -ScriptBlock { New-FabricAdlsConnection -AccessToken 'token' -DisplayName 'dicom' -StorageAccountName 'storage' -ContainerName 'dicom-output' -AccountKey 'account-key-value' } `
+    -ExpectedText "with Key credentials" `
+    -Message 'Duplicate-name retry must reject an identity connection when the workspace has no identity.'
+$script:PostConflict = $false
+
 $script:ShortcutLookups = 0
 function Get-FabricShortcutByName {
     param([string]$AccessToken, [string]$WorkspaceId, [string]$LakehouseId, [string]$ShortcutName, [string]$ShortcutPath)
@@ -581,9 +650,12 @@ function Invoke-WebRequest {
         [string]$Uri,
         [hashtable]$Headers,
         [string]$ErrorAction,
+        [string]$Body,
+        [string]$ContentType,
         [switch]$SkipHttpErrorCheck
     )
     $script:FabricRequestAttempts++
+    $script:LastRequestBody = $Body
     if ($script:FabricRequestAttempts -eq 1) {
         return [pscustomobject]@{ StatusCode = 401; Content = '{"errorCode":"TokenExpired","message":"Access token has expired"}'; Headers = @{} }
     }
@@ -599,4 +671,14 @@ Assert-Equal -Expected 200 -Actual $refreshResult.StatusCode `
     -Message 'Fabric request should succeed after token refresh.'
 Assert-Equal -Expected 'Bearer fresh-token' -Actual $refreshHeaders.Authorization `
     -Message 'Caller headers should retain the refreshed token.'
+
+$script:Logs = @()
+$null = Invoke-FabricApiRequest -Method Post -Uri 'https://example.test/connections' -Headers $refreshHeaders `
+    -Body @{ credentialDetails = @{ credentials = @{ credentialType = 'Key'; key = 'account-key-value' } } } -Description 'key redaction test'
+if (($script:Logs -join "`n") -match 'account-key-value') {
+    throw "Fabric request logs must not contain the storage account key."
+}
+if ($script:LastRequestBody -notmatch 'account-key-value') {
+    throw "Redaction must apply to logs only; the request sent to Fabric must carry the storage account key."
+}
 Write-Host "Storage validation helper tests passed."

@@ -356,38 +356,27 @@ if ($Phase2) {
 
     $verifiedSPId = $null
     $verifiedAppId = $null
+    $identityChecked = $false
 
-    # Step 1: Get the CURRENT workspace identity from Fabric API
+    # Step 1: Read the CURRENT workspace identity from Fabric. Phase 1 provisions it.
+    # When Fabric answers with no identity (some tenants, such as GCC, cannot create one),
+    # the FHIR export connection uses the storage account key instead.
     try {
-        $wsIdentityResult = Invoke-FabricApi -Method "POST" -Endpoint "/workspaces/$workspaceId/provisionIdentity"
-        $verifiedSPId = $wsIdentityResult.servicePrincipalId
-        $verifiedAppId = $wsIdentityResult.applicationId
-        if (-not $verifiedSPId) {
-            $wsDetail = Invoke-FabricApi -Endpoint "/workspaces/$workspaceId"
-            $identity = $null
-            if ($wsDetail.workspaceIdentity) { $identity = $wsDetail.workspaceIdentity }
-            elseif ($wsDetail.identity) { $identity = $wsDetail.identity }
-            if ($identity) {
-                $verifiedSPId = $identity.servicePrincipalId
-                $verifiedAppId = $identity.applicationId
-            }
+        $wsDetail = Invoke-FabricApi -Endpoint "/workspaces/$workspaceId"
+        $identityChecked = $true
+        $identity = $null
+        if ($wsDetail.workspaceIdentity) { $identity = $wsDetail.workspaceIdentity }
+        elseif ($wsDetail.identity) { $identity = $wsDetail.identity }
+        if ($identity) {
+            $verifiedSPId = $identity.servicePrincipalId
+            $verifiedAppId = $identity.applicationId
         }
     } catch {
-        # Identity already exists — get from workspace details
-        try {
-            $wsDetail = Invoke-FabricApi -Endpoint "/workspaces/$workspaceId"
-            $identity = $null
-            if ($wsDetail.workspaceIdentity) { $identity = $wsDetail.workspaceIdentity }
-            elseif ($wsDetail.identity) { $identity = $wsDetail.identity }
-            if ($identity) {
-                $verifiedSPId = $identity.servicePrincipalId
-                $verifiedAppId = $identity.applicationId
-            }
-        } catch {}
+        Write-Host "  ⚠ Could not read workspace details: $($_.Exception.Message)" -ForegroundColor Yellow
     }
 
-    if (-not $verifiedSPId) {
-        # Fallback: use az ad sp list but warn about potential staleness
+    if (-not $verifiedSPId -and -not $identityChecked) {
+        # Fabric could not be queried: fall back to az ad, but warn about potential staleness
         $allSPs = az ad sp list --display-name $FabricWorkspaceName --query "[].{id:id, appId:appId, created:createdDateTime}" -o json 2>$null | ConvertFrom-Json
         if ($allSPs -and $allSPs.Count -eq 1) {
             $verifiedSPId = $allSPs[0].id
@@ -402,31 +391,36 @@ if ($Phase2) {
         }
     }
 
-    if (-not $verifiedSPId) {
-        Write-Host "  ERROR: Cannot resolve workspace identity SP. Provision it manually." -ForegroundColor Red
-        exit 1
-    }
+    $useAccountKey = $false
+    if ($verifiedSPId) {
+        Write-Host "  ✓ Workspace Identity SP: $verifiedSPId" -ForegroundColor Green
+        if ($verifiedAppId) { Write-Host "    App ID: $verifiedAppId" -ForegroundColor Gray }
 
-    Write-Host "  ✓ Workspace Identity SP: $verifiedSPId" -ForegroundColor Green
-    if ($verifiedAppId) { Write-Host "    App ID: $verifiedAppId" -ForegroundColor Gray }
-
-    # Step 2: Detect and clean stale SPs from previous deployments
-    $allSPs = az ad sp list --display-name $FabricWorkspaceName --query "[].{id:id, appId:appId}" -o json 2>$null | ConvertFrom-Json
-    if ($allSPs -and $allSPs.Count -gt 1) {
-        Write-Host "  ⚠ Found $($allSPs.Count) SPs named '$FabricWorkspaceName' — cleaning stale ones..." -ForegroundColor Yellow
-        foreach ($sp in $allSPs) {
-            if ($sp.id -ne $verifiedSPId) {
-                Write-Host "    Deleting stale SP: $($sp.id) (appId: $($sp.appId))..." -NoNewline
-                try {
-                    az ad app delete --id $sp.appId 2>$null | Out-Null
-                    Write-Host " ✓" -ForegroundColor Green
-                } catch {
-                    Write-Host " ✗" -ForegroundColor Red
+        # Step 2: Detect and clean stale SPs from previous deployments
+        $allSPs = az ad sp list --display-name $FabricWorkspaceName --query "[].{id:id, appId:appId}" -o json 2>$null | ConvertFrom-Json
+        if ($allSPs -and $allSPs.Count -gt 1) {
+            Write-Host "  ⚠ Found $($allSPs.Count) SPs named '$FabricWorkspaceName' — cleaning stale ones..." -ForegroundColor Yellow
+            foreach ($sp in $allSPs) {
+                if ($sp.id -ne $verifiedSPId) {
+                    Write-Host "    Deleting stale SP: $($sp.id) (appId: $($sp.appId))..." -NoNewline
+                    try {
+                        az ad app delete --id $sp.appId 2>$null | Out-Null
+                        Write-Host " ✓" -ForegroundColor Green
+                    } catch {
+                        Write-Host " ✗" -ForegroundColor Red
+                    }
                 }
             }
+        } else {
+            Write-Host "  ✓ No stale SPs detected" -ForegroundColor Green
         }
+    } elseif ($identityChecked) {
+        $useAccountKey = $true
+        Write-Host "  ⚠ Workspace '$FabricWorkspaceName' has no workspace identity." -ForegroundColor Yellow
+        Write-Host "    The FHIR export connection will use the storage account key." -ForegroundColor Yellow
     } else {
-        Write-Host "  ✓ No stale SPs detected" -ForegroundColor Green
+        Write-Host "  ERROR: Cannot resolve workspace identity SP. Provision it manually." -ForegroundColor Red
+        exit 1
     }
     Write-Host ""
 
@@ -558,7 +552,7 @@ if ($Phase2) {
         # Discover FHIR export storage from the resource group
         Write-Host "  Detecting FHIR export storage in $ResourceGroupName..." -ForegroundColor Gray
         $storageAccounts = az storage account list --resource-group $ResourceGroupName `
-            --query "[?kind=='StorageV2'].{name:name, id:id, hns:isHnsEnabled}" `
+            --query "[?kind=='StorageV2'].{name:name, id:id, hns:isHnsEnabled, sharedKey:allowSharedKeyAccess}" `
             -o json 2>$null | ConvertFrom-Json
         $exportStorage = $null
         if ($storageAccounts) {
@@ -585,7 +579,11 @@ if ($Phase2) {
                 Write-Host "  ✓ Container: $exportContainerName" -ForegroundColor Green
             }
 
-            # Ensure workspace identity has Storage Blob Data Contributor on the storage account
+            # Ensure workspace identity has Storage Blob Data Contributor on the storage account.
+            # Account-key connections authenticate with the key, so they need no role assignment.
+            if ($useAccountKey) {
+                Write-Host "  Skipping workspace identity RBAC: the connection uses the storage account key" -ForegroundColor Gray
+            } else {
             Write-Host "  Granting workspace identity access to storage..." -ForegroundColor Gray
             try {
                 # Use the verified workspace identity from preflight check
@@ -627,6 +625,12 @@ if ($Phase2) {
                 Write-Host "  ⚠ Could not assign RBAC: $($_.Exception.Message)" -ForegroundColor Yellow
                 Write-Host "    Grant 'Storage Blob Data Contributor' to the workspace identity on $exportStorageAccountName" -ForegroundColor Yellow
             }
+            }
+            $connCredentialType = if ($useAccountKey) { "Key" } else { "WorkspaceIdentity" }
+            $connAuthLabel = if ($useAccountKey) { "Account key" } else { "Workspace Identity" }
+            # A Key connection from an earlier run without an identity still works once the workspace has one.
+            # Without an identity, only a Key connection can authenticate.
+            $allowedConnCredentialTypes = if ($useAccountKey) { @("Key") } else { @("WorkspaceIdentity", "Key") }
 
             # Find an existing Fabric cloud connection for FHIR export (match by display name)
             $fhirConnName = "fhir-export-$exportStorageAccountName"
@@ -639,19 +643,39 @@ if ($Phase2) {
                 }
                 if ($existingConn) {
                     if ($existingConn -is [array]) { $existingConn = $existingConn[0] }
-                    $connectionId = $existingConn.id
-                    Write-Host "  ✓ Existing connection: $($existingConn.displayName) ($connectionId)" -ForegroundColor Green
+                    if ($allowedConnCredentialTypes -contains [string]$existingConn.credentialDetails.credentialType) {
+                        $connectionId = $existingConn.id
+                        Write-Host "  ✓ Existing connection: $($existingConn.displayName) ($connectionId)" -ForegroundColor Green
+                    } else {
+                        $connectionId = "mismatch"
+                        $p2Fail++
+                        Write-Host "  ✗ Existing connection '$fhirConnName' uses $($existingConn.credentialDetails.credentialType) credentials, but this workspace has no workspace identity and needs Key." -ForegroundColor Red
+                        Write-Host "    In Fabric, delete the 'FHIR-HDS' shortcut in the Bronze lakehouse (Files/Ingest/Clinical/FHIR-NDJSON)," -ForegroundColor Yellow
+                        Write-Host "    then delete connection '$fhirConnName' (Settings → Manage connections and gateways), then re-run Phase 2." -ForegroundColor Yellow
+                    }
                 }
             } catch {
                 Write-Host "  ⚠ Could not list connections: $($_.Exception.Message)" -ForegroundColor Yellow
             }
 
             if (-not $connectionId) {
-                # Create a new Fabric cloud connection using Workspace Identity
+                # Create a new Fabric cloud connection (Workspace Identity, or account key when the workspace has none)
                 # Use hostname (not full URL) + container as path — matches storage-access-trusted-workspace.ps1 pattern
                 $storageHost = "$exportStorageAccountName.dfs.core.windows.net"
-                Write-Host "  Creating Fabric cloud connection (Workspace Identity)..." -ForegroundColor White
+                Write-Host "  Creating Fabric cloud connection ($connAuthLabel)..." -ForegroundColor White
                 try {
+                    $connCredentials = @{ credentialType = "WorkspaceIdentity" }
+                    if ($useAccountKey) {
+                        if ($exportStorage.sharedKey -eq $false) {
+                            throw "Storage account '$exportStorageAccountName' blocks shared key access, and the workspace has no workspace identity. Create the workspace identity or allow shared key access, then rerun."
+                        }
+                        $accountKey = az storage account keys list --account-name $exportStorageAccountName `
+                            --resource-group $ResourceGroupName --query "[0].value" -o tsv 2>$null
+                        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accountKey)) {
+                            throw "Could not read the account key for '$exportStorageAccountName'. You need the Microsoft.Storage/storageAccounts/listKeys/action permission."
+                        }
+                        $connCredentials = @{ credentialType = "Key"; key = $accountKey.Trim() }
+                    }
                     $connBody = @{
                         connectivityType  = "ShareableCloud"
                         displayName       = "fhir-export-$exportStorageAccountName"
@@ -668,9 +692,7 @@ if ($Phase2) {
                             singleSignOnType     = "None"
                             connectionEncryption = "NotEncrypted"
                             skipTestConnection   = $false
-                            credentials          = @{
-                                credentialType = "WorkspaceIdentity"
-                            }
+                            credentials          = $connCredentials
                         }
                     }
                     $newConn = Invoke-FabricApi -Method POST -Endpoint "/connections" -Body $connBody
@@ -687,15 +709,15 @@ if ($Phase2) {
                     Write-Host "    2. New → Cloud → Connection type: Azure Data Lake Storage Gen2" -ForegroundColor Gray
                     Write-Host "    3. Server: $storageUrl" -ForegroundColor Cyan
                     Write-Host "    4. Path: $exportContainerName" -ForegroundColor Cyan
-                    Write-Host "    5. Auth: Workspace Identity" -ForegroundColor Gray
+                    Write-Host "    5. Auth: $connAuthLabel" -ForegroundColor Gray
                     Write-Host "    6. Re-run: .\deploy-fabric-rti.ps1 -Phase2" -ForegroundColor Cyan
                 }
             }
 
             # Create the ADLS Gen2 shortcut in Bronze Lakehouse
-            if ($connectionId) {
+            if ($connectionId -and $connectionId -ne "mismatch") {
                 # Preflight: verify RBAC access by listing blobs in the container
-                Write-Host "  Preflight: verifying storage access for workspace identity..." -ForegroundColor Gray
+                Write-Host "  Preflight: verifying storage access..." -ForegroundColor Gray
                 $preflightOk = $false
                 for ($attempt = 1; $attempt -le 3; $attempt++) {
                     try {
@@ -802,7 +824,7 @@ if ($Phase2) {
                                 Write-Host "    6. Connection URL: https://$exportStorageAccountName.dfs.core.windows.net" -ForegroundColor Cyan
                                 Write-Host "    7. Container/subpath: $exportContainerName" -ForegroundColor Cyan
                                 Write-Host "    8. Shortcut name: $shortcutName" -ForegroundColor Cyan
-                                Write-Host "    9. Auth: Workspace Identity" -ForegroundColor Gray
+                                Write-Host "    9. Auth: $connAuthLabel" -ForegroundColor Gray
                                 Write-Host "" -ForegroundColor White
                                 Write-Host "  Workspace Identity Details:" -ForegroundColor White
                                 if ($wsSPId) { Write-Host "    SP Object ID: $wsSPId" -ForegroundColor Cyan }
