@@ -1982,8 +1982,13 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
             if ([string]::IsNullOrWhiteSpace($identitySpId)) {
                 # Some tenants (for example GCC) cannot create workspace identities. The later
                 # Fabric ADLS connections detect the missing identity and use the storage account key.
-                Write-Host "  ⚠ Fabric could not create the workspace identity for '$FabricWorkspaceName' ($provisionError)." -ForegroundColor Yellow
-                Write-Host "    Continuing without it: Fabric ADLS connections will use the storage account key." -ForegroundColor Yellow
+                if ($provisionError -match 'WorkspaceIdentityAlreadyExists') {
+                    Write-Host "  ⚠ Fabric reports that '$FabricWorkspaceName' already has a workspace identity, but the workspace details do not return it." -ForegroundColor Yellow
+                    Write-Host "    Continuing: later steps check the identity again and use the storage account key if it is still missing." -ForegroundColor Yellow
+                } else {
+                    Write-Host "  ⚠ Fabric could not create the workspace identity for '$FabricWorkspaceName' ($provisionError)." -ForegroundColor Yellow
+                    Write-Host "    Continuing without it: Fabric ADLS connections will use the storage account key." -ForegroundColor Yellow
+                }
             } else {
                 Write-Host "  ✓ Workspace identity provisioned ($identitySpId)" -ForegroundColor Green
             }
