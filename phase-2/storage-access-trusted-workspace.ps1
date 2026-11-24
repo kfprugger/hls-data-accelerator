@@ -701,13 +701,15 @@ finally:
         }
         $maxAttempts = 5
         for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-            $result = & $executeQuery $pyScript
+            $result = Invoke-WithOdbcOpenSsl { & $executeQuery $pyScript }
             if ($LASTEXITCODE -eq 0) {
                 return (($result | Where-Object { $_ -and $_.ToString().Trim() } | Select-Object -Last 1).ToString().Trim())
             }
 
             $failure = $result -join "`n"
-            $transient = $failure -match '08S01|08001|HYT00|HYT01|10054|TCP Provider|Communication link failure|Connection Timeout|temporarily unavailable'
+            # A driver that cannot load OpenSSL fails the same way every time; do not retry it.
+            $transient = $failure -notmatch 'OpenSSL library could not be loaded' -and
+                $failure -match '08S01|08001|HYT00|HYT01|10054|TCP Provider|Communication link failure|Connection Timeout|temporarily unavailable'
             if (-not $transient -or $attempt -eq $maxAttempts) { throw $failure }
             $delay = 10 * $attempt
             Write-Log "  Lakehouse SQL endpoint connection was transiently unavailable; retrying in ${delay}s ($attempt/$maxAttempts)..." 'WARN'

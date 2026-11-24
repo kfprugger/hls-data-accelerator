@@ -39,6 +39,8 @@ foreach ($functionName in @(
     if (-not $functionAst) { throw "Function '$functionName' was not found in storage-access-trusted-workspace.ps1" }
     Invoke-Expression $functionAst.Extent.Text
 }
+# The production script dot-sources the shared Python runtime helpers.
+. (Join-Path $PSScriptRoot '../../utilities/python-runtime.ps1')
 $ProductionInvokeFabricApiRequest = ${function:Invoke-FabricApiRequest}
 # Script-level constants the extracted functions read (storage-access-trusted-workspace.ps1).
 $FabricManagementEndpoint = 'https://api.fabric.microsoft.com'
@@ -526,7 +528,6 @@ Assert-Equal -Expected 2 -Actual $script:SqlAttempts `
 Remove-Variable -Scope Script -Name LakehouseQueryExecutor -ErrorAction SilentlyContinue
 Remove-Item function:Start-Sleep -ErrorAction SilentlyContinue
 
-. (Join-Path $PSScriptRoot '../../utilities/python-runtime.ps1')
 $hlsRepoRoot = Join-Path ([IO.Path]::GetTempPath()) ('hls-missing-venv-' + [guid]::NewGuid().ToString('N'))
 $script:UnexpectedPythonCalls = 0
 function python { $script:UnexpectedPythonCalls++; $global:LASTEXITCODE = 0; '42' }

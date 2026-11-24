@@ -56,3 +56,32 @@ function Initialize-PythonVenv {
     if (-not (Test-SupportedPythonRuntime -Runtime $runtime -Windows $Windows)) { return $null }
     return $runtime
 }
+
+# msodbcsql18 on macOS loads libssl from Homebrew's opt/openssl, but it supports
+# OpenSSL 1.0-3.x only. When opt/openssl points at OpenSSL 4, return the
+# openssl@3 library directory so callers can put it on DYLD_LIBRARY_PATH.
+function Get-OdbcOpenSslLibraryPath {
+    if (-not $IsMacOS) { return $null }
+    foreach ($prefix in @('/opt/homebrew', '/usr/local')) {
+        if (-not (Test-Path "$prefix/lib/libmsodbcsql.18.dylib")) { continue }
+        if (Test-Path "$prefix/opt/openssl/lib/libssl.3.dylib") { return $null }
+        $lib = "$prefix/opt/openssl@3/lib"
+        if (Test-Path "$lib/libssl.3.dylib") { return $lib }
+    }
+    return $null
+}
+
+# Run a script block with the ODBC-compatible OpenSSL first on DYLD_LIBRARY_PATH.
+function Invoke-WithOdbcOpenSsl {
+    param([Parameter(Mandatory)][scriptblock]$ScriptBlock)
+
+    $lib = Get-OdbcOpenSslLibraryPath
+    if (-not $lib) { return & $ScriptBlock }
+    $saved = $env:DYLD_LIBRARY_PATH
+    try {
+        $env:DYLD_LIBRARY_PATH = if ($saved) { "${lib}:$saved" } else { $lib }
+        return & $ScriptBlock
+    } finally {
+        $env:DYLD_LIBRARY_PATH = $saved
+    }
+}

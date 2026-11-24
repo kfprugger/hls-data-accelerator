@@ -512,6 +512,15 @@ function Test-Prerequisites {
         Write-Host "  ⚠ Setup-managed Python venv not found" -ForegroundColor Yellow
     }
 
+    # 6b. Phase 3 counts Bronze rows through msodbcsql18, which cannot use OpenSSL 4.
+    if ($IsMacOS) {
+        $odbcPrefix = @('/opt/homebrew', '/usr/local') | Where-Object { Test-Path "$_/lib/libmsodbcsql.18.dylib" } | Select-Object -First 1
+        if ($odbcPrefix -and -not (Test-Path "$odbcPrefix/opt/openssl/lib/libssl.3.dylib") -and -not (Get-OdbcOpenSslLibraryPath)) {
+            $failures += "ODBC Driver 18 needs OpenSSL 3, but $odbcPrefix/opt/openssl is a different major version. Run: brew install openssl@3"
+            Write-Host "  ✗ ODBC Driver 18 cannot load a supported OpenSSL" -ForegroundColor Red
+        }
+    }
+
     # 7. Git (needed for Phase 3 — DICOM toolkit)
     try {
         $gitVer = git --version 2>$null
@@ -1546,7 +1555,7 @@ for row in cur.fetchall():
     print(cols)
 conn.close()
 "@
-            $result = $pyScript | & $script:deploymentPython - 2>&1
+            $result = Invoke-WithOdbcOpenSsl { $pyScript | & $script:deploymentPython - 2>&1 }
             Remove-Item Env:\_DIAG_SQL_TOKEN -ErrorAction SilentlyContinue
             Remove-Item Env:\_DIAG_SQL_QUERY -ErrorAction SilentlyContinue
             return $result
