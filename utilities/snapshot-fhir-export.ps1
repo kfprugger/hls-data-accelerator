@@ -28,12 +28,22 @@ if ($ReuseSnapshot) {
 if ($source.Count -lt 1) { throw 'FHIR export is empty; refusing to start HDS ingestion without a Databricks snapshot.' }
 az storage container create --account-name $account --name fhir-export-databricks --auth-mode login --only-show-errors -o none
 if ($LASTEXITCODE -ne 0) { throw 'Cannot create snapshot container. Storage Blob Data Contributor is required.' }
+# Empty the previous snapshot through the DFS API. azcopy remove on the blob endpoint deletes the
+# files but fails the HNS folder deletes (CompletedWithErrors), which blocked every rerun.
+$topLevel = az storage fs file list --file-system fhir-export-databricks --account-name $account --auth-mode login --recursive false --query '[].{name:name,dir:isDirectory}' -o json --only-show-errors
+if ($LASTEXITCODE -ne 0) { throw 'Cannot list the previous Databricks snapshot; ingestion remains blocked.' }
+foreach ($path in @($topLevel | ConvertFrom-Json)) {
+    if ($path.dir) {
+        az storage fs directory delete --file-system fhir-export-databricks --name $path.name --account-name $account --auth-mode login --yes --only-show-errors -o none
+    } else {
+        az storage fs file delete --file-system fhir-export-databricks --path $path.name --account-name $account --auth-mode login --yes --only-show-errors -o none
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Cannot empty the previous Databricks snapshot ($($path.name)); ingestion remains blocked." }
+}
+if (@(Get-BlobManifest 'fhir-export-databricks').Count) { throw 'Databricks snapshot container is not empty; ingestion remains blocked.' }
 $previousLogin = $env:AZCOPY_AUTO_LOGIN_TYPE
 try {
     $env:AZCOPY_AUTO_LOGIN_TYPE = 'AZCLI'
-    azcopy remove "https://$account.blob.core.windows.net/fhir-export-databricks/*" --recursive=true --output-level=essential
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot empty the previous Databricks snapshot; ingestion remains blocked.' }
-    if (@(Get-BlobManifest 'fhir-export-databricks').Count) { throw 'Databricks snapshot container is not empty; ingestion remains blocked.' }
     azcopy copy "https://$account.blob.core.windows.net/fhir-export/*" "https://$account.blob.core.windows.net/fhir-export-databricks" --recursive=true --overwrite=true --check-length=true --output-level=essential
     if ($LASTEXITCODE -ne 0) { throw 'Server-side Databricks export snapshot failed; ingestion remains blocked.' }
 } finally {
