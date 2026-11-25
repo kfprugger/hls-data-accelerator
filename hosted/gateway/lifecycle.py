@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import secrets
+import time
 from contextlib import suppress
 from datetime import timedelta
 
@@ -17,6 +18,9 @@ from .policy import Settings, User, proxy_headers, reaper_decision, timestamp, u
 log = logging.getLogger("hls.gateway")
 # The OHIF webpack production build peaks above 4 GiB; 4 vCPU / 8 GiB is the Consumption maximum.
 SANDBOX_RESOURCES = {"cpu": 4.0, "memory": "8Gi"}
+# Single revision mode keeps the old revision serving for 1-2 minutes after begin_update returns.
+ROLL_TIMEOUT_SECONDS = 600
+ROLL_POLL_SECONDS = 5
 
 
 class BusyError(Exception):
@@ -133,6 +137,24 @@ class AzureApps:
         self.client.container_apps.begin_update(
             self.settings.resource_group, name, {"properties": {"template": template}},
         ).result()
+        self.wait_for_single_revision(name)
+
+    def wait_for_single_revision(self, name):
+        # A run started on the outgoing revision is SIGTERMed when ACA deactivates it
+        # (med-1125, 2026-11-25), so the sandbox is not ready until only the latest is active.
+        latest = self.get(name)["properties"]["latestRevisionName"]
+        deadline = time.monotonic() + ROLL_TIMEOUT_SECONDS
+        while True:
+            revisions = self.client.container_apps_revisions.list_revisions(self.settings.resource_group, name)
+            stale = [
+                revision["name"] for revision in (r.as_dict() for r in revisions)
+                if revision["name"] != latest and revision.get("properties", {}).get("active")
+            ]
+            if not stale:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{name}: revisions {stale} still active {ROLL_TIMEOUT_SECONDS}s after rolling to {latest}")
+            time.sleep(ROLL_POLL_SECONDS)
 
     def restart(self, name):
         revisions = self.client.container_apps_revisions.list_revisions(self.settings.resource_group, name)

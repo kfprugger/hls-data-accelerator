@@ -4,13 +4,15 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
-from azure.mgmt.appcontainers.models import ContainerApp
+from azure.mgmt.appcontainers.models import ContainerApp, Revision
 from fastapi.testclient import TestClient
 
+from hosted.gateway import lifecycle
 from hosted.gateway.app import create_app
 from hosted.gateway.lifecycle import (
     ActiveRunsError, ActivityUnavailableError, AzureApps, BusyError, SandboxManager,
@@ -251,6 +253,41 @@ def test_image_roll_only_when_activity_confirms_no_runs(settings, active, roll):
         assert not manager.tasks
         await manager.http.aclose()
     asyncio.run(scenario())
+
+
+class RollingRevisions:
+    """Old revision stays active for `drain` polls after the update, as ACA single-revision mode does."""
+
+    def __init__(self, drain):
+        self.drain, self.polls = drain, 0
+
+    def list_revisions(self, resource_group, name):
+        self.polls += 1
+        old_active = self.polls <= self.drain
+        return [
+            Revision({"name": f"{name}--0000004", "properties": {"active": old_active}}),
+            Revision({"name": f"{name}--0000005", "properties": {"active": True}}),
+        ]
+
+
+@pytest.mark.parametrize("drain,finishes", [(0, True), (3, True), (10_000, False)])
+def test_image_update_waits_until_old_revision_is_inactive(settings, monkeypatch, drain, finishes):
+    # med-1125: a run admitted while the outgoing revision still served was SIGTERMed 7 s later.
+    clock = [0.0]
+    monkeypatch.setattr(lifecycle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    apps = object.__new__(AzureApps)
+    apps.settings = settings
+    revisions = RollingRevisions(drain)
+    apps.client = SimpleNamespace(container_apps_revisions=revisions)
+    apps.get = lambda name: {"properties": {"latestRevisionName": f"{name}--0000005"}}
+    if finishes:
+        apps.wait_for_single_revision(USER.app_name)
+        assert revisions.polls == drain + 1
+    else:
+        with pytest.raises(TimeoutError, match="0000004"):
+            apps.wait_for_single_revision(USER.app_name)
+        assert clock[0] >= lifecycle.ROLL_TIMEOUT_SECONDS
 
 
 def test_last_seen_writes_at_most_once_per_minute(settings, monkeypatch):
