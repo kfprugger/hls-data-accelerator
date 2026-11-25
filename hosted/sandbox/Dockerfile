@@ -21,7 +21,9 @@ ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCOD
     AZURE_EXTENSION_DIR=/opt/azure-cli-extensions AZURE_CORE_COLLECT_TELEMETRY=no \
     AZURE_CORE_LOGIN_EXPERIENCE_V2=off AZURE_BICEP_USE_BINARY_FROM_PATH=true \
     DATABRICKS_AUTH_TYPE=azure-cli WARDFLOW_ROOT=/app/wardflow
+# The node image's /usr/local/bin/yarn is a symlink into /opt/yarn-v*; copy both or yarn dangles.
 COPY --from=node /usr/local/ /usr/local/
+COPY --from=node /opt/ /opt/
 RUN test "$TARGETARCH" = amd64 \
  && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg git bash jq unzip tar libicu72 libssl3 libgssapi-krb5-2 unixodbc \
  && curl -fsSL https://packages.microsoft.com/config/debian/12/packages-microsoft-prod.deb -o /tmp/microsoft.deb \
