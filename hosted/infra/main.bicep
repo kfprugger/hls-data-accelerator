@@ -14,10 +14,14 @@ param deployGateway bool = true
 @description('First register the custom domain with Disabled binding; enable only after public DNS resolves.')
 param enableManagedCertificate bool = false
 
+@description('Suffix for the globally unique ACR, storage and Key Vault names. Empty keeps the original jbatl.dev names.')
+@maxLength(6)
+param nameSuffix string = ''
+
 var acrPullRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
-  name: 'acrhlsdeployer'
+  name: 'acrhlsdeployer${nameSuffix}'
   location: location
   sku: { name: 'Basic' }
   properties: { adminUserEnabled: false }
@@ -40,7 +44,7 @@ resource sandboxIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-
 var mcapsPolicyExemption = { SecurityControl: 'Ignore' }
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
-  name: 'sthlsdeployer'
+  name: 'sthlsdeployer${nameSuffix}'
   location: location
   tags: mcapsPolicyExemption
   kind: 'StorageV2'
@@ -75,7 +79,7 @@ resource sandboxTable 'Microsoft.Storage/storageAccounts/tableServices/tables@20
 }
 
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
-  name: 'kv-hls-deployer'
+  name: empty(nameSuffix) ? 'kv-hls-deployer' : 'kv-hls-deployer-${nameSuffix}'
   location: location
   tags: mcapsPolicyExemption
   properties: {

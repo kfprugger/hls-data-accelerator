@@ -1,8 +1,12 @@
 #Requires -Version 7.2
 [CmdletBinding()]
 param(
-    [string]$SubscriptionId = '0525a464-e087-4084-a24e-a90396a83c15',
-    [string]$TenantId = 'c77e97fc-1859-4575-8c8b-53d74bc35a63',
+    # Home moved from jbatl.dev (subscription 0525a464, disabled 2026-11) to BrakeKat Azure-brakekat.
+    [string]$SubscriptionId = '9bbee190-dc61-4c58-ab47-1275cb04018f',
+    [string]$TenantId = '8d038e6a-9b7d-4cb8-bbcf-e84dff156478',
+    # Suffix for the globally unique ACR, storage and Key Vault names; '' is the original jbatl.dev set.
+    [ValidatePattern('^[a-z0-9]{0,6}$')]
+    [string]$NameSuffix = 'bk',
     [string]$ResourceGroup = 'rg-hls-deployer',
     [string]$Location = 'westus2',
     [string]$WardflowPath = '~/git/.worktrees/wardflow-jb-dev',
@@ -22,8 +26,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repoRoot = Split-Path $PSScriptRoot -Parent
 $githubRepo = 'kfprugger/hls-data-accelerator'
-$registry = 'acrhlsdeployer'
-$vault = 'kv-hls-deployer'
+$registry = "acrhlsdeployer$NameSuffix"
+$vault = if ($NameSuffix) { "kv-hls-deployer-$NameSuffix" } else { 'kv-hls-deployer' }
 $groupId = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
 $registryId = "$groupId/providers/Microsoft.ContainerRegistry/registries/$registry"
 $vaultId = "$groupId/providers/Microsoft.KeyVault/vaults/$vault"
@@ -169,7 +173,7 @@ function Deploy-Infrastructure([bool]$Gateway, [string]$Domain = '', [bool]$Cert
         sandboxImage = @{ value = $sandboxImage }; clientId = @{ value = [string]$ClientId }
         allowedUsers = @{ value = $AllowedUsers }; allowedTenants = @{ value = $AllowedTenants }
         deployGateway = @{ value = $Gateway }; customDomain = @{ value = $Domain }
-        enableManagedCertificate = @{ value = $Certificate }
+        enableManagedCertificate = @{ value = $Certificate }; nameSuffix = @{ value = $NameSuffix }
     }
     $parameterFile = Join-Path ([IO.Path]::GetTempPath()) "hls-parameters-$([Guid]::NewGuid().ToString('N')).json"
     try {

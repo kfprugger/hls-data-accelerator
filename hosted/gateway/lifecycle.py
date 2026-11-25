@@ -91,7 +91,7 @@ class AzureApps:
                 "configuration": {
                     "activeRevisionsMode": "Single",
                     "ingress": {"external": False, "targetPort": 7071, "transport": "auto", "allowInsecure": False},
-                    "registries": [{"server": "acrhlsdeployer.azurecr.io", "identity": settings.sandbox_identity_id}],
+                    "registries": [{"server": settings.sandbox_image.split("/", 1)[0], "identity": settings.sandbox_identity_id}],
                     "secrets": [{"name": "gateway-key", "value": row["gateway_key"]}],
                 },
                 "template": {
