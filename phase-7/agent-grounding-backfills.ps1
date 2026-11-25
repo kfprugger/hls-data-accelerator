@@ -446,7 +446,7 @@ claims_events
     Invoke-ImagingAgentGrounding -KustoUri $KustoUri -DatabaseName $DatabaseName -KustoHeaders $KustoHeaders
     Invoke-ClinicalAgentGrounding -KustoUri $KustoUri -DatabaseName $DatabaseName -KustoHeaders $KustoHeaders
     foreach ($entry in $commands) {
-        if (-not (Invoke-KustoMgmt -Command $entry.Command -Label $entry.Label -KustoUri $KustoUri -DatabaseName $DatabaseName -KustoHeaders $KustoHeaders)) {
+        if (-not (Invoke-KustoMgmt -Command $entry.Command -Label $entry.Label -KustoUri $KustoUri -DatabaseName $DatabaseName -KustoHeaders $KustoHeaders -Attempts 4)) {
             throw "Agent grounding deployment failed: $($entry.Label)"
         }
     }

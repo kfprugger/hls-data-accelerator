@@ -90,23 +90,35 @@ function Invoke-KustoMgmt {
         [string]$Label,
         [string]$KustoUri,
         [string]$DatabaseName,
-        [hashtable]$KustoHeaders
+        [hashtable]$KustoHeaders,
+        # Functions over a just-created OneLake shortcut can fail validation with General_BadRequest until the
+        # shortcut schema propagates (med-1125: agent_PayerPrioritySummary), so callers may allow retries.
+        [int]$Attempts = 1,
+        [int]$RetryDelaySeconds = 20
     )
     $body = @{ db = $DatabaseName; csl = $Command } | ConvertTo-Json -Depth 4 -Compress
-    try {
-        $null = Invoke-RestMethod -Uri "$KustoUri/v1/rest/mgmt" -Headers $KustoHeaders -Method POST -Body $body
-        Write-Host "  ✓ $Label" -ForegroundColor Green
-        return $true
-    } catch {
-        $errBody = $_.ErrorDetails.Message
-        try { $parsed = $errBody | ConvertFrom-Json; $msg = $parsed.error.message } catch { $msg = $errBody }
-        if ($msg -match "already exists") {
-            Write-Host "  ✓ $Label (already exists)" -ForegroundColor Yellow
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            $null = Invoke-RestMethod -Uri "$KustoUri/v1/rest/mgmt" -Headers $KustoHeaders -Method POST -Body $body
+            Write-Host "  ✓ $Label" -ForegroundColor Green
             return $true
+        } catch {
+            $errBody = $_.ErrorDetails.Message
+            try { $parsed = $errBody | ConvertFrom-Json; $msg = $parsed.error.message } catch { $msg = $errBody }
+            if (-not $msg) { $msg = $_.Exception.Message }
+            if ($msg -match "already exists") {
+                Write-Host "  ✓ $Label (already exists)" -ForegroundColor Yellow
+                return $true
+            }
+            if ($attempt -lt $Attempts) {
+                Write-Warning "$Label attempt $attempt/$Attempts did not succeed; retrying in $RetryDelaySeconds s: $msg"
+                Start-Sleep -Seconds $RetryDelaySeconds
+                continue
+            }
+            Write-Host "  ✗ $Label" -ForegroundColor Red
+            Write-Host "    $msg" -ForegroundColor DarkRed
+            return $false
         }
-        Write-Host "  ✗ $Label" -ForegroundColor Red
-        if ($msg) { Write-Host "    $msg" -ForegroundColor DarkRed } else { Write-Host "    $($_.Exception.Message)" -ForegroundColor DarkRed }
-        return $false
     }
 }
 
