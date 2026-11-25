@@ -221,7 +221,7 @@ def test_container_contract_survives_sdk_serialization(settings):
     assert config["secrets"] == [{"name": "gateway-key", "value": "private-key"}]
     assert template["scale"] == {"minReplicas": 1, "maxReplicas": 1}
     container = template["containers"][0]
-    assert container["resources"] == {"cpu": 2, "memory": "4Gi"}
+    assert container["resources"] == {"cpu": 4.0, "memory": "8Gi"}
     assert container["volumeMounts"] == [
         {"volumeName": "sandboxes", "mountPath": "/data", "subPath": USER.key},
         {"volumeName": "sandboxes", "mountPath": "/data-share"},
