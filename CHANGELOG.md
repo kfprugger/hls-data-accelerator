@@ -2,6 +2,13 @@
 
 ## [Unreleased] — May 28, 2026
 
+### Hosted add-on reruns (2026-11-26)
+
+- **Fixed** Databricks bundle deploys failing with `error downloading Terraform: unable to verify checksums signature: openpgp: key expired`. Databricks CLI 0.278.0 does not know the bundle's `engine: direct`, so it fell back to Terraform and its expired embedded HashiCorp key. The sandbox now pins CLI 1.17.0 (port of `9d61f3a`).
+- **Fixed** hosted Rayfin deploys failing with `rayfin/functions is not deploy-ready ... Required file missing: host.json`. `host.json` was gitignored for `rayfin-health-command-center` and `rayfin-imaging`, so the image had none. It is now committed; it holds no secrets.
+- **Fixed** `rayfin-health-command-center` redeploys failing with `409 Schema drift detected`. `publication.sql` no longer adds a check constraint to a Rayfin entity table, and drops the one earlier runs added.
+- **Fixed** add-on reruns running stale source. The add-on working copy is refreshed on every run; deployment state files are kept.
+
 ### Demo enrichment capacity resume (2026-11-11)
 
 - **Fixed** `synthea/apply_demo_enrichment.py` hiding a failed capacity resume. When the workspace capacity is paused, the `outreach` and `sdoh` modes resume it through ARM. The resume request ignored its exit code and had no timeout, so a denied resume waited 240 s and then reported only "Workspace must be assigned to an active Fabric capacity". The request now times out after 120 s, and a failed request stops the run with the Azure CLI error. The runner's other Azure CLI calls use the same 120 s timeout.
