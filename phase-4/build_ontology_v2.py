@@ -6,13 +6,14 @@ import argparse
 import base64
 import json
 import uuid
+from datetime import datetime, timezone
 
 
 def _tag(seed: str) -> str:
     return str(uuid.uuid5(uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8"), seed))
 
 
-def _table_tmdl(table_name: str, columns: list[tuple[str, str, str]]) -> str:
+def _table_tmdl(table_name: str, columns: list[tuple[str, str, str]], annotations: list[tuple[str, str]]) -> str:
     lines = [
         f"table {table_name}",
         f"\tlineageTag: {_tag(f'table:{table_name}')}",
@@ -35,6 +36,8 @@ def _table_tmdl(table_name: str, columns: list[tuple[str, str, str]]) -> str:
         "\t\t\texpressionSource: DatabaseQuery",
         "",
     ])
+    for key, value in annotations:
+        lines.extend([f"\t\tannotation {key} = {value}", ""])
     return "\n".join(lines)
 
 
@@ -71,11 +74,28 @@ def build_ontology_v2_parts(
     ontology_name: str,
     sql_endpoint: str,
     sql_endpoint_id: str,
+    source: dict[str, str],
     include_fhir: bool = True,
     include_dicom: bool = True,
     include_telemetry: bool = True,
     include_gold: bool = False,
+    pinned_at_utc: str | None = None,
 ) -> dict:
+    # The portal identifies a partition's Fabric item from these ONT_ annotations, not from the
+    # Sql.Database expression. Without them every entity is "Ineligible" for graph materialization
+    # and a data agent cannot resolve the ontology's underlying source to query
+    # (microsoft/skills-for-fabric#107). They survive updateDefinition only with the DatabaseQuery form.
+    pinned = pinned_at_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    annotations = [
+        ("ONT_WorkspaceId", source["workspace_id"]),
+        ("ONT_ItemId", source["lakehouse_id"]),
+        ("ONT_ItemKind", "Lakehouse"),
+        ("ONT_ItemName", source["lakehouse_name"]),
+        ("ONT_WorkspaceName", source["workspace_name"]),
+        ("ONT_SqlEndpoint", sql_endpoint),
+        ("ONT_SqlDatabase", source["lakehouse_name"]),
+        ("ONT_PinnedAtUtc", pinned),
+    ]
     tables: list[tuple[str, list[tuple[str, str, str]]]] = []
     entities: list[tuple[str, str, str | None, str | None, list[tuple[str, str, str]]]] = []
     tom_rels: list[tuple[str, str, str]] = []
@@ -335,7 +355,7 @@ def build_ontology_v2_parts(
     for tbl_name, cols in tables:
         parts.append({
             "path": f"tables/{tbl_name}.tmdl",
-            "payload": _b64(_table_tmdl(tbl_name, cols)),
+            "payload": _b64(_table_tmdl(tbl_name, cols, annotations)),
             "payloadType": "InlineBase64",
         })
 
@@ -471,6 +491,10 @@ def main() -> None:
     parser.add_argument("--ontology-name", required=True)
     parser.add_argument("--sql-endpoint", required=True)
     parser.add_argument("--sql-endpoint-id", required=True)
+    parser.add_argument("--workspace-id", required=True)
+    parser.add_argument("--workspace-name", required=True)
+    parser.add_argument("--lakehouse-id", required=True)
+    parser.add_argument("--lakehouse-name", required=True)
     parser.add_argument("--include-fhir", action="store_true")
     parser.add_argument("--include-dicom", action="store_true")
     parser.add_argument("--include-telemetry", action="store_true")
@@ -481,6 +505,12 @@ def main() -> None:
         ontology_name=args.ontology_name,
         sql_endpoint=args.sql_endpoint,
         sql_endpoint_id=args.sql_endpoint_id,
+        source={
+            "workspace_id": args.workspace_id,
+            "workspace_name": args.workspace_name,
+            "lakehouse_id": args.lakehouse_id,
+            "lakehouse_name": args.lakehouse_name,
+        },
         include_fhir=args.include_fhir,
         include_dicom=args.include_dicom,
         include_telemetry=args.include_telemetry,

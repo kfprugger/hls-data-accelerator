@@ -12,6 +12,12 @@
 - **Fixed** the hosted `rayfin-imaging` add-on failing at "seed Patient 360 silos and shortcuts" with `ModuleNotFoundError: No module named 'pyarrow'`. The seed script runs with the sandbox interpreter, which had no `pyarrow`. `hosted/sandbox/addon-requirements.txt` now installs `pyarrow==26.0.1`.
 - **Fixed** the Rayfin add-on never writing its app URLs to the cardiology Container App. The sync called an undefined `az` helper, so it logged `Could not sync Rayfin URLs to cardiology Container App: name 'az' is not defined` and left `CALDOVA_RAYFIN_*_URL` empty. It now uses `az_json`.
 
+### Ontology v2 graph and Data Agent ontology queries (2026-11-26)
+
+- **Fixed** the DevicePayerOntology GraphModel staying empty after the move to Ontology v2 (TMDL). `d21c38e` removed graph population and refresh. `phase-4/ontology_v2_graph.py` now builds the GraphModel definition (node types, data sources, edge key columns) from the ontology TMDL, `phase-4/deploy-graph-model.py` reads the v2 definition, and `phase-4/deploy-ontology.ps1` runs one `RefreshGraph` job.
+- **Fixed** every v2 ontology entity showing as Ineligible. Fabric finds the source item of a table from `ONT_*` partition annotations, not from the `Sql.Database` expression ([skills-for-fabric#107](https://github.com/microsoft/skills-for-fabric/issues/107)). `phase-4/build_ontology_v2.py` now writes them. Existing ontologies get them only with `deploy-ontology.ps1 -ReplaceExisting`.
+- **Fixed** the Healthcare Graph Agent and Payer Ops Triage answering "the ontology is not exposed" for every ontology question. A Data Agent queries an ontology with SQL against the lakehouse tables behind it, and those tables were not selected on the agents' Reporting Gold source. `phase-7/deploy-payer-rti.ps1` now reads the tables that DevicePayerOntology binds to Gold and selects them too. A DevicePayerOntology without `ONT_ItemId` bindings stops the deployment with the rebuild command.
+
 ### Demo enrichment capacity resume (2026-11-11)
 
 - **Fixed** `synthea/apply_demo_enrichment.py` hiding a failed capacity resume. When the workspace capacity is paused, the `outreach` and `sdoh` modes resume it through ARM. The resume request ignored its exit code and had no timeout, so a denied resume waited 240 s and then reported only "Workspace must be assigned to an active Fabric capacity". The request now times out after 120 s, and a failed request stops the run with the Azure CLI error. The runner's other Azure CLI calls use the same 120 s timeout.

@@ -149,10 +149,21 @@ def list_items(az: Az, ws_id: str) -> list[dict]:
     return data.get("value", [])
 
 
-def _dax(az: Az, model_id: str, query: str):
+def _dax(az: Az, model_id: str, query: str, tries: int = 3):
     body = {"queries": [{"query": query}], "serializerSettings": {"includeNulls": True}}
-    st, data = http("POST", f"{PBI_API}/datasets/{model_id}/executeQueries",
-                    az.token(PBI_RESOURCE), body)
+    last_err = None
+    for attempt in range(tries):
+        try:
+            st, data = http("POST", f"{PBI_API}/datasets/{model_id}/executeQueries",
+                            az.token(PBI_RESOURCE), body)
+            break
+        except Exception as e:
+            # transient transport blips (SSL EOF, reset, cold Direct Lake read timeout): retry, then record
+            last_err = f"transport error: {str(e)[:120]}"
+            if attempt < tries - 1:
+                time.sleep(5 * (attempt + 1))
+    else:
+        return None, last_err
     if st != 200:
         return None, json.dumps(data)[:300]
     try:

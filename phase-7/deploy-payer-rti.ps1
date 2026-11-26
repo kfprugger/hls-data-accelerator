@@ -334,6 +334,54 @@ function Sync-LakehouseSqlEndpointTables {
     Write-Host "  ✓ $Label SQL endpoint metadata synced: $($RequiredTables.Count) required tables visible" -ForegroundColor Green
 }
 
+function Get-OntologyLakehouseTables {
+    # A Data Agent answers ontology questions with SQL against the lakehouse tables behind
+    # the ontology, so the agent's lakehouse source must also select those tables. With
+    # only the ontology attached, the agent reports that the ontology is not queryable.
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$OntologyName,
+        [Parameter(Mandatory)][string]$LakehouseId
+    )
+    $ontology = (Invoke-FabricApi -Endpoint "/workspaces/$WorkspaceId/ontologies").value |
+        Where-Object { $_.displayName -eq $OntologyName } | Select-Object -First 1
+    if (-not $ontology) { return @() }
+    $headers = @{ Authorization = "Bearer $(Get-FabricAccessToken)"; "Content-Type" = "application/json" }
+    $response = Invoke-WebRequest -Method POST `
+        -Uri "$FabricApiBase/workspaces/$WorkspaceId/ontologies/$($ontology.id)/getDefinition" `
+        -Headers $headers -Body '{}' -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+    $result = $null
+    if ($response.StatusCode -eq 200) {
+        $result = $response.Content | ConvertFrom-Json
+    } elseif ($response.StatusCode -eq 202) {
+        $location = $response.Headers["Location"]
+        if ($location -is [array]) { $location = $location[0] }
+        if (-not $location) { throw "$OntologyName getDefinition returned 202 without a Location header" }
+        for ($attempt = 1; $attempt -le 60 -and -not $result; $attempt++) {
+            Start-Sleep 5
+            $headers.Authorization = "Bearer $(Get-FabricAccessToken)"
+            $operation = Invoke-RestMethod -Uri $location -Headers $headers -Method GET -TimeoutSec 120 -ErrorAction Stop
+            if ($operation.status -eq "Failed") { throw "$OntologyName getDefinition failed: $($operation.error.message)" }
+            if ($operation.status -eq "Succeeded") {
+                $result = Invoke-RestMethod -Uri "$location/result" -Headers $headers -Method GET -TimeoutSec 120 -ErrorAction Stop
+            }
+        }
+        if (-not $result) { throw "$OntologyName getDefinition did not complete within 5 minutes" }
+    } else {
+        throw "$OntologyName getDefinition returned HTTP $($response.StatusCode)"
+    }
+    $tables = @(foreach ($part in @($result.definition.parts)) {
+        if ($part.path -notlike 'tables/*.tmdl') { continue }
+        $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($part.payload))
+        if ($text -notmatch "(?m)^\s*annotation ONT_ItemId = $([regex]::Escape($LakehouseId))\s*$") { continue }
+        if ($text -match '(?m)^\s*entityName:\s*(\S+)\s*$') { $Matches[1] }
+    })
+    if ($tables.Count -eq 0) {
+        throw "$OntologyName binds no tables to lakehouse $LakehouseId through ONT_ItemId annotations. Rebuild it with phase-4/deploy-ontology.ps1 -ReplaceExisting."
+    }
+    return @($tables | Sort-Object -Unique)
+}
+
 . (Join-Path $PSScriptRoot '../utilities/data-agent-selection.ps1')
 
 function Deploy-DataAgent {
@@ -1075,6 +1123,10 @@ $graphDataSources = @((New-KqlDatasource -DisplayName $kqlDbName -KqlDbId $kqlDb
 $goldUnavailableInstruction = ""
 if ($goldLh) {
     $goldTables = @('fact_claim','dim_payer','care_gaps','agg_high_cost_claimants','readmission_risk_scores')
+    if (-not $SkipSnapshotMaterialization) {
+        # Both agents attach DevicePayerOntology below; they need its Gold backing tables to query it.
+        $goldTables = @($goldTables + (Get-OntologyLakehouseTables -WorkspaceId $workspaceId -OntologyName "DevicePayerOntology" -LakehouseId $goldLh.id) | Select-Object -Unique)
+    }
     Sync-LakehouseSqlEndpointTables -WorkspaceId $workspaceId -LakehouseId $goldLh.id -Label 'Reporting Gold' -RequiredTables $goldTables
     $payerDataSources += (New-LakehouseDatasource -DisplayName $goldLh.displayName -LakehouseId $goldLh.id -WorkspaceId $workspaceId -Tables $goldTables -FewShots $goldFewShots -Instructions "PRIMARY source for historical and analytical facts: claims, paid/billed amounts, payer categories, care gaps, high-cost cohorts, and readmission risk. For mixed questions query Gold and KQL separately and label each result.")
     $graphDataSources += (New-LakehouseDatasource -DisplayName $goldLh.displayName -LakehouseId $goldLh.id -WorkspaceId $workspaceId -Tables $goldTables -FewShots $goldFewShots -Instructions "Use Reporting Gold only to enrich ontology entities with historical claims, paid amounts, payer category, care gaps, high-cost cohort, and readmission risk. Do not infer graph relationships from table co-occurrence.")
