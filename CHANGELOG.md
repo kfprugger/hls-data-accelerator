@@ -9,6 +9,7 @@
 - **Fixed** `rayfin-health-command-center` redeploys failing with `409 Schema drift detected`. `publication.sql` no longer adds a check constraint to a Rayfin entity table, and drops the one earlier runs added.
 - **Fixed** add-on reruns running stale source. The add-on working copy is refreshed on every run; deployment state files are kept.
 - **Fixed** a fresh Databricks stream workflow failing its first freshness gate with `no Bronze events ingested`. The first triggered run sets `starting_offsets=latest` checkpoints at the same moment it reads, so it can see zero events. `06-run-and-gate.sh` now waits 30 s and retries the gate once, only for that error (port of `8f6b532`).
+- **Fixed** the hosted `rayfin-imaging` add-on failing at "seed Patient 360 silos and shortcuts" with `ModuleNotFoundError: No module named 'pyarrow'`. The seed script runs with the sandbox interpreter, which had no `pyarrow`. `hosted/sandbox/addon-requirements.txt` now installs `pyarrow==26.0.1`.
 
 ### Demo enrichment capacity resume (2026-11-11)
 

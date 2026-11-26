@@ -3,3 +3,5 @@
 # refresh is passed --since; mssql-python is deliberately not required.
 # Rayfin add-on runner edits fabric.yaml and rayfin.yml.
 PyYAML==6.0.2
+# rayfin-imaging pipeline/seed_patient360_silos.py writes Parquet with the sandbox interpreter.
+pyarrow==26.0.1
