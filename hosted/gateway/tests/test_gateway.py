@@ -229,7 +229,7 @@ def test_container_contract_survives_sdk_serialization(settings):
         {"volumeName": "sandboxes", "mountPath": "/data-share"},
     ]
     assert template["volumes"] == [{"name": "sandboxes", "storageType": "AzureFile", "storageName": "sandboxes",
-                                    "mountOptions": "uid=10001,gid=10001,dir_mode=0750,file_mode=0640,nobrl,mfsymlinks,cache=strict"}]
+                                    "mountOptions": "uid=10001,gid=10001,dir_mode=0750,file_mode=0750,nobrl,mfsymlinks,cache=strict"}]
     env = {entry["name"]: entry for entry in container["env"]}
     assert env["HLS_GATEWAY_KEY"] == {"name": "HLS_GATEWAY_KEY", "secretRef": "gateway-key"}
     assert env["HLS_HOSTED"]["value"] == "1"
@@ -288,6 +288,27 @@ def test_image_update_waits_until_old_revision_is_inactive(settings, monkeypatch
         with pytest.raises(TimeoutError, match="0000004"):
             apps.wait_for_single_revision(USER.app_name)
         assert clock[0] >= lifecycle.ROLL_TIMEOUT_SECONDS
+
+
+def test_image_update_reapplies_volume_mount_options(settings):
+    # med-1125: a live sandbox kept file_mode=0640, so add-on npm installs could not run binaries on /data.
+    apps = object.__new__(AzureApps)
+    apps.settings = settings
+    sent = []
+    apps.client = SimpleNamespace(container_apps=SimpleNamespace(
+        begin_update=lambda rg, name, body: sent.append(body) or SimpleNamespace(result=lambda: None)))
+    apps.wait_for_single_revision = lambda name: None
+    live = {"properties": {"template": {
+        "revisionSuffix": "kmp21ia",
+        "containers": [{"name": "sandbox", "image": "old"}],
+        "volumes": [{"name": "sandboxes", "storageType": "AzureFile", "storageName": "sandboxes",
+                     "mountOptions": "uid=10001,gid=10001,dir_mode=0750,file_mode=0640,nobrl,mfsymlinks,cache=strict"}],
+    }}}
+    apps.update_image(USER.app_name, live)
+    template = sent[0]["properties"]["template"]
+    assert template["volumes"][0]["mountOptions"] == "uid=10001,gid=10001,dir_mode=0750,file_mode=0750,nobrl,mfsymlinks,cache=strict"
+    assert template["containers"][0]["image"] == settings.sandbox_image
+    assert "revisionSuffix" not in template
 
 
 def test_last_seen_writes_at_most_once_per_minute(settings, monkeypatch):
