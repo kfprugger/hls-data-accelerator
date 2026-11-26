@@ -1129,7 +1129,9 @@ if ($goldLh) {
     }
     Sync-LakehouseSqlEndpointTables -WorkspaceId $workspaceId -LakehouseId $goldLh.id -Label 'Reporting Gold' -RequiredTables $goldTables
     $payerDataSources += (New-LakehouseDatasource -DisplayName $goldLh.displayName -LakehouseId $goldLh.id -WorkspaceId $workspaceId -Tables $goldTables -FewShots $goldFewShots -Instructions "PRIMARY source for historical and analytical facts: claims, paid/billed amounts, payer categories, care gaps, high-cost cohorts, and readmission risk. For mixed questions query Gold and KQL separately and label each result.")
-    $graphDataSources += (New-LakehouseDatasource -DisplayName $goldLh.displayName -LakehouseId $goldLh.id -WorkspaceId $workspaceId -Tables $goldTables -FewShots $goldFewShots -Instructions "Use Reporting Gold only to enrich ontology entities with historical claims, paid amounts, payer category, care gaps, high-cost cohort, and readmission risk. Do not infer graph relationships from table co-occurrence.")
+    # DevicePayerOntology v2 is context only: the agent answers ontology questions with SQL over these
+    # bound Gold tables, so Gold must allow relationship joins along the ontology's keys.
+    $graphDataSources += (New-LakehouseDatasource -DisplayName $goldLh.displayName -LakehouseId $goldLh.id -WorkspaceId $workspaceId -Tables $goldTables -FewShots $goldFewShots -Instructions "Gold holds the tables bound to DevicePayerOntology. Use it for ontology entity and relationship answers (join on the ontology's relationship keys) and for historical claims, paid amounts, payer category, care gaps, high-cost cohort, and readmission risk.")
 } else {
     $goldUnavailableInstruction = " Gold Lakehouse was not available at deployment time; say history enrichment is unavailable."
 }
@@ -1276,10 +1278,11 @@ if (-not $SkipGraphAgent) {
     $graphCountRule = "Ontology graph counts must come from an aggregate count query over the ontology with no sampling and no LIMIT. Never report the number of rows an example query returns as the total. Present examples separately from counts.`n`n"
     $graphOntologyRouter = @"
 ONTOLOGY-FIRST ROUTING — HIGHEST PRIORITY:
-- DevicePayerOntology is the primary source for every entity, relationship, path, graph, connected-context, trace, traverse, and cross-domain question. You MUST call the ontology runtime for those questions. Never substitute agent_cross_domain_context or another KQL snapshot for a requested ontology traversal.
-- Use MasimoEventhouse only to enrich ontology entities with current/live telemetry, alerts, claim events, fraud scores, or the current worklist.
-- Use healthcare1_reporting_gold only to enrich ontology entities with historical claim amounts, payer categories, care gaps, high-cost cohorts, and readmission risk.
-- For mixed questions, first obtain identifiers and relationships from DevicePayerOntology, then query KQL and/or Gold separately with those identifiers. State which source produced each part of the answer.
+- DevicePayerOntology defines every entity, relationship, path, trace, and cross-domain question. Its entities are bound to tables in healthcare1_reporting_gold, such as PatientOntology, DeviceOntology, DeviceAssociation, fact_claim, dim_payer, and care_gaps.
+- Answer ontology questions with SQL against those bound Gold tables, following the ontology bindings. An entity count is a COUNT over the entity's table. A relationship count is a COUNT over the rows that join on the relationship's key columns; for example, linkedToDevice is DeviceAssociation rows joined to DeviceOntology on DeviceAssociation.device_ref = DeviceOntology.idOrig. Name DevicePayerOntology as the source of these answers.
+- Never substitute agent_cross_domain_context or another KQL snapshot for an ontology question.
+- Use MasimoEventhouse only for current/live telemetry, alerts, claim events, fraud scores, or the current worklist.
+- For mixed questions, answer the ontology part first, then query MasimoEventhouse separately. State which source produced each part of the answer.
 
 "@
     $graphInstructions = if ($SkipSnapshotMaterialization) {
