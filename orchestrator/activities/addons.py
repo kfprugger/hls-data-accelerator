@@ -451,9 +451,11 @@ class AddonRunner:
             raise RuntimeError("; ".join(failures))
 
     def working_copy(self, source, name):
+        # Refresh source on every run: a copy made once kept a rerun on the image's old SQL
+        # (med-1125 `hls_${ENVIRONMENT}`). Ignored paths are never copied, so the existing
+        # deployment state in them (.state, .databricks, .deployments.json) survives.
         target = self.work / name
-        if not target.exists():
-            shutil.copytree(source, target, ignore=shutil.ignore_patterns("node_modules", "dist", ".git", ".env*", ".state", ".databricks", ".deployments.json", "*.tsbuildinfo", ".temp"))
+        shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("node_modules", "dist", ".git", ".env*", ".state", ".databricks", ".deployments.json", "*.tsbuildinfo", ".temp"))
         return target
 
     async def databricks(self, fresh_export=False):

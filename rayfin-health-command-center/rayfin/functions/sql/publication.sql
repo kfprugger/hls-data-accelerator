@@ -36,9 +36,11 @@ IF COL_LENGTH(N'dbo.SyncRuns', N'expectedVersion') IS NULL
     ALTER TABLE dbo.SyncRuns ADD expectedVersion int NULL;
 IF COL_LENGTH(N'dbo.SyncRuns', N'publishedVersion') IS NULL
     ALTER TABLE dbo.SyncRuns ADD publishedVersion int NULL;
-IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.PublishedSnapshots') AND name = N'CK_PublishedSnapshots_Singleton')
-    ALTER TABLE dbo.PublishedSnapshots WITH CHECK ADD CONSTRAINT CK_PublishedSnapshots_Singleton
-        CHECK (id = '00000000-0000-0000-0000-000000000001' AND version > 0 AND ISJSON(payloadJson) = 1);
+-- No extra constraints on Rayfin entity tables: the AppBackend rejects every later `rayfin up` with
+-- 409 "Schema drift detected" (med-1125). PublishHealthSnapshot writes only the fixed singleton id with
+-- version >= 1 after ValidateHealthSnapshot checks ISJSON, and direct writes are denied below.
+IF EXISTS (SELECT 1 FROM sys.check_constraints WHERE parent_object_id = OBJECT_ID(N'dbo.PublishedSnapshots') AND name = N'CK_PublishedSnapshots_Singleton')
+    ALTER TABLE dbo.PublishedSnapshots DROP CONSTRAINT CK_PublishedSnapshots_Singleton;
 IF DATABASE_PRINCIPAL_ID(N'health_snapshot_writer') IS NULL
     CREATE ROLE health_snapshot_writer AUTHORIZATION dbo;
 IF OBJECT_ID(N'dbo.SnapshotWriters', N'U') IS NULL

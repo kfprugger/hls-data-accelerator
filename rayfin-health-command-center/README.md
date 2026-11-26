@@ -128,7 +128,9 @@ database's discovered connection properties. Never put access tokens in app
 configuration. Verify permissions and the published audit with
 `inspect-publication.sql`; the opt-in live integration scenario requires distinct
 app-identity, viewer, and observer tokens, an enrolled `SQL_PUBLISHER_EMAIL`, and
-an actual Gold snapshot.
+an actual Gold snapshot. Do not add constraints, indexes or columns to entity tables
+outside `rayfin/data`: the AppBackend then rejects every later `rayfin up` with
+`409 Schema drift detected`.
 
 The hosted orchestrator's Rayfin add-on automates that setup in an isolated app
 copy. `scripts/configure-publication.mjs` uses the pinned Functions `tedious`
