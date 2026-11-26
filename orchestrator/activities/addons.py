@@ -827,7 +827,7 @@ class AddonRunner:
                     f"CALDOVA_RAYFIN_COMMAND_CENTER_URL={result.get('rayfin-health-command-center', '')}",
                     f"CALDOVA_RAYFIN_CLINICAL_TRIAGE_URL={result.get('rayfin-clinical-triage-app', '')}",
                 ]
-                await asyncio.to_thread(az, cfg, "containerapp", "update", "-g", cardio_res["resourceGroup"], "-n", cardio_prefix + "-app", "--set-env-vars", *env_args)
+                await asyncio.to_thread(az_json, cfg, "containerapp", "update", "-g", cardio_res["resourceGroup"], "-n", cardio_prefix + "-app", "--set-env-vars", *env_args)
             except Exception as exc:
                 self.log(f"Could not sync Rayfin URLs to cardiology Container App: {exc}", "warn")
         return result
