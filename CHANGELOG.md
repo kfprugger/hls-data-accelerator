@@ -11,6 +11,7 @@
 - **Fixed** a fresh Databricks stream workflow failing its first freshness gate with `no Bronze events ingested`. The first triggered run sets `starting_offsets=latest` checkpoints at the same moment it reads, so it can see zero events. `06-run-and-gate.sh` now waits 30 s and retries the gate once, only for that error (port of `8f6b532`).
 - **Fixed** the hosted `rayfin-imaging` add-on failing at "seed Patient 360 silos and shortcuts" with `ModuleNotFoundError: No module named 'pyarrow'`. The seed script runs with the sandbox interpreter, which had no `pyarrow`. `hosted/sandbox/addon-requirements.txt` now installs `pyarrow==26.0.1`.
 - **Fixed** the Rayfin add-on never writing its app URLs to the cardiology Container App. The sync called an undefined `az` helper, so it logged `Could not sync Rayfin URLs to cardiology Container App: name 'az' is not defined` and left `CALDOVA_RAYFIN_*_URL` empty. It now uses `az_json`.
+- **Fixed** `hosted/Deploy-HostedOrchestrator.ps1` failing with `The property 'name' cannot be found on this object` on a gateway that has no custom domain yet, such as the first `hls.jbatl.dev` binding after the move to BrakeKat. A null `customDomains` no longer enters the strict-mode `Where-Object` filter.
 
 ### Ontology v2 graph and Data Agent ontology queries (2026-11-26)
 

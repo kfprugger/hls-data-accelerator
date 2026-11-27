@@ -401,8 +401,11 @@ if ($SkipInfra) {
     $boundDomain = ''
     $boundCertificate = $false
     if ($existingApp -and $CustomDomain) {
-        $binding = @($existingApp.properties.configuration.ingress['customDomains'] | Where-Object { $_.name -eq $CustomDomain -and $_.bindingType -eq 'SniEnabled' })
-        if ($binding.Count) { $boundDomain = $CustomDomain; $boundCertificate = $true }
+        # A gateway without custom domains returns null here; piping $null would fail strict mode on $_.name.
+        $domains = $existingApp.properties.configuration.ingress['customDomains']
+        if ($domains -and @($domains | Where-Object { $_.name -eq $CustomDomain -and $_.bindingType -eq 'SniEnabled' }).Count) {
+            $boundDomain = $CustomDomain; $boundCertificate = $true
+        }
     }
     $outputs = Deploy-Infrastructure $true $boundDomain $boundCertificate
     Wait-GatewayHealth $outputs.gatewayFqdn.value 10 -CheckRevision
