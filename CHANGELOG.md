@@ -12,6 +12,7 @@
 - **Fixed** the hosted `rayfin-imaging` add-on failing at "seed Patient 360 silos and shortcuts" with `ModuleNotFoundError: No module named 'pyarrow'`. The seed script runs with the sandbox interpreter, which had no `pyarrow`. `hosted/sandbox/addon-requirements.txt` now installs `pyarrow==26.0.1`.
 - **Fixed** the Rayfin add-on never writing its app URLs to the cardiology Container App. The sync called an undefined `az` helper, so it logged `Could not sync Rayfin URLs to cardiology Container App: name 'az' is not defined` and left `CALDOVA_RAYFIN_*_URL` empty. It now uses `az_json`.
 - **Fixed** `hosted/Deploy-HostedOrchestrator.ps1` failing with `The property 'name' cannot be found on this object` on a gateway that has no custom domain yet, such as the first `hls.jbatl.dev` binding after the move to BrakeKat. A null `customDomains` no longer enters the strict-mode `Where-Object` filter.
+- **Fixed** Phase 3 HDS source deployment failing with `HDS source setup wave failed: environment: 500 Server Error` on `POST /workspaces/{id}/environments` right after the Fabric capacity resumed (med-1127). Environment creation now retries a 5xx up to three times, and checks for an already created environment by name before each retry so it never creates a duplicate.
 
 ### Ontology v2 graph and Data Agent ontology queries (2026-11-26)
 

@@ -896,5 +896,52 @@ class HdsSourceTests(unittest.TestCase):
         self.assertEqual(uploaded, {"Files/hds-build-artifacts/config.json": 2})
 
 
+class EnvironmentCreateRetryTests(unittest.TestCase):
+    """A transient Fabric 500 on environment create must not fail the HDS wave or duplicate the item."""
+
+    class _Fabric:
+        def __init__(self, posts, created_despite_error=False):
+            self.posts = list(posts)
+            self.post_count = 0
+            self.created_despite_error = created_despite_error
+            self.failed_once = False
+
+        def request_raw(self, method, endpoint, body=None, max_retries=3, **_):
+            self.post_count += 1
+            status = self.posts.pop(0)
+            if status >= 400:
+                self.failed_once = True
+                raise hds.requests.HTTPError(response=SimpleNamespace(status_code=status))
+            return _Response(201, {"id": "env-new", "displayName": body["displayName"]})
+
+        def find_item(self, _workspace_id, name, item_type):
+            if self.created_despite_error and self.failed_once:
+                return {"id": "env-committed", "displayName": name, "type": item_type}
+            return None
+
+    def test_retries_after_500_when_no_item_exists(self):
+        fabric = self._Fabric([500, 201])
+        with patch.object(hds.time, "sleep"), patch.object(hds, "_event"):
+            created = hds._create_environment(fabric, "ws", hds.ENVIRONMENT_NAME)
+        self.assertEqual(created["id"], "env-new")
+        self.assertEqual(fabric.post_count, 2)
+
+    def test_returns_committed_item_instead_of_posting_again(self):
+        fabric = self._Fabric([500, 201], created_despite_error=True)
+        with patch.object(hds.time, "sleep"), patch.object(hds, "_event"):
+            created = hds._create_environment(fabric, "ws", hds.ENVIRONMENT_NAME)
+        self.assertEqual(created["id"], "env-committed")
+        self.assertEqual(fabric.post_count, 1)
+
+    def test_client_errors_and_exhausted_retries_raise(self):
+        with patch.object(hds.time, "sleep"), patch.object(hds, "_event"):
+            with self.assertRaises(hds.requests.HTTPError):
+                hds._create_environment(self._Fabric([400]), "ws", hds.ENVIRONMENT_NAME)
+            fabric = self._Fabric([500, 500, 500, 500])
+            with self.assertRaises(hds.requests.HTTPError):
+                hds._create_environment(fabric, "ws", hds.ENVIRONMENT_NAME)
+        self.assertEqual(fabric.post_count, 4)
+
+
 if __name__ == "__main__":
     unittest.main()

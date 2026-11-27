@@ -1025,6 +1025,37 @@ def _environment_payload_matches(
     return published_hashes == desired_hashes
 
 
+def _create_environment(fabric: FabricClient, workspace_id: str, environment_name: str) -> dict[str, Any]:
+    """Create the environment, retrying Fabric 5xx only after proving no item was created.
+
+    The Fabric client never retries a POST, because a lost response can hide a committed
+    create. The environment name is unique in the workspace, so a lookup makes a retry safe.
+    A freshly resumed capacity returned a transient 500 here on 2026-11-27.
+    """
+    attempts = 4
+    for attempt in range(1, attempts + 1):
+        try:
+            response = fabric.request_raw(
+                "POST",
+                f"/workspaces/{workspace_id}/environments",
+                {
+                    "displayName": environment_name,
+                    "description": "Healthcare libraries environment with HDS and DTT packages",
+                },
+            )
+            return response.json()
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else 0
+            if status < 500 or attempt == attempts:
+                raise
+            _event("environment", "running", f"Environment create returned HTTP {status}; retry {attempt}/{attempts - 1}")
+            time.sleep(15 * attempt)
+            existing = fabric.find_item(workspace_id, environment_name, "Environment")
+            if existing is not None:
+                return existing
+    raise RuntimeError("unreachable")
+
+
 def _deploy_environment(
     fabric: FabricClient,
     workspace_id: str,
@@ -1034,15 +1065,7 @@ def _deploy_environment(
     environment_name = ENVIRONMENT_NAME
     environment = fabric.find_item(workspace_id, environment_name, "Environment")
     if environment is None:
-        response = fabric.request_raw(
-            "POST",
-            f"/workspaces/{workspace_id}/environments",
-            {
-                "displayName": environment_name,
-                "description": "Healthcare libraries environment with HDS and DTT packages",
-            },
-        )
-        environment = response.json()
+        environment = _create_environment(fabric, workspace_id, environment_name)
     environment_id = str(environment["id"])
     base_endpoint = f"/workspaces/{workspace_id}/environments/{environment_id}"
     library_root = build_root / ARTIFACT_ROOT_NAME / LIBRARY_RELATIVE_PATH
@@ -1070,15 +1093,7 @@ def _deploy_environment(
             raise
         _event("environment", "running", f"Replacing inaccessible environment item: {environment_id}")
         fabric.delete_item(workspace_id, environment_id)
-        response = fabric.request_raw(
-            "POST",
-            f"/workspaces/{workspace_id}/environments",
-            {
-                "displayName": environment_name,
-                "description": "Healthcare libraries environment with HDS and DTT packages",
-            },
-        )
-        environment = response.json()
+        environment = _create_environment(fabric, workspace_id, environment_name)
         environment_id = str(environment["id"])
         base_endpoint = f"/workspaces/{workspace_id}/environments/{environment_id}"
         details = environment
