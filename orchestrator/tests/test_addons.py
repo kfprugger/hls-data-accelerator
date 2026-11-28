@@ -235,6 +235,51 @@ class FreshDatabricksExportTests(unittest.IsolatedAsyncioTestCase):
         assignment = runner.command.await_args_list[2].args[1]
         self.assertEqual(assignment[:5], ["databricks", "metastores", "assign", "7405609633265528", "metastore"])
 
+    async def test_empty_metastore_list_uses_a_sibling_workspace_in_the_same_region(self):
+        runner = object.__new__(addons.AddonRunner)
+        runner.config = {"resource_group_name": "rg", "expected_subscription_id": "subscription", "location": "westus2"}
+        runner.azure = []
+        hosts = []
+
+        async def command(title, args, cwd=None, env=None, capture=False, input_text=None):
+            if args[:3] == ["databricks", "metastores", "current"]:
+                return '{"metastore_id":"metastore"}' if hosts and hosts[-1] == "assigned" else (_ for _ in ()).throw(RuntimeError("No metastore assigned"))
+            if args[:3] == ["databricks", "metastores", "list"]:
+                return "{}"
+            if args[:3] == ["databricks", "metastores", "summary"]:
+                hosts.append(env["DATABRICKS_HOST"])
+                region = "eastus2" if "east" in env["DATABRICKS_HOST"] else "westus2"
+                return json.dumps({"metastore_id": f"metastore-{region}", "region": region})
+            if args[:3] == ["databricks", "metastores", "assign"]:
+                hosts.append("assigned")
+                return ""
+            raise AssertionError(args)
+        runner.command = AsyncMock(side_effect=command)
+        workspaces = {
+            "new": {"location": "westus2", "workspaceId": "111", "url": "adb-new.azuredatabricks.net"},
+            "old": {"location": "westus2", "workspaceId": "222", "url": "adb-old.azuredatabricks.net"},
+            "east": {"location": "eastus2", "workspaceId": "333", "url": "adb-east.azuredatabricks.net"},
+        }
+
+        def az(_config, *args):
+            if args[:2] == ("resource", "list") and "--query" in args:
+                return [f"/ws/{name}" for name in workspaces]
+            if args[:2] == ("resource", "list"):
+                return [{"id": "/ws/new"}]
+            if args[:2] == ("resource", "show"):
+                name = args[-1].rsplit("/", 1)[-1]
+                ws = workspaces[name]
+                return {"name": name, "location": ws["location"],
+                        "properties": {"workspaceId": ws["workspaceId"], "workspaceUrl": ws["url"]}}
+            raise AssertionError(args)
+
+        with patch.object(addons, "az_json", side_effect=az):
+            await runner.ensure_metastore({"DATABRICKS_HOST": "https://adb-new.azuredatabricks.net"}, Path("unused"))
+
+        self.assertEqual(hosts[0], "https://adb-old.azuredatabricks.net")
+        assignment = next(c.args[1] for c in runner.command.await_args_list if c.args[1][:3] == ["databricks", "metastores", "assign"])
+        self.assertEqual(assignment[:5], ["databricks", "metastores", "assign", "111", "metastore-westus2"])
+
     async def test_a_failing_addon_does_not_prevent_the_others_from_running(self):
         runner = object.__new__(addons.AddonRunner)
         runner.deployment = {"customStatus": {}, "output": {"phases": [], "resources": {}}}

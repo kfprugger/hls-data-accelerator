@@ -650,6 +650,33 @@ class AddonRunner:
                     "The completed base deployment is unaffected.") from exc
             raise
 
+    async def sibling_metastores(self, env, root, location):
+        """Find the regional metastore through Databricks workspaces already assigned to it.
+
+        The workspace-level list API returns nothing to a metastore owner who is not an account
+        admin (med-1127, 2026-11-28), yet that owner may still assign the metastore to a new workspace.
+        """
+        own_host = (env.get("DATABRICKS_HOST") or "").rstrip("/").lower()
+        ids = await asyncio.to_thread(az_json, self.config, "resource", "list",
+                                      "--resource-type", "Microsoft.Databricks/workspaces", "--query", "[].id")
+        found = {}
+        for resource_id in ids or []:
+            detail = await asyncio.to_thread(az_json, self.config, "resource", "show", "--ids", resource_id)
+            url = (detail.get("properties") or {}).get("workspaceUrl")
+            region = str(detail.get("location", "")).replace(" ", "").lower()
+            if not url or region != location.lower() or f"https://{url}".lower() == own_host:
+                continue
+            try:
+                summary = json.loads(await self.command(
+                    f"Read Unity Catalog metastore of {detail.get('name', url)}",
+                    ["databricks", "metastores", "summary", "-o", "json"],
+                    root, {**env, "DATABRICKS_HOST": f"https://{url}"}, capture=True))
+            except (RuntimeError, ValueError):
+                continue
+            if summary.get("metastore_id") and str(summary.get("region", "")).replace(" ", "").lower() == location.lower():
+                found[summary["metastore_id"]] = summary
+        return list(found.values())
+
     async def ensure_metastore(self, env, root, variables=None, save_env=None, load_foundation=None, scripts=None):
         async def assigned():
             try:
@@ -666,7 +693,10 @@ class AddonRunner:
                 data = json.loads(await self.command("List available Unity Catalog metastores", ["databricks", "metastores", "list", "-o", "json"], root, env, capture=True))
                 candidates = data if isinstance(data, list) else data.get("metastores", [])
                 ws_loc = (variables or {}).get("DATABRICKS_WORKSPACE_LOCATION") or self.config["location"]
-                metastore = require_one([m for m in candidates if m.get("region", "").replace(" ", "").lower() == ws_loc.lower()], "regional Databricks metastore")
+                regional = [m for m in candidates if m.get("region", "").replace(" ", "").lower() == ws_loc.lower()]
+                if not regional:
+                    regional = await self.sibling_metastores(env, root, ws_loc)
+                metastore = require_one(regional, "regional Databricks metastore")
                 metastore_id = metastore["metastore_id"]
                 dbx = self.resource("Microsoft.Databricks/workspaces") if any(r["type"].lower() == "microsoft.databricks/workspaces" for r in self.azure) else require_one(await asyncio.to_thread(
                     az_json, self.config, "resource", "list", "-g", self.config["resource_group_name"],
