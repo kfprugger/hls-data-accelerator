@@ -23,9 +23,9 @@ ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCOD
     AZURE_EXTENSION_DIR=/opt/azure-cli-extensions AZURE_CORE_COLLECT_TELEMETRY=no \
     AZURE_CORE_LOGIN_EXPERIENCE_V2=off AZURE_BICEP_USE_BINARY_FROM_PATH=true \
     DATABRICKS_AUTH_TYPE=azure-cli WARDFLOW_ROOT=/app/wardflow
+# The node image's /usr/local/bin/yarn is a symlink into /opt/yarn-v*; copy both or yarn dangles.
 COPY --from=node /usr/local/ /usr/local/
-# Node's yarn executable is a symlink into /opt, which /usr/local alone does not include.
-COPY --from=node /opt/yarn-v1.22.22/ /opt/yarn-v1.22.22/
+COPY --from=node /opt/ /opt/
 # build-essential, pkg-config and libsecret-1-dev: Rayfin apps' npm ci compiles the native keytar module
 # (a transitive dev dependency of @azure/msal-node-extensions), which node-gyp cannot build without them.
 RUN test "$TARGETARCH" = amd64 \

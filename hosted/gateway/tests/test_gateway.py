@@ -4,13 +4,15 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
-from azure.mgmt.appcontainers.models import ContainerApp
+from azure.mgmt.appcontainers.models import ContainerApp, Revision
 from fastapi.testclient import TestClient
 
+from hosted.gateway import lifecycle
 from hosted.gateway.app import create_app
 from hosted.gateway.lifecycle import (
     ActiveRunsError, ActivityUnavailableError, AzureApps, BusyError, SandboxManager,
@@ -232,13 +234,13 @@ def test_container_contract_survives_sdk_serialization(settings):
     assert config["secrets"] == [{"name": "gateway-key", "value": "private-key"}]
     assert template["scale"] == {"minReplicas": 1, "maxReplicas": 1}
     container = template["containers"][0]
-    assert container["resources"] == {"cpu": 2, "memory": "4Gi"}
+    assert container["resources"] == {"cpu": 4.0, "memory": "8Gi"}
     assert container["volumeMounts"] == [
         {"volumeName": "sandboxes", "mountPath": "/data", "subPath": USER.key},
         {"volumeName": "sandboxes", "mountPath": "/data-share"},
     ]
     assert template["volumes"] == [{"name": "sandboxes", "storageType": "AzureFile", "storageName": "sandboxes",
-                                    "mountOptions": "uid=10001,gid=10001,dir_mode=0750,file_mode=0640,nobrl,mfsymlinks,cache=strict"}]
+                                    "mountOptions": "uid=10001,gid=10001,dir_mode=0750,file_mode=0750,nobrl,mfsymlinks,cache=strict"}]
     env = {entry["name"]: entry for entry in container["env"]}
     assert env["HLS_GATEWAY_KEY"] == {"name": "HLS_GATEWAY_KEY", "secretRef": "gateway-key"}
     assert env["HLS_HOSTED"]["value"] == "1"
@@ -262,6 +264,62 @@ def test_image_roll_only_when_activity_confirms_no_runs(settings, active, roll):
         assert not manager.tasks
         await manager.http.aclose()
     asyncio.run(scenario())
+
+
+class RollingRevisions:
+    """Old revision stays active for `drain` polls after the update, as ACA single-revision mode does."""
+
+    def __init__(self, drain):
+        self.drain, self.polls = drain, 0
+
+    def list_revisions(self, resource_group, name):
+        self.polls += 1
+        old_active = self.polls <= self.drain
+        return [
+            Revision({"name": f"{name}--0000004", "properties": {"active": old_active}}),
+            Revision({"name": f"{name}--0000005", "properties": {"active": True}}),
+        ]
+
+
+@pytest.mark.parametrize("drain,finishes", [(0, True), (3, True), (10_000, False)])
+def test_image_update_waits_until_old_revision_is_inactive(settings, monkeypatch, drain, finishes):
+    # med-1125: a run admitted while the outgoing revision still served was SIGTERMed 7 s later.
+    clock = [0.0]
+    monkeypatch.setattr(lifecycle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(lifecycle.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    apps = object.__new__(AzureApps)
+    apps.settings = settings
+    revisions = RollingRevisions(drain)
+    apps.client = SimpleNamespace(container_apps_revisions=revisions)
+    apps.get = lambda name: {"properties": {"latestRevisionName": f"{name}--0000005"}}
+    if finishes:
+        apps.wait_for_single_revision(USER.app_name)
+        assert revisions.polls == drain + 1
+    else:
+        with pytest.raises(TimeoutError, match="0000004"):
+            apps.wait_for_single_revision(USER.app_name)
+        assert clock[0] >= lifecycle.ROLL_TIMEOUT_SECONDS
+
+
+def test_image_update_reapplies_volume_mount_options(settings):
+    # med-1125: a live sandbox kept file_mode=0640, so add-on npm installs could not run binaries on /data.
+    apps = object.__new__(AzureApps)
+    apps.settings = settings
+    sent = []
+    apps.client = SimpleNamespace(container_apps=SimpleNamespace(
+        begin_update=lambda rg, name, body: sent.append(body) or SimpleNamespace(result=lambda: None)))
+    apps.wait_for_single_revision = lambda name: None
+    live = {"properties": {"template": {
+        "revisionSuffix": "kmp21ia",
+        "containers": [{"name": "sandbox", "image": "old"}],
+        "volumes": [{"name": "sandboxes", "storageType": "AzureFile", "storageName": "sandboxes",
+                     "mountOptions": "uid=10001,gid=10001,dir_mode=0750,file_mode=0640,nobrl,mfsymlinks,cache=strict"}],
+    }}}
+    apps.update_image(USER.app_name, live)
+    template = sent[0]["properties"]["template"]
+    assert template["volumes"][0]["mountOptions"] == "uid=10001,gid=10001,dir_mode=0750,file_mode=0750,nobrl,mfsymlinks,cache=strict"
+    assert template["containers"][0]["image"] == settings.sandbox_image
+    assert "revisionSuffix" not in template
 
 
 def test_last_seen_writes_at_most_once_per_minute(settings, monkeypatch):

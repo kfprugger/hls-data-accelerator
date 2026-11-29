@@ -286,4 +286,25 @@ $missingError = Get-FakeDeployError $goldContract
 Assert-True ($missingError -like "DataAgent native table selection failed for $($script:fakeAgentName):*fact_claim*") "A table still missing after one re-attach must fail the deployment; got '$missingError'."
 Assert-True (-not $script:fabric.Published) 'A table still missing after one re-attach must leave the agent unpublished.'
 
+# Agents that carry DevicePayerOntology select the Gold tables the ontology binds through ONT_ItemId.
+$ontologyHelper = $deployScript.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-OntologyLakehouseTables' }, $true)
+Assert-True ($null -ne $ontologyHelper) 'deploy-payer-rti.ps1 must define Get-OntologyLakehouseTables.'
+. ([scriptblock]::Create($ontologyHelper.Extent.Text))
+$FabricApiBase = 'https://fabric.test/v1'
+function Get-FabricAccessToken { 'token' }
+function Invoke-FabricApi { param([string]$Method = 'GET', [string]$Endpoint) [pscustomobject]@{ value = @([pscustomobject]@{ displayName = 'DevicePayerOntology'; id = 'ont-1' }) } }
+function New-TablePart([string]$Name, [string]$ItemId) {
+    $text = "table $Name`n`tpartition $Name = entity`n`t`tsource`n`t`t`tentityName: $Name`n`t`t`tschemaName: dbo`n"
+    if ($ItemId) { $text += "`t`tannotation ONT_ItemId = $ItemId`n" }
+    @{ path = "tables/$Name.tmdl"; payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($text)) }
+}
+$script:ontologyParts = @((New-TablePart 'PatientOntology' 'gold-lh'), (New-TablePart 'DeviceAssociation' 'gold-lh'), (New-TablePart 'SilverOnly' 'silver-lh'))
+function Invoke-WebRequest { [pscustomobject]@{ StatusCode = 200; Content = (@{ definition = @{ parts = $script:ontologyParts } } | ConvertTo-Json -Depth 5) } }
+$ontologyTables = @(Get-OntologyLakehouseTables -WorkspaceId 'ws-1' -OntologyName 'DevicePayerOntology' -LakehouseId 'gold-lh')
+Assert-Equal -Expected 'DeviceAssociation,PatientOntology' -Actual ($ontologyTables -join ',') -Message 'Only tables bound to the Gold lakehouse should be selected.'
+$script:ontologyParts = @((New-TablePart 'PatientOntology' $null))
+$unboundError = ''
+try { $null = Get-OntologyLakehouseTables -WorkspaceId 'ws-1' -OntologyName 'DevicePayerOntology' -LakehouseId 'gold-lh' } catch { $unboundError = $_.Exception.Message }
+Assert-True ($unboundError -like '*-ReplaceExisting*') 'An ontology without ONT_ItemId bindings must fail with the rebuild instruction.'
+
 Write-Host 'Data Agent table selection tests passed.'

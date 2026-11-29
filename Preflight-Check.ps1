@@ -302,6 +302,33 @@ if ($azCliAccount -and $azCliAccount.id) {
         Write-Host "  ✗ ARM access check failed" -ForegroundColor Red
     }
 
+    # A disabled subscription still allows reads, so the ARM check above passes,
+    # but the first write fails with ReadOnlyDisabledSubscription. Check the state
+    # of the deployment subscription and the Fabric capacity subscription.
+    $stateTargets = [ordered]@{ "Deployment subscription" = $targetSubId }
+    if ($CapacitySubscriptionId -and $CapacitySubscriptionId -ne $targetSubId) {
+        $stateTargets["Capacity subscription"] = $CapacitySubscriptionId
+    }
+    foreach ($label in $stateTargets.Keys) {
+        $subId = $stateTargets[$label]
+        $state = if ($subId -eq $targetSubId -and $subInfo.state) { $subInfo.state } else {
+            az rest --method get --url "https://management.azure.com/subscriptions/${subId}?api-version=2022-12-01" --query state -o tsv 2>$null
+        }
+        if ($state -eq "Enabled") {
+            $checks += @{ name = "$label State"; status = "pass"; detail = "$subId is Enabled" }
+            Write-Host "  ✓ ${label}: Enabled" -ForegroundColor Green
+        } elseif ($state -in @("Disabled", "Deleted", "Expired")) {
+            $checks += @{ name = "$label State"; status = "fail"; detail = "$subId is $state (read-only)" }
+            $failures += "$label $subId is $state. Azure blocks every write until it is re-enabled."
+            Write-Host "  ✗ ${label}: $state (read-only)" -ForegroundColor Red
+        } else {
+            $shown = if ($state) { $state } else { "unknown" }
+            $checks += @{ name = "$label State"; status = "warn"; detail = "$subId is $shown" }
+            $warnings += "$label $subId is $shown. It can become read-only during the deployment."
+            Write-Host "  ⚠ ${label}: $shown" -ForegroundColor Yellow
+        }
+    }
+
     try {
         $requiredProviders = @(
             "Microsoft.Resources",

@@ -9,6 +9,9 @@ import argparse
 import os
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ontology_v2_graph  # noqa: E402
+
 def get_fabric_token():
     az = shutil.which("az") or "az"
     res = subprocess.run([az, "account", "get-access-token", "--resource", "https://api.fabric.microsoft.com", "-o", "json"], capture_output=True, text=True)
@@ -72,147 +75,20 @@ def main():
     else:
         r.raise_for_status()
 
-    entities = {}
-    relationships = []
-    bindings = {}
-    contexts = {}
-    
-    for p in ont_def['definition']['parts']:
-        path = p['path']
-        payload = json.loads(base64.b64decode(p['payload']).decode('utf-8'))
-        
-        if path.startswith("EntityTypes/") and path.endswith("definition.json"):
-            entities[payload['id']] = payload
-        elif "DataBindings/" in path:
-            ent_id = path.split('/')[1]
-            bindings[ent_id] = payload
-        elif path.startswith("RelationshipTypes/") and path.endswith("definition.json"):
-            relationships.append(payload)
-        elif "Contextualizations/" in path:
-            rel_id = path.split('/')[1]
-            contexts[rel_id] = payload
-
-    nodeTypes = []
-    edgeTypes = []
-    nodeTables = []
-    edgeTables = []
-    dataSources = []
-    
-    ds_map = {}
-    
-    def get_ds_name(workspace_id, item_id, table_name):
-        key = f"{workspace_id}_{item_id}_{table_name}"
-        if key not in ds_map:
-            ds_name = f"ds_{len(ds_map)}"
-            ds_map[key] = ds_name
-            dataSources.append({
-                "name": ds_name,
-                "type": "DeltaTable",
-                "properties": {
-                    "path": f"abfss://{workspace_id}@onelake.dfs.fabric.microsoft.com/{item_id}/Tables/{table_name}"
-                }
-            })
-        return ds_map[key]
-
-    for ent_id, ent in entities.items():
-        bind = bindings.get(ent_id)
-        if not bind: continue
-        
-        cfg = bind.get("dataBindingConfiguration", {})
-        sourceProps = cfg.get("sourceTableProperties", {})
-        if sourceProps.get("sourceType") != "LakehouseTable":
-            continue
-            
-        ds_name = get_ds_name(sourceProps["workspaceId"], sourceProps["itemId"], sourceProps["sourceTableName"])
-        
-        props = []
-        prop_maps = []
-        for pb in cfg.get("propertyBindings", []):
-            spid = pb["targetPropertyId"]
-            scol = pb["sourceColumnName"]
-            prop_def = next((p for p in ent["properties"] if p["id"] == spid), None)
-            if prop_def:
-                t = prop_def.get("valueType", "String")
-                if t.lower() in ["bigint", "long", "integer", "int"]: t = "INT"
-                elif t.lower() in ["double", "float", "decimal"]: t = "FLOAT"
-                elif t.lower() in ["boolean"]: t = "BOOLEAN"
-                else: t = "STRING"
-                props.append({
-                    "name": prop_def["name"],
-                    "type": t
-                })
-                prop_maps.append({
-                    "propertyName": prop_def["name"],
-                    "sourceColumn": scol
-                })
-                
-        pk_prop_id = ent.get("entityIdParts", [])[0] if ent.get("entityIdParts") else None
-        pk_prop = next((p for p in ent["properties"] if p["id"] == pk_prop_id), None) if pk_prop_id else None
-        
-        nodeTypes.append({
-            "alias": ent["name"],
-            "labels": [ent["name"]],
-            "properties": props,
-            "primaryKeyProperties": [pk_prop["name"]] if pk_prop else []
-        })
-        
-        nodeTables.append({
-            "id": f"nt_{ent['name']}",
-            "nodeTypeAlias": ent["name"],
-            "dataSourceName": ds_name,
-            "propertyMappings": prop_maps
-        })
-
-    for rel in relationships:
-        ctx = contexts.get(rel["id"])
-        if not ctx: continue
-        
-        source_ent = entities.get(rel["source"]["entityTypeId"])
-        target_ent = entities.get(rel["target"]["entityTypeId"])
-        if not source_ent or not target_ent: continue
-        
-        if rel["source"]["entityTypeId"] not in bindings or bindings[rel["source"]["entityTypeId"]]["dataBindingConfiguration"]["sourceTableProperties"].get("sourceType") != "LakehouseTable": continue
-        if rel["target"]["entityTypeId"] not in bindings or bindings[rel["target"]["entityTypeId"]]["dataBindingConfiguration"]["sourceTableProperties"].get("sourceType") != "LakehouseTable": continue
-
-        table_props = ctx.get("dataBindingTable", {})
-        if table_props.get("sourceType") != "LakehouseTable": continue
-        
-        ds_name = get_ds_name(table_props["workspaceId"], table_props["itemId"], table_props["sourceTableName"])
-        
-        edgeTypes.append({
-            "alias": rel["name"],
-            "labels": [rel["name"]],
-            "properties": [],
-            "sourceNodeType": { "alias": source_ent["name"] },
-            "destinationNodeType": { "alias": target_ent["name"] }
-        })
-        
-        src_cols = [b["sourceColumnName"] for b in ctx.get("sourceKeyRefBindings", [])]
-        tgt_cols = [b["sourceColumnName"] for b in ctx.get("targetKeyRefBindings", [])]
-        
-        edgeTables.append({
-            "id": f"et_{rel['name']}",
-            "edgeTypeAlias": rel["name"],
-            "dataSourceName": ds_name,
-            "propertyMappings": [],
-            "sourceNodeKeyColumns": src_cols,
-            "destinationNodeKeyColumns": tgt_cols
-        })
-        
-    graphTypeJson = {
-        "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/graphIndex/definition/graphType/1.0.0/schema.json",
-        "nodeTypes": nodeTypes,
-        "edgeTypes": edgeTypes
-    }
-    dataSourcesJson = {
-        "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/graphIndex/definition/dataSources/1.0.0/schema.json",
-        "dataSources": dataSources
-    }
-    graphDefinitionJson = {
-        "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/graphIndex/definition/graphDefinition/1.0.0/schema.json",
-        "nodeTables": nodeTables,
-        "edgeTables": edgeTables
-    }
+    ontology_parts = {p['path']: base64.b64decode(p['payload']).decode('utf-8') for p in ont_def['definition']['parts']}
+    if not ontology_v2_graph.is_v2(ontology_parts):
+        raise RuntimeError("Ontology is not a v2 (TMDL) definition; redeploy it with deploy-ontology.ps1 before materializing its graph")
+    endpoint_id = ontology_v2_graph.sql_endpoint_id(ontology_parts)
+    r = requests.get(f"https://api.fabric.microsoft.com/v1/workspaces/{ws_id}/lakehouses", headers=headers, timeout=60)
+    r.raise_for_status()
+    lakehouse = next((lh for lh in r.json().get("value", [])
+                      if ((lh.get("properties") or {}).get("sqlEndpointProperties") or {}).get("id") == endpoint_id), None)
+    if not lakehouse:
+        raise RuntimeError(f"No lakehouse in workspace {ws_id} owns the ontology's SQL endpoint {endpoint_id}")
+    graph = ontology_v2_graph.build_graph_definition(ontology_parts, ws_id, lakehouse["id"], (lakehouse.get("properties") or {}).get("defaultSchema"))
+    graphTypeJson, dataSourcesJson, graphDefinitionJson = graph["graphType.json"], graph["dataSources.json"], graph["graphDefinition.json"]
+    nodeTypes, nodeTables = graphTypeJson["nodeTypes"], graphDefinitionJson["nodeTables"]
+    print(f"Graph from {lakehouse['displayName']}: {len(nodeTypes)} node types, {len(graphTypeJson['edgeTypes'])} edge types")
 
     print("Backing up GraphModel...")
     r = requests.post(f"https://api.fabric.microsoft.com/v1/workspaces/{ws_id}/items/{graph_id}/getDefinition", headers=headers, timeout=60)

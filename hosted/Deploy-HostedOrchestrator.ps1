@@ -489,7 +489,8 @@ if ($existingApp) {
     # Keep an existing custom-domain binding (read it from live when not given)
     if (-not $hasExplicitCustomDomain) {
         if ($existingApp.properties.configuration.ingress.PSObject.Properties['customDomains']) {
-            $existingDomains = @($existingApp.properties.configuration.ingress.customDomains)
+            # A gateway without custom domains returns null; @($null) has one null element under strict mode.
+            $existingDomains = @($existingApp.properties.configuration.ingress.customDomains | Where-Object { $_ })
             if ($existingDomains.Count -gt 0 -and $existingDomains[0].name) {
                 $CustomDomain = [string]$existingDomains[0].name
             }
@@ -759,8 +760,11 @@ if ($SkipInfra) {
     $boundDomain = ''
     $boundCertificate = $false
     if ($existingApp -and $CustomDomain -and $existingApp.properties.configuration.ingress.PSObject.Properties['customDomains']) {
-        $binding = @($existingApp.properties.configuration.ingress.customDomains | Where-Object { $_.name -eq $CustomDomain -and $_.bindingType -eq 'SniEnabled' })
-        if ($binding.Count) { $boundDomain = $CustomDomain; $boundCertificate = $true }
+        # A gateway without custom domains returns null here; piping $null would fail strict mode on $_.name.
+        $domains = $existingApp.properties.configuration.ingress.customDomains
+        if ($domains -and @($domains | Where-Object { $_.name -eq $CustomDomain -and $_.bindingType -eq 'SniEnabled' }).Count) {
+            $boundDomain = $CustomDomain; $boundCertificate = $true
+        }
     }
     $outputs = Deploy-Infrastructure $true $boundDomain $boundCertificate
     Wait-GatewayHealth $outputs.gatewayFqdn.value 10 -CheckRevision

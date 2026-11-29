@@ -5,7 +5,7 @@ import { useState, useEffect, useMemo, useRef, type PointerEvent as ReactPointer
 import { useNavigate } from "react-router-dom";
 
 
-import { startDeployment, listCapacities, checkExistingDeployment, resumeCapacity, pauseCapacity, listFhirRegions, listSubscriptions, listDeployments, getStageEtas, type DeploymentConfig, type FabricCapacity, type ExistingDeploymentInfo, type StageEta, type StageEtasResponse } from "../api";
+import { startDeployment, listCapacities, checkExistingDeployment, resumeCapacity, pauseCapacity, listFhirRegions, listSubscriptions, listDeployments, getStageEtas, continueFailedDeployment, type DeploymentConfig, type DeploymentSummary, type FabricCapacity, type ExistingDeploymentInfo, type StageEta, type StageEtasResponse } from "../api";
 import { startMockDeployment } from "../mockDeployment";
 import { useAppState } from "../AppState";
 import { HistoryInput } from "../components/HistoryInput";
@@ -665,6 +665,9 @@ export function DeployWizard() {
         });
     }, []);
     const hydratedTargetRef = useRef("");
+    const [priorDeployRuns, setPriorDeployRuns] = useState<DeploymentSummary[]>([]);
+    const [priorTeardownRuns, setPriorTeardownRuns] = useState<DeploymentSummary[]>([]);
+    const [continuingFailed, setContinuingFailed] = useState(false);
     useEffect(() => {
         const activeSub = (selectedSubscription || authContext?.cli.subscriptionId || authContext?.pwsh.subscriptionId || "").trim().toLowerCase();
         const activeTid = (subscriptions.find((item) => item.id === selectedSubscription)?.tenantId
@@ -693,6 +696,8 @@ export function DeployWizard() {
                 const cs = (d.customStatus ?? {}) as Record<string, unknown>;
                 return d.name !== "teardown_orchestrator" && cs.runType !== "teardown" && cs.runType !== "teardownBatch";
             });
+            setPriorDeployRuns(deployRuns);
+            setPriorTeardownRuns(deps.filter((d) => !deployRuns.includes(d)));
             const matchingRun = deployRuns.find((d) => {
                 const cs = (d.customStatus ?? {}) as Record<string, unknown>;
                 const dc = (cs.deployConfig ?? {}) as Partial<DeploymentConfig>;
@@ -762,6 +767,39 @@ export function DeployWizard() {
             cancelled = true;
         };
     }, [selectedSubscription, authContext, subscriptions, ctxSubscriptions]);
+    // Newest deploy run for the exact tenant + subscription the user selected. Offer continuation only when
+    // that newest run stopped early, so an older failure never shadows a newer success or an active run.
+    const continuableRun = useMemo(() => {
+        const tenantId = config.expected_tenant_id.trim().toLowerCase();
+        const subscriptionId = config.expected_subscription_id.trim().toLowerCase();
+        if (!tenantId || !subscriptionId)
+            return null;
+        const newest = [...priorDeployRuns]
+            .sort((a, b) => (b.createdTime ?? "").localeCompare(a.createdTime ?? ""))
+            .find((run) => {
+            const runConfig = ((run.customStatus ?? {}) as Record<string, unknown>).deployConfig as Partial<DeploymentConfig> | undefined;
+            return String(runConfig?.expected_tenant_id ?? "").trim().toLowerCase() === tenantId
+                && String(runConfig?.expected_subscription_id ?? "").trim().toLowerCase() === subscriptionId;
+        });
+        if (!newest || (newest.runtimeStatus !== "Failed" && newest.runtimeStatus !== "Terminated"))
+            return null;
+        const newestStatus = (newest.customStatus ?? {}) as Record<string, unknown>;
+        // Runs rebuilt from state files carry placeholder settings, so "reuse that run's settings" would be false.
+        if (newestStatus.reconciledFrom === "state-tracking")
+            return null;
+        // A teardown started after the failure removes or is removing that estate; continuing would redeploy or race it.
+        const estate = new Set([newestStatus.workspaceName, newestStatus.resourceGroupName]
+            .map((value) => String(value ?? "").trim().toLowerCase())
+            .filter(Boolean));
+        const tornDown = priorTeardownRuns.some((run) => {
+            if ((run.createdTime ?? "") <= (newest.createdTime ?? ""))
+                return false;
+            const teardownStatus = (run.customStatus ?? {}) as Record<string, unknown>;
+            return [teardownStatus.workspaceName, teardownStatus.resourceGroupName]
+                .some((value) => estate.has(String(value ?? "").trim().toLowerCase()));
+        });
+        return tornDown ? null : newest;
+    }, [priorDeployRuns, priorTeardownRuns, config.expected_tenant_id, config.expected_subscription_id]);
     useEffect(() => {
         saveDraft({ config, namingPrefix, useNamingConvention, selectedCapacity, pauseAfterDeploy });
     }, [config, namingPrefix, useNamingConvention, selectedCapacity, pauseAfterDeploy, saveDraft]);
@@ -1573,6 +1611,25 @@ export function DeployWizard() {
             setLoading(false);
         }
     };
+    const continueFailedRun = async () => {
+        if (!continuableRun || continuingFailed)
+            return;
+        setContinuingFailed(true);
+        setError("");
+        try {
+            const { instanceId } = await continueFailedDeployment(continuableRun.instanceId, {
+                expected_tenant_id: config.expected_tenant_id,
+                expected_subscription_id: config.expected_subscription_id,
+            });
+            navigate(`/monitor/${instanceId}`);
+        }
+        catch (e) {
+            setError(e instanceof Error ? e.message : "Failed to continue deployment");
+        }
+        finally {
+            setContinuingFailed(false);
+        }
+    };
     const runLiveExistingValidation = async () => {
         if (!config.fabric_workspace_name && !config.resource_group_name)
             return;
@@ -1798,6 +1855,33 @@ export function DeployWizard() {
             <Card className={styles.section}><CardHeader title={<Typography component="div" variant="subtitle1">Loading capacities and subscriptions...</Typography>}/></Card>
             <Card className={styles.section}><CardHeader title={<Typography component="div" variant="subtitle1">Preparing defaults...</Typography>}/></Card>
           </div>) : (<div className={`${styles.form} deploy-form-grid deploy-compact-padding`}>
+            {continuableRun && (() => {
+                const runStatus = (continuableRun.customStatus ?? {}) as Record<string, unknown>;
+                const runConfig = (runStatus.deployConfig ?? {}) as Partial<DeploymentConfig>;
+                const workspace = String(runConfig.fabric_workspace_name || runStatus.workspaceName || "");
+                const resourceGroup = String(runConfig.resource_group_name || runStatus.resourceGroupName || "");
+                const stoppedAt = String(runStatus.currentPhase || "");
+                const when = continuableRun.lastUpdatedTime || continuableRun.createdTime;
+                return (<Card className={`${styles.section} ${styles.sectionFullWidth}`} data-testid="continue-failed-card">
+                  <Alert severity="warning" action={<Box sx={{ display: "flex", gap: 1, flexWrap: "wrap" }}>
+                      <Button onClick={() => navigate(`/monitor/${continuableRun.instanceId}`)} variant="text" size="small">View run</Button>
+                      <Button onClick={continueFailedRun} disabled={continuingFailed || loading} variant="contained" size="small" startIcon={continuingFailed ? <CircularProgress size={16}/> : <PlayArrow />}>
+                        {continuingFailed ? "Continuing…" : "Continue failed deployment"}
+                      </Button>
+                    </Box>}>
+                    <Typography component="div" variant="subtitle2">
+                      Your last deployment to this tenant and subscription did not finish
+                    </Typography>
+                    <Typography component="div" variant="caption">
+                      {workspace && <>Workspace <strong>{workspace}</strong>{resourceGroup ? ", " : ""}</>}
+                      {resourceGroup && <>resource group <strong>{resourceGroup}</strong></>}
+                      {stoppedAt && <> stopped at <strong>{stoppedAt}</strong></>}
+                      {when && <> ({new Date(when).toLocaleString()})</>}.
+                      {" "}Continue reuses that run's settings and skips the steps that already succeeded. Changes in this form do not apply to a continuation.
+                    </Typography>
+                  </Alert>
+                </Card>);
+            })()}
             {/* Deployment Presets */}
             <Card className={`${styles.section} ${styles.sectionFullWidth}`} style={{ overflow: "visible" }}>
               <CardHeader title={<div style={{ display: "flex", alignItems: "center", gap: 8 }}>

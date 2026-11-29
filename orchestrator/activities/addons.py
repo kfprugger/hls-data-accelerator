@@ -770,9 +770,11 @@ class AddonRunner:
             raise RuntimeError("; ".join(failures))
 
     def working_copy(self, source, name):
+        # Refresh source on every run: a copy made once kept a rerun on the image's old SQL
+        # (med-1125 `hls_${ENVIRONMENT}`). Ignored paths are never copied, so the existing
+        # deployment state in them (.state, .databricks, .deployments.json) survives.
         target = self.work / name
-        if not target.exists():
-            shutil.copytree(source, target, ignore=shutil.ignore_patterns("node_modules", "dist", ".git", ".env*", ".state", ".databricks", ".deployments.json", "*.tsbuildinfo", ".temp"))
+        shutil.copytree(source, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("node_modules", "dist", ".git", ".env*", ".state", ".databricks", ".deployments.json", "*.tsbuildinfo", ".temp"))
         return target
 
     async def databricks(self, fresh_export=False):
@@ -1076,10 +1078,40 @@ class AddonRunner:
             workspace_id = detail["properties"]["workspaceId"]
         return str(workspace_id), dbx["id"]
 
+    async def sibling_metastores(self, env, root, location):
+        """Find the regional metastore through Databricks workspaces already assigned to it.
+
+        The workspace-level list API returns nothing to a metastore owner who is not an account
+        admin (med-1127, 2026-11-28), yet that owner may still assign the metastore to a new workspace.
+        """
+        own_host = (env.get("DATABRICKS_HOST") or "").rstrip("/").lower()
+        ids = await asyncio.to_thread(az_json, self.config, "resource", "list",
+                                      "--resource-type", "Microsoft.Databricks/workspaces", "--query", "[].id")
+        found = {}
+        for resource_id in ids or []:
+            detail = await asyncio.to_thread(az_json, self.config, "resource", "show", "--ids", resource_id)
+            url = (detail.get("properties") or {}).get("workspaceUrl")
+            region = str(detail.get("location", "")).replace(" ", "").lower()
+            if not url or region != location.lower() or f"https://{url}".lower() == own_host:
+                continue
+            try:
+                summary = json.loads(await self.command(
+                    f"Read Unity Catalog metastore of {detail.get('name', url)}",
+                    ["databricks", "metastores", "summary", "-o", "json"],
+                    root, {**env, "DATABRICKS_HOST": f"https://{url}"}, capture=True))
+            except (RuntimeError, ValueError):
+                continue
+            if summary.get("metastore_id") and str(summary.get("region", "")).replace(" ", "").lower() == location.lower():
+                found[summary["metastore_id"]] = summary
+        return list(found.values())
+
     async def _assign_regional_metastore(self, env, root, variables: dict | None, ws_loc: str) -> str:
         data = json.loads(await self.command("List available Unity Catalog metastores", ["databricks", "metastores", "list", "-o", "json"], root, env, capture=True))
         candidates = data if isinstance(data, list) else data.get("metastores", [])
-        metastore = require_one([m for m in candidates if m.get("region", "").replace(" ", "").lower() == ws_loc.lower()], "regional Databricks metastore")
+        regional = [m for m in candidates if m.get("region", "").replace(" ", "").lower() == ws_loc.lower()]
+        if not regional:
+            regional = await self.sibling_metastores(env, root, ws_loc)
+        metastore = require_one(regional, "regional Databricks metastore")
         workspace_id, _ = await self._databricks_workspace_id(variables, ws_loc)
         await self.command("Assign regional Unity Catalog metastore", ["databricks", "metastores", "assign", workspace_id, metastore["metastore_id"], "hive_metastore", "-o", "json"], root, env)
         return workspace_id
@@ -1286,7 +1318,7 @@ class AddonRunner:
                     f"CALDOVA_RAYFIN_COMMAND_CENTER_URL={result.get('rayfin-health-command-center', '')}",
                     f"CALDOVA_RAYFIN_CLINICAL_TRIAGE_URL={result.get('rayfin-clinical-triage-app', '')}",
                 ]
-                await asyncio.to_thread(az, cfg, "containerapp", "update", "-g", cardio_res["resourceGroup"], "-n", cardio_prefix + "-app", "--set-env-vars", *env_args)
+                await asyncio.to_thread(az_json, cfg, "containerapp", "update", "-g", cardio_res["resourceGroup"], "-n", cardio_prefix + "-app", "--set-env-vars", *env_args)
             except Exception as exc:
                 self.log(f"Could not sync Rayfin URLs to cardiology Container App: {exc}", "warn")
         return result

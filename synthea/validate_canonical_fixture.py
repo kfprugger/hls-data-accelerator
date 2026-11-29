@@ -132,6 +132,8 @@ def validate(root: Path) -> dict[str, Any]:
             elif resource_type == "ExplanationOfBenefit":
                 if not resource.get("insurer") or not isinstance(resource.get("total"), list):
                     errors.append(f"ExplanationOfBenefit/{resource_id} missing insurer or total array")
+                if any(isinstance(entry, dict) and "sequence" in entry for entry in resource.get("insurance", [])):
+                    errors.append(f"ExplanationOfBenefit/{resource_id} insurance has sequence, which FHIR R4 does not define")
             if resource_type == "Patient":
                 patient_resources[resource_id] = resource
             elif resource_type == "Condition":

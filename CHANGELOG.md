@@ -2,6 +2,27 @@
 
 ## [Unreleased] — May 28, 2026
 
+### Hosted add-on reruns (2026-11-26)
+
+- **Fixed** Databricks bundle deploys failing with `error downloading Terraform: unable to verify checksums signature: openpgp: key expired`. Databricks CLI 0.278.0 does not know the bundle's `engine: direct`, so it fell back to Terraform and its expired embedded HashiCorp key. The sandbox now pins CLI 1.17.0 (port of `9d61f3a`).
+- **Fixed** hosted Rayfin deploys failing with `rayfin/functions is not deploy-ready ... Required file missing: host.json`. `host.json` was gitignored for `rayfin-health-command-center` and `rayfin-imaging`, so the image had none. It is now committed; it holds no secrets.
+- **Fixed** `rayfin-health-command-center` redeploys failing with `409 Schema drift detected`. `publication.sql` no longer adds a check constraint to a Rayfin entity table, and drops the one earlier runs added.
+- **Fixed** add-on reruns running stale source. The add-on working copy is refreshed on every run; deployment state files are kept.
+- **Fixed** a fresh Databricks stream workflow failing its first freshness gate with `no Bronze events ingested`. The first triggered run sets `starting_offsets=latest` checkpoints at the same moment it reads, so it can see zero events. `06-run-and-gate.sh` now waits 30 s and retries the gate once, only for that error (port of `8f6b532`).
+- **Fixed** the hosted `rayfin-imaging` add-on failing at "seed Patient 360 silos and shortcuts" with `ModuleNotFoundError: No module named 'pyarrow'`. The seed script runs with the sandbox interpreter, which had no `pyarrow`. The sandbox orchestrator venv now installs the hash-pinned `pyarrow==25.0.0` from `utilities/repository-data-requirements.lock`.
+- **Fixed** the Rayfin add-on never writing its app URLs to the cardiology Container App. The sync called an undefined `az` helper, so it logged `Could not sync Rayfin URLs to cardiology Container App: name 'az' is not defined` and left `CALDOVA_RAYFIN_*_URL` empty. It now uses `az_json`.
+- **Fixed** `hosted/Deploy-HostedOrchestrator.ps1` failing with `The property 'name' cannot be found on this object` on a gateway that has no custom domain yet, such as the first `hls.jbatl.dev` binding after the move to BrakeKat. A null `customDomains` no longer enters the strict-mode `Where-Object` filter.
+- **Fixed** Phase 3 HDS source deployment failing with `HDS source setup wave failed: environment: 500 Server Error` on `POST /workspaces/{id}/environments` right after the Fabric capacity resumed (med-1127). Environment creation now retries a 5xx up to three times, and checks for an already created environment by name before each retry so it never creates a duplicate.
+- **Fixed** the hosted Databricks add-on pausing on med-1127 with `Expected exactly one regional Databricks metastore, found 0`. The workspace-level metastore list returns nothing to a metastore owner who is not a Databricks account admin. The add-on now reads the regional metastore from another Databricks workspace in the same subscription and region, then assigns it to the new workspace.
+
+### Ontology v2 graph and Data Agent ontology queries (2026-11-26)
+
+- **Fixed** the DevicePayerOntology GraphModel staying empty after the move to Ontology v2 (TMDL). `d21c38e` removed graph population and refresh. `phase-4/ontology_v2_graph.py` now builds the GraphModel definition (node types, data sources, edge key columns) from the ontology TMDL, `phase-4/deploy-graph-model.py` reads the v2 definition, and `phase-4/deploy-ontology.ps1` runs one `RefreshGraph` job.
+- **Fixed** every v2 ontology entity showing as Ineligible. Fabric finds the source item of a table from `ONT_*` partition annotations, not from the `Sql.Database` expression ([skills-for-fabric#107](https://github.com/microsoft/skills-for-fabric/issues/107)). `phase-4/build_ontology_v2.py` now writes them. Existing ontologies get them only with `deploy-ontology.ps1 -ReplaceExisting`.
+- **Fixed** the Healthcare Graph Agent and Payer Ops Triage answering "the ontology is not exposed" for every ontology question. A Data Agent queries an ontology with SQL against the lakehouse tables behind it, and those tables were not selected on the agents' Reporting Gold source. `phase-7/deploy-payer-rti.ps1` now reads the tables that DevicePayerOntology binds to Gold and selects them too. A DevicePayerOntology without `ONT_ItemId` bindings stops the deployment with the rebuild command.
+- **Fixed** the Healthcare Graph Agent failing relationship counts ("syntax error from the backing Kusto engine") and the mixed ontology-plus-telemetry check. Its instructions told it to call an ontology runtime and to keep relationships out of Gold. A v2 ontology is context only, so the agent now answers ontology entity and relationship questions with SQL over the bound Gold tables, joined on the ontology's relationship keys.
+- **Fixed** `eval/graph_agent_check.py` rejecting grounded IDs written as `**assocPatientId**: ...`.
+
 ### Fresh-estate Data Agent acceptance (2026-11-15)
 
 - **Fixed** ontology projections staying at the baseline cohort after the Rayfin add-on ingested additional synthetic patients. The add-on now reruns the existing device-association projection notebook with Silver as its default lakehouse, refreshing both Silver projections and their Gold mirrors before downstream checks. It accepts the deployer's timestamp-suffixed notebook name and fails if the notebook is missing or ambiguous.
@@ -142,6 +163,12 @@
 - **Fixed** Databricks CLI runs without tenant context. The add-on exports `ARM_TENANT_ID` from the expected tenant.
 - **Added** history-backed add-on inputs. The Databricks environment and admin group, cardiology location, prefix, app and reviewer users, and chat model and version keep recent values and offer built-in suggestions.
 - **Added** a region fallback. When the cardiology model quota check fails, the validation panel offers to deploy AI Foundry in the region that preflight suggests.
+
+### Governed APIM-to-Databricks MCP demo (2026-10-13)
+
+- Added a bounded Unity Catalog table function over the synthetic imaging cohort, plus an idempotent deployment script that registers the APIM managed identity, grants least-privilege catalog/table/function, Genie and SQL warehouse access, and creates parallel Entra-protected APIM routes without changing the existing Intermountain APIs.
+- Added a standard-library MCP client for managed-identity or Azure CLI callers. It supports MCP initialization/tool discovery, deterministic UC function invocation, and the asynchronous curated Genie query/poll flow without printing tokens.
+- Live-proved the med-1009 Databricks paths through APIM: the UC tool returned CR 13/13 and CT 87/87 study/patient aggregates from `hls_test.gold.agent_imaging_cohort`, and the curated imaging Genie route returned the same grounded SQL result. The corresponding Fabric estate is a separate synthetic snapshot: use direct `agent_ImagingModalityCounts()` KQL as its deterministic proof because the published Data Agent can intermittently fail grounding even while the function returns CR 8/8, CT 50/50, and DX 42/42.
 
 ### Hosted sign-in and deploy wizard (2026-10-09)
 

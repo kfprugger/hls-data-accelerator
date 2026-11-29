@@ -62,6 +62,7 @@ interface HistoryInputProps {
   suggestions?: string[];
   /** Label shown above the extra suggestions section. */
   suggestionsLabel?: string;
+  /** Render a multi-line text area (one value per line). */
   multiline?: boolean;
   rows?: number;
 }
@@ -144,7 +145,8 @@ export function HistoryInput({ id, field, value, onChange, onCommit, placeholder
     };
     const handleKeyDown = (e: React.KeyboardEvent) => {
         const totalItems = filtered.length + filteredSuggestions.length;
-        if (!showSuggestions || totalItems === 0)
+        // In a text area, arrows move the caret and Enter adds a line; suggestions stay mouse-only.
+        if (multiline || !showSuggestions || totalItems === 0)
             return;
         if (e.key === "ArrowDown") {
             e.preventDefault();

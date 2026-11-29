@@ -550,6 +550,15 @@ function Test-Prerequisites {
         Write-Host "  ⚠ Setup-managed Python venv not found" -ForegroundColor Yellow
     }
 
+    # 6b. Phase 3 counts Bronze rows through msodbcsql18, which cannot use OpenSSL 4.
+    if ($IsMacOS) {
+        $odbcPrefix = @('/opt/homebrew', '/usr/local') | Where-Object { Test-Path "$_/lib/libmsodbcsql.18.dylib" } | Select-Object -First 1
+        if ($odbcPrefix -and -not (Test-Path "$odbcPrefix/opt/openssl/lib/libssl.3.dylib") -and -not (Get-OdbcOpenSslLibraryPath)) {
+            $failures += "ODBC Driver 18 needs OpenSSL 3, but $odbcPrefix/opt/openssl is a different major version. Run: brew install openssl@3"
+            Write-Host "  ✗ ODBC Driver 18 cannot load a supported OpenSSL" -ForegroundColor Red
+        }
+    }
+
     # 7. Git (needed for Phase 3 — DICOM toolkit)
     try {
         $gitVer = git --version 2>$null
@@ -1599,7 +1608,7 @@ for row in cur.fetchall():
     print(cols)
 conn.close()
 "@
-            $result = $pyScript | & $script:deploymentPython - 2>&1
+            $result = Invoke-WithOdbcOpenSsl { $pyScript | & $script:deploymentPython - 2>&1 }
             Remove-Item Env:\_DIAG_SQL_TOKEN -ErrorAction SilentlyContinue
             Remove-Item Env:\_DIAG_SQL_QUERY -ErrorAction SilentlyContinue
             return $result
@@ -1961,42 +1970,91 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
             }
         }
 
+        # Fabric returns 202 for assignToCapacity and provisionIdentity, and the work can still fail afterward.
+        # When the 202 carries an operation, poll it. assignToCapacity sends no operation header, so callers
+        # always confirm the result from the workspace details as well.
+        function Invoke-WorkspaceFabricOperation([string]$Uri, [string]$Label, $Body) {
+            $request = @{ Uri = $Uri; Headers = $fabHeaders; Method = 'POST'; UseBasicParsing = $true }
+            if ($null -ne $Body) { $request.Body = ($Body | ConvertTo-Json); $request.ContentType = 'application/json' }
+            $response = Invoke-WebRequest @request
+            if ([int]$response.StatusCode -ne 202) { return }
+            $location = [string]($response.Headers['Location'] | Select-Object -First 1)
+            if ([string]::IsNullOrWhiteSpace($location)) {
+                $opId = [string]($response.Headers['x-ms-operation-id'] | Select-Object -First 1)
+                if (-not [string]::IsNullOrWhiteSpace($opId)) { $location = "$fabBase/operations/$opId" }
+            }
+            if ([string]::IsNullOrWhiteSpace($location)) { return }
+            for ($attempt = 1; $attempt -le 60; $attempt++) {
+                Start-Sleep -Seconds 5
+                $operation = Invoke-RestMethod -Uri $location -Headers $fabHeaders
+                if ($operation.status -eq 'Succeeded') { return }
+                if ($operation.status -in @('Failed', 'Cancelled')) {
+                    throw "$Label operation $($operation.status): $($operation.error | ConvertTo-Json -Compress)"
+                }
+            }
+            throw "$Label operation did not complete within 5 minutes."
+        }
+
+        function Set-WorkspaceCapacity($Capacity) {
+            Invoke-WorkspaceFabricOperation "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" 'Capacity assignment' @{ capacityId = $Capacity.id }
+            for ($attempt = 1; $attempt -le 60; $attempt++) {
+                $current = Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)" -Headers $fabHeaders
+                if ($current.capacityId -eq $Capacity.id -and $current.capacityAssignmentProgress -eq 'Completed') { return }
+                if ($current.capacityAssignmentProgress -eq 'Failed') {
+                    throw "Fabric failed to assign workspace '$FabricWorkspaceName' to capacity '$($Capacity.displayName)'."
+                }
+                Start-Sleep -Seconds 5
+            }
+            throw "Capacity assignment to '$($Capacity.displayName)' did not complete within 5 minutes."
+        }
+
         if ($selectedCapacitySpecified) {
             if ($wsDetail.capacityId -ne $targetCap.id) {
                 $capacityVerb = if ($wsDetail.capacityId) { "Reassigning" } else { "Assigning" }
                 Write-Host "  $capacityVerb workspace to selected capacity: $($targetCap.displayName) (SKU: $($targetCap.sku))..." -ForegroundColor White
-                Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" `
-                    -Headers $fabHeaders -Method POST `
-                    -Body (@{ capacityId = $targetCap.id } | ConvertTo-Json) | Out-Null
-                Start-Sleep -Seconds 5
+                Set-WorkspaceCapacity $targetCap
                 Write-Host "  ✓ Selected capacity assigned" -ForegroundColor Green
             } else {
                 Write-Host "  ✓ Workspace already assigned to selected capacity: $CapacityName" -ForegroundColor Green
             }
         } elseif (-not $wsDetail.capacityId) {
             Write-Host "  Assigning capacity: $($targetCap.displayName) (SKU: $($targetCap.sku))..." -ForegroundColor White
-            Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)/assignToCapacity" `
-                -Headers $fabHeaders -Method POST `
-                -Body (@{ capacityId = $targetCap.id } | ConvertTo-Json) | Out-Null
-            Start-Sleep -Seconds 5
+            Set-WorkspaceCapacity $targetCap
             Write-Host "  ✓ Capacity assigned" -ForegroundColor Green
         } else {
             Write-Host "  ✓ Capacity already assigned" -ForegroundColor Green
         }
 
-        # Provision workspace managed identity
-        Write-Host "  Provisioning workspace managed identity..." -ForegroundColor White
-        try {
-            Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)/provisionIdentity" `
-                -Headers $fabHeaders -Method POST | Out-Null
-            Write-Host "  ✓ Workspace identity provisioned" -ForegroundColor Green
-        } catch {
-            $provisionError = $_.Exception.Message
-            $identitySpId = az ad sp list --display-name $FabricWorkspaceName --query "[0].id" -o tsv 2>$null
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($identitySpId)) {
-                Write-Host "  ✓ Workspace identity already exists ($identitySpId)" -ForegroundColor Green
+        # Fabric ADLS connections (FHIR export, DICOM, Customer Insights) authenticate as the identity's
+        # service principal. Without one, they fall back to the storage account key.
+        $existingIdentity = $wsDetail.workspaceIdentity
+        if ($existingIdentity -and $existingIdentity.servicePrincipalId) {
+            Write-Host "  ✓ Workspace identity already exists ($($existingIdentity.servicePrincipalId))" -ForegroundColor Green
+        } else {
+            Write-Host "  Provisioning workspace managed identity..." -ForegroundColor White
+            $provisionError = $null
+            try {
+                Invoke-WorkspaceFabricOperation "$fabBase/workspaces/$($script:fabricWorkspaceId)/provisionIdentity" 'Workspace identity provisioning' $null
+            } catch {
+                $provisionError = "$($_.Exception.Message) $($_.ErrorDetails.Message)".Trim()
+            }
+            $identitySpId = $null
+            for ($attempt = 1; $attempt -le 6 -and [string]::IsNullOrWhiteSpace($identitySpId); $attempt++) {
+                $identitySpId = (Invoke-RestMethod -Uri "$fabBase/workspaces/$($script:fabricWorkspaceId)" -Headers $fabHeaders).workspaceIdentity.servicePrincipalId
+                if ([string]::IsNullOrWhiteSpace($identitySpId) -and $attempt -lt 6) { Start-Sleep -Seconds 10 }
+            }
+            if ([string]::IsNullOrWhiteSpace($identitySpId)) {
+                # Some tenants (for example GCC) cannot create workspace identities. The later
+                # Fabric ADLS connections detect the missing identity and use the storage account key.
+                if ($provisionError -match 'WorkspaceIdentityAlreadyExists') {
+                    Write-Host "  ⚠ Fabric reports that '$FabricWorkspaceName' already has a workspace identity, but the workspace details do not return it." -ForegroundColor Yellow
+                    Write-Host "    Continuing: later steps check the identity again and use the storage account key if it is still missing." -ForegroundColor Yellow
+                } else {
+                    Write-Host "  ⚠ Fabric could not create the workspace identity for '$FabricWorkspaceName' ($provisionError)." -ForegroundColor Yellow
+                    Write-Host "    Continuing without it: Fabric ADLS connections will use the storage account key." -ForegroundColor Yellow
+                }
             } else {
-                throw "Workspace identity provisioning failed and no existing identity could be verified: $provisionError"
+                Write-Host "  ✓ Workspace identity provisioned ($identitySpId)" -ForegroundColor Green
             }
         }
 
@@ -3735,7 +3793,8 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
             # this run wrote the notebook definition (never with -ReseedData).
             $reusableQualityRun = $false
             if (-not $ReseedData) {
-                $priorQualityJobs = (Invoke-P5FabricRest -Uri "$p5Base/workspaces/$p5WsId/items/$nbId/jobs/instances?limit=1" -Label 'Check prior materialization notebook run').value
+                $priorQualityJobs = $null
+                try { $priorQualityJobs = (Invoke-P5FabricRest -Uri "$p5Base/workspaces/$p5WsId/items/$nbId/jobs/instances?limit=1" -Label 'Check prior materialization notebook run').value } catch {}
                 $priorQualityJob = @($priorQualityJobs) | Select-Object -First 1
                 if ($priorQualityJob -and $priorQualityJob.status -eq 'Completed' -and $priorQualityJob.PSObject.Properties['startTimeUtc'] -and $priorQualityJob.startTimeUtc) {
                     $priorStart = $priorQualityJob.startTimeUtc

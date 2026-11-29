@@ -1390,6 +1390,40 @@ class LocalServerHealthTests(unittest.TestCase):
         self.assertTrue(req.skip_hds_source)
         self.assertTrue(req.skip_hds_pipelines)
 
+    def test_continue_failed_rejects_when_estate_has_active_run(self) -> None:
+        failed = {
+            "instanceId": "failed-run",
+            "runtimeStatus": "Failed",
+            "customStatus": {
+                "workspaceName": "med-1116",
+                "resourceGroupName": "rg-med-1116",
+                "deployConfig": {"expected_tenant_id": "t", "expected_subscription_id": "s"},
+            },
+        }
+        self.local_server.deployments.clear()
+        self.addCleanup(self.local_server.deployments.clear)
+        self.local_server.deployments["failed-run"] = failed
+        cases = {
+            "continuation": {"continuedFrom": "failed-run", "workspaceName": "other", "resourceGroupName": "rg-other"},
+            "teardown": {"runType": "teardown", "workspaceName": "MED-1116", "resourceGroupName": ""},
+        }
+        for name, active_status in cases.items():
+            with self.subTest(name):
+                self.local_server.deployments["active"] = {"runtimeStatus": "Running", "customStatus": active_status}
+                with patch.object(self.local_server, "start_deploy") as start:
+                    with self.assertRaises(self.local_server.HTTPException) as raised:
+                        asyncio.run(self.local_server.continue_failed_deployment("failed-run"))
+                self.assertEqual(raised.exception.status_code, 409)
+                start.assert_not_called()
+        self.local_server.deployments.pop("active")
+        self.local_server._continuing_failed["other-failed-run"] = {"rg-med-1116"}
+        self.addCleanup(self.local_server._continuing_failed.clear)
+        with patch.object(self.local_server, "start_deploy") as start:
+            with self.assertRaises(self.local_server.HTTPException) as raised:
+                asyncio.run(self.local_server.continue_failed_deployment("failed-run"))
+        self.assertEqual(raised.exception.status_code, 409)
+        start.assert_not_called()
+
     def test_tagged_warn_and_info_lines_do_not_block_phase_skip(self) -> None:
         # med-1109: a recovered "[WARN] ACL attempt 1 failed ... retry" stored at level=error made
         # continue-from-failure re-run the 107-minute HDS pipelines phase.

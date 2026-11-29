@@ -451,7 +451,7 @@ claims_events
     Invoke-ClinicalAgentGrounding -KustoUri $KustoUri -DatabaseName $DatabaseName -KustoHeaders $KustoHeaders
     foreach ($entry in $commands) {
         if ($SkipSnapshotMaterialization -and $entry.Label -match '\bbackfill$') { continue }
-        if (-not (Invoke-KustoMgmt -Command $entry.Command -Label $entry.Label -KustoUri $KustoUri -DatabaseName $DatabaseName -KustoHeaders $KustoHeaders)) {
+        if (-not (Invoke-KustoMgmt -Command $entry.Command -Label $entry.Label -KustoUri $KustoUri -DatabaseName $DatabaseName -KustoHeaders $KustoHeaders -Attempts 4)) {
             throw "Agent grounding deployment failed: $($entry.Label)"
         }
     }

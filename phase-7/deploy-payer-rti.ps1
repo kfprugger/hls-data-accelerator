@@ -99,23 +99,35 @@ function Invoke-KustoMgmt {
         [string]$Label,
         [string]$KustoUri,
         [string]$DatabaseName,
-        [hashtable]$KustoHeaders
+        [hashtable]$KustoHeaders,
+        # Functions over a just-created OneLake shortcut can fail validation with General_BadRequest until the
+        # shortcut schema propagates (med-1125: agent_PayerPrioritySummary), so callers may allow retries.
+        [int]$Attempts = 1,
+        [int]$RetryDelaySeconds = 20
     )
     $body = @{ db = $DatabaseName; csl = $Command } | ConvertTo-Json -Depth 4 -Compress
-    try {
-        $null = Invoke-RestMethod -Uri "$KustoUri/v1/rest/mgmt" -Headers $KustoHeaders -Method POST -Body $body
-        Write-Host "  ✓ $Label" -ForegroundColor Green
-        return $true
-    } catch {
-        $errBody = $_.ErrorDetails.Message
-        try { $parsed = $errBody | ConvertFrom-Json; $msg = $parsed.error.message } catch { $msg = $errBody }
-        if ($msg -match "already exists") {
-            Write-Host "  ✓ $Label (already exists)" -ForegroundColor Yellow
+    for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        try {
+            $null = Invoke-RestMethod -Uri "$KustoUri/v1/rest/mgmt" -Headers $KustoHeaders -Method POST -Body $body
+            Write-Host "  ✓ $Label" -ForegroundColor Green
             return $true
+        } catch {
+            $errBody = $_.ErrorDetails.Message
+            try { $parsed = $errBody | ConvertFrom-Json; $msg = $parsed.error.message } catch { $msg = $errBody }
+            if (-not $msg) { $msg = $_.Exception.Message }
+            if ($msg -match "already exists") {
+                Write-Host "  ✓ $Label (already exists)" -ForegroundColor Yellow
+                return $true
+            }
+            if ($attempt -lt $Attempts) {
+                Write-Warning "$Label attempt $attempt/$Attempts did not succeed; retrying in $RetryDelaySeconds s: $msg"
+                Start-Sleep -Seconds $RetryDelaySeconds
+                continue
+            }
+            Write-Host "  ✗ $Label" -ForegroundColor Red
+            Write-Host "    $msg" -ForegroundColor DarkRed
+            return $false
         }
-        Write-Host "  ✗ $Label" -ForegroundColor Red
-        if ($msg) { Write-Host "    $msg" -ForegroundColor DarkRed } else { Write-Host "    $($_.Exception.Message)" -ForegroundColor DarkRed }
-        return $false
     }
 }
 
@@ -329,6 +341,54 @@ function Sync-LakehouseSqlEndpointTables {
         throw "$Label SQL endpoint does not expose required tables after metadata sync: $($unsynced -join ', ')"
     }
     Write-Host "  ✓ $Label SQL endpoint metadata synced: $($RequiredTables.Count) required tables visible" -ForegroundColor Green
+}
+
+function Get-OntologyLakehouseTables {
+    # A Data Agent answers ontology questions with SQL against the lakehouse tables behind
+    # the ontology, so the agent's lakehouse source must also select those tables. With
+    # only the ontology attached, the agent reports that the ontology is not queryable.
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$OntologyName,
+        [Parameter(Mandatory)][string]$LakehouseId
+    )
+    $ontology = (Invoke-FabricApi -Endpoint "/workspaces/$WorkspaceId/ontologies").value |
+        Where-Object { $_.displayName -eq $OntologyName } | Select-Object -First 1
+    if (-not $ontology) { return @() }
+    $headers = @{ Authorization = "Bearer $(Get-FabricAccessToken)"; "Content-Type" = "application/json" }
+    $response = Invoke-WebRequest -Method POST `
+        -Uri "$FabricApiBase/workspaces/$WorkspaceId/ontologies/$($ontology.id)/getDefinition" `
+        -Headers $headers -Body '{}' -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
+    $result = $null
+    if ($response.StatusCode -eq 200) {
+        $result = $response.Content | ConvertFrom-Json
+    } elseif ($response.StatusCode -eq 202) {
+        $location = $response.Headers["Location"]
+        if ($location -is [array]) { $location = $location[0] }
+        if (-not $location) { throw "$OntologyName getDefinition returned 202 without a Location header" }
+        for ($attempt = 1; $attempt -le 60 -and -not $result; $attempt++) {
+            Start-Sleep 5
+            $headers.Authorization = "Bearer $(Get-FabricAccessToken)"
+            $operation = Invoke-RestMethod -Uri $location -Headers $headers -Method GET -TimeoutSec 120 -ErrorAction Stop
+            if ($operation.status -eq "Failed") { throw "$OntologyName getDefinition failed: $($operation.error.message)" }
+            if ($operation.status -eq "Succeeded") {
+                $result = Invoke-RestMethod -Uri "$location/result" -Headers $headers -Method GET -TimeoutSec 120 -ErrorAction Stop
+            }
+        }
+        if (-not $result) { throw "$OntologyName getDefinition did not complete within 5 minutes" }
+    } else {
+        throw "$OntologyName getDefinition returned HTTP $($response.StatusCode)"
+    }
+    $tables = @(foreach ($part in @($result.definition.parts)) {
+        if ($part.path -notlike 'tables/*.tmdl') { continue }
+        $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($part.payload))
+        if ($text -notmatch "(?m)^\s*annotation ONT_ItemId = $([regex]::Escape($LakehouseId))\s*$") { continue }
+        if ($text -match '(?m)^\s*entityName:\s*(\S+)\s*$') { $Matches[1] }
+    })
+    if ($tables.Count -eq 0) {
+        throw "$OntologyName binds no tables to lakehouse $LakehouseId through ONT_ItemId annotations. Rebuild it with phase-4/deploy-ontology.ps1 -ReplaceExisting."
+    }
+    return @($tables | Sort-Object -Unique)
 }
 
 . (Join-Path $PSScriptRoot '../utilities/data-agent-selection.ps1')
@@ -1136,9 +1196,15 @@ if ($goldLh) {
         'ImagingStudyOntology','FactDiagnosisOntology','dim_diagnosis',
         'agg_medication_adherence','agg_risk_scores'
     )
+    if (-not $SkipSnapshotMaterialization) {
+        # Both agents attach DevicePayerOntology below; they need its Gold backing tables to query it.
+        $goldTables = @($goldTables + (Get-OntologyLakehouseTables -WorkspaceId $workspaceId -OntologyName "DevicePayerOntology" -LakehouseId $goldLh.id) | Select-Object -Unique)
+    }
     Sync-LakehouseSqlEndpointTables -WorkspaceId $workspaceId -LakehouseId $goldLh.id -Label 'Reporting Gold' -RequiredTables $goldTables
     $payerDataSources += (New-LakehouseDatasource -DisplayName $goldLh.displayName -LakehouseId $goldLh.id -WorkspaceId $workspaceId -Tables $goldTables -FewShots $goldFewShots -Instructions "PRIMARY source for historical and analytical facts: claims, paid/billed amounts, payer categories, care gaps, high-cost cohorts, and readmission risk. For mixed questions query Gold and KQL separately and label each result.")
-    $graphDataSources += (New-LakehouseDatasource -DisplayName $goldLh.displayName -LakehouseId $goldLh.id -WorkspaceId $workspaceId -Tables $goldTables -FewShots $goldFewShots -Instructions "Use Reporting Gold only to enrich ontology entities with historical claims, paid amounts, payer category, care gaps, high-cost cohort, and readmission risk. Do not infer graph relationships from table co-occurrence.")
+    # DevicePayerOntology v2 is context only: the agent answers ontology questions with SQL over these
+    # bound Gold tables, so Gold must allow relationship joins along the ontology's keys.
+    $graphDataSources += (New-LakehouseDatasource -DisplayName $goldLh.displayName -LakehouseId $goldLh.id -WorkspaceId $workspaceId -Tables $goldTables -FewShots $goldFewShots -Instructions "Gold holds the tables bound to DevicePayerOntology. Use it for ontology entity and relationship answers (join on the ontology's relationship keys) and for historical claims, paid amounts, payer category, care gaps, high-cost cohort, and readmission risk.")
 } else {
     $goldUnavailableInstruction = " Gold Lakehouse was not available at deployment time; say history enrichment is unavailable."
 }
@@ -1285,10 +1351,11 @@ if (-not $SkipGraphAgent) {
     $graphCountRule = "Ontology graph counts must come from an aggregate count query over the ontology with no sampling and no LIMIT. Never report the number of rows an example query returns as the total. Present examples separately from counts.`n`n"
     $graphOntologyRouter = @"
 ONTOLOGY-FIRST ROUTING — HIGHEST PRIORITY:
-- DevicePayerOntology is the primary source for every entity, relationship, path, graph, connected-context, trace, traverse, and cross-domain question. You MUST call the ontology runtime for those questions. Never substitute agent_cross_domain_context or another KQL snapshot for a requested ontology traversal.
-- Use MasimoEventhouse only to enrich ontology entities with current/live telemetry, alerts, claim events, fraud scores, or the current worklist.
-- Use healthcare1_reporting_gold only to enrich ontology entities with historical claim amounts, payer categories, care gaps, high-cost cohorts, and readmission risk.
-- For mixed questions, first obtain identifiers and relationships from DevicePayerOntology, then query KQL and/or Gold separately with those identifiers. State which source produced each part of the answer.
+- DevicePayerOntology defines every entity, relationship, path, trace, and cross-domain question. Its entities are bound to tables in healthcare1_reporting_gold, such as PatientOntology, DeviceOntology, DeviceAssociation, fact_claim, dim_payer, and care_gaps.
+- Answer ontology questions with SQL against those bound Gold tables, following the ontology bindings. An entity count is a COUNT over the entity's table. A relationship count is a COUNT over the rows that join on the relationship's key columns; for example, linkedToDevice is DeviceAssociation rows joined to DeviceOntology on DeviceAssociation.device_ref = DeviceOntology.idOrig. Name DevicePayerOntology as the source of these answers.
+- Never substitute agent_cross_domain_context or another KQL snapshot for an ontology question.
+- Use MasimoEventhouse only for current/live telemetry, alerts, claim events, fraud scores, or the current worklist.
+- For mixed questions, answer the ontology part first, then query MasimoEventhouse separately. State which source produced each part of the answer.
 
 "@
     $graphInstructions = if ($SkipSnapshotMaterialization) {

@@ -417,7 +417,11 @@ $builderArgs = @(
     $v2Builder,
     "--ontology-name", $OntologyName,
     "--sql-endpoint", $sqlEndpoint,
-    "--sql-endpoint-id", $sqlEndpointId
+    "--sql-endpoint-id", $sqlEndpointId,
+    "--workspace-id", $workspaceId,
+    "--workspace-name", $FabricWorkspaceName,
+    "--lakehouse-id", $targetLhId,
+    "--lakehouse-name", [string]$targetLhDetail.displayName
 )
 if ($IncludeFhir) { $builderArgs += "--include-fhir" }
 if ($IncludeDicom) { $builderArgs += "--include-dicom" }
@@ -566,15 +570,92 @@ if ($ontologyId -eq "unknown") {
     exit 1
 }
 
-# In the new Ontology v2 (TMDL) experience, ontology definitions are virtual over bound DirectLake
-# tables and do not require companion GraphModel materialization or RefreshGraph jobs by default.
+# Data agents query the ontology through GQL on its companion GraphModel, not through the TMDL
+# tables. A REST-created v2 ontology leaves that GraphModel empty, so the agent reports the
+# ontology as not exposed. Rebuild the graph from the current TMDL, then run one verified refresh.
+# RefreshGraph goes to the GraphModel id; posting it to the Ontology id returns 400 InvalidJobType.
 $graphModels = Invoke-FabricApi -Endpoint "/workspaces/$workspaceId/items?type=GraphModel"
 $graphModel = $graphModels.value | Where-Object { $_.displayName -like "$OntologyName`_graph_*" } | Select-Object -First 1
-if ($graphModel) {
-    Write-Host "  ℹ Companion GraphModel present: $($graphModel.displayName) ($($graphModel.id))" -ForegroundColor DarkGray
-} else {
-    Write-Host "  ✓ Ontology v2 (TMDL) operates virtually over DirectLake tables (no GraphModel RefreshGraph required)" -ForegroundColor Green
+if (-not $graphModel) {
+    throw "Graph model for ontology '$OntologyName' was not found; the ontology cannot be hydrated"
 }
+$graphModelId = $graphModel.id
+Write-Host "  ✓ Graph model: $($graphModel.displayName) ($graphModelId)" -ForegroundColor Green
+
+$graphMaterializer = Join-Path $PSScriptRoot 'deploy-graph-model.py'
+if (-not (Test-Path $graphMaterializer)) { throw "Required graph materializer is missing: $graphMaterializer" }
+$lockedPython = if ($IsWindows) { Join-Path $PSScriptRoot '../orchestrator/.venv/Scripts/python.exe' } else { Join-Path $PSScriptRoot '../orchestrator/.venv/bin/python' }
+$pythonPath = if (Test-Path $lockedPython) { $lockedPython } else { $null }
+if (-not $pythonPath) {
+    $pythonCommand = Get-Command python3 -ErrorAction SilentlyContinue
+    if (-not $pythonCommand) { $pythonCommand = Get-Command python -ErrorAction SilentlyContinue }
+    if (-not $pythonCommand) { throw 'Python is required to materialize the ontology companion graph' }
+    $pythonPath = $pythonCommand.Source
+}
+& $pythonPath $graphMaterializer --workspace-id $workspaceId --ontology-id $ontologyId --graph-id $graphModelId --skip-refresh
+if ($LASTEXITCODE -ne 0) { throw "Graph definition materialization failed (exit $LASTEXITCODE); refresh was not started" }
+
+function Invoke-GraphModelRefresh {
+    # Refreshes the GraphModel and waits for the job this call submitted. Fabric answers a refresh
+    # submitted while another is in flight (for example the one it starts for a new graph) with
+    # Deduped; wait for that run to finish, then refresh again so the graph reflects every table
+    # written before this call.
+    param(
+        [Parameter(Mandatory)][string]$JobsUri,
+        [Parameter(Mandatory)][scriptblock]$RequestJob,
+        [int]$TimeoutMinutes = 30,
+        [int]$MaxSubmissions = 3,
+        [int]$PollSeconds = 15
+    )
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    for ($submission = 1; $submission -le $MaxSubmissions -and (Get-Date) -lt $deadline; $submission++) {
+        $jobUri = & $RequestJob 'POST' "$JobsUri`?jobType=RefreshGraph"
+        Write-Host "  ✓ Graph refresh invoked (submission $submission)" -ForegroundColor Green
+        $job = $null
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds $PollSeconds
+            $job = & $RequestJob 'GET' $jobUri
+            if ($job -and $job.status -in @('Completed', 'Failed', 'Cancelled', 'Canceled', 'Deduped')) { break }
+            $statusStr = if ($job) { $job.status } else { 'Unknown' }
+            Write-Host "    Status: $statusStr..." -ForegroundColor DarkGray
+        }
+        if (-not $job -or $job.status -notin @('Completed', 'Failed', 'Cancelled', 'Canceled', 'Deduped')) { break }
+        if ($job.status -eq 'Completed') { return }
+        if ($job.status -ne 'Deduped') { throw "Graph hydration failed: $($job | ConvertTo-Json -Depth 10)" }
+        Write-Host "    Another graph refresh is already running; waiting for it before refreshing again..." -ForegroundColor Yellow
+        while ((Get-Date) -lt $deadline) {
+            $jobs = & $RequestJob 'GET' $JobsUri
+            if ($jobs -and -not @($jobs.value | Where-Object { $_.status -in @('NotStarted', 'InProgress') })) { break }
+            Start-Sleep -Seconds $PollSeconds
+        }
+    }
+    throw "Graph hydration did not complete within $TimeoutMinutes minutes ($MaxSubmissions submissions)"
+}
+
+$graphJobRequest = {
+    param([string]$Method, [string]$Uri)
+    $headers = @{ "Authorization" = "Bearer $(Get-FabricAccessToken)"; "Content-Type" = "application/json"; "x-ms-fabric-skill" = "fabriciq-ontology-cli" }
+    try {
+        if ($Method -eq 'POST') {
+            $response = Invoke-WebRequest -Method POST -Uri $Uri -Headers $headers -Body '{"jobType":"RefreshGraph"}' -UseBasicParsing -ErrorAction Stop
+            $location = $response.Headers["Location"]; if ($location -is [array]) { $location = $location[0] }
+            if (-not $location) { throw "Graph refresh was accepted without a job instance Location" }
+            return $location
+        }
+        return Invoke-RestMethod -Uri $Uri -Headers $headers -TimeoutSec 30 -ErrorAction Stop
+    } catch {
+        $jobStatusCode = $null
+        try { $jobStatusCode = [int]$_.Exception.Response.StatusCode } catch {}
+        if ($Method -eq 'GET' -and ($jobStatusCode -in @(429, 500, 502, 503, 504) -or ($jobStatusCode -eq 403 -and $_.ErrorDetails.Message -match "RequestDeniedByInboundPolicy"))) {
+            Write-Host "    Graph refresh status transient HTTP $jobStatusCode — retrying..." -ForegroundColor Yellow
+            return $null
+        }
+        throw
+    }
+}
+Write-Host "  Triggering graph hydration for '$OntologyName'..." -ForegroundColor White
+Invoke-GraphModelRefresh -JobsUri "$FabricApiBase/workspaces/$workspaceId/items/$graphModelId/jobs/instances" -RequestJob $graphJobRequest
+Write-Host "  ✓ Graph hydration completed successfully" -ForegroundColor Green
 
 Write-Host ""
 Write-Host "  Verifying Ontology v2 (TMDL) definition..." -ForegroundColor White

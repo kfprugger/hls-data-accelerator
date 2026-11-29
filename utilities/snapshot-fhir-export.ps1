@@ -20,8 +20,10 @@ function Get-BlobManifest([string]$Container) {
     return $names
 }
 function Clear-DatabricksSnapshot {
-    # Delete top-level directories recursively on the DFS service, not concurrently with their files.
-    # Drain bounded batches so snapshots with more than one list page are also emptied.
+    # Empty the snapshot through the DFS API. azcopy remove on the blob endpoint deletes the
+    # files but fails the HNS folder deletes (CompletedWithErrors), which blocked every rerun.
+    # Delete top-level directories recursively, not concurrently with their files, and drain
+    # bounded batches so snapshots with more than one list page are also emptied.
     do {
         $raw = az storage fs file list --account-name $account --file-system fhir-export-databricks --auth-mode login --recursive false --num-results 5000 --only-show-errors -o json
         if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate the previous Databricks snapshot; ingestion remains blocked.' }
@@ -38,10 +40,12 @@ function Clear-DatabricksSnapshot {
     if (@(Get-BlobManifest 'fhir-export-databricks').Count) { throw 'Databricks snapshot container is not empty; ingestion remains blocked.' }
 }
 if ($ClearSnapshotOnly) {
+    # The Databricks add-on empties the snapshot before writing a fresh FHIR export into it.
     if ($ReuseSnapshot) { throw 'ClearSnapshotOnly and ReuseSnapshot cannot be combined.' }
     az storage container create --account-name $account --name fhir-export-databricks --auth-mode login --only-show-errors -o none
     if ($LASTEXITCODE -ne 0) { throw 'Cannot create snapshot container. Storage Blob Data Contributor is required.' }
     Clear-DatabricksSnapshot
+    Write-Host 'Previous Databricks export emptied.'
     return
 }
 if ($ReuseSnapshot) {

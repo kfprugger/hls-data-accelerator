@@ -154,7 +154,7 @@ if [[ -n "$ONELAKE_EXTERNAL_LOCATION_URL" ]]; then
     "ALTER TABLE ${ONELAKE_CATALOG}.gold.cohort_summary DROP FEATURE 'catalogManaged' TRUNCATE HISTORY"; do
     stmt_resp="$(databricks api post /api/2.0/sql/statements --json "$(jq -n \
       --arg s "$onelake_sql" --arg w "$WAREHOUSE_ID" \
-      '{statement: $s, warehouse_id: $w, wait_timeout: "50s", on_wait_timeout: "CONTINUE"}')")"
+      '{statement: $s, warehouse_id: $w, wait_timeout: "50s", on_wait_timeout: "CONTINUE"}')")" || true
     stmt_id="$(jq -r '.statement_id // empty' <<<"$stmt_resp")"
     stmt_state="$(jq -r '.status.state // empty' <<<"$stmt_resp")"
     for ((poll = 0; poll < 60; poll++)); do

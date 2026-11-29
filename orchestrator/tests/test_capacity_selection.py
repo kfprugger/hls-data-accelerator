@@ -88,38 +88,40 @@ $variableNames = @(
         $node -is [System.Management.Automation.Language.VariableExpressionAst]
     }, $true) | ForEach-Object { $_.VariablePath.UserPath } | Sort-Object -Unique
 )
+$assignHelpers = @(
+    $ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-WorkspaceCapacity'
+    }, $true)
+)
+$helperPostsAssignment = @(
+    $assignHelpers | Where-Object {
+        @($_.Body.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.CommandAst] -and
+                @($node.CommandElements | Where-Object { $_.Extent.Text -like '*assignToCapacity*' }).Count -gt 0 -and
+                @($node.CommandElements | Where-Object { $_.Extent.Text -like '*$Capacity.id*' }).Count -gt 0
+        }, $true)).Count -gt 0
+    }
+).Count -eq 1
 $assignCommands = @(
     $ast.FindAll({
         param($node)
-        if ($node -isnot [System.Management.Automation.Language.CommandAst]) { return $false }
-        if ($node.GetCommandName() -ne 'Invoke-RestMethod') { return $false }
-        @($node.CommandElements | Where-Object { $_.Extent.Text -like '*assignToCapacity*' }).Count -gt 0
+        $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Set-WorkspaceCapacity'
     }, $true)
 )
-$assignmentCommandsUsingTargetCapacity = @(
-    $assignCommands | Where-Object {
-        @($_.FindAll({
-            param($node)
-            if ($node -isnot [System.Management.Automation.Language.MemberExpressionAst]) { return $false }
-            if ($node.Expression -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
-            $node.Expression.VariablePath.UserPath -eq 'targetCap' -and $node.Member.Extent.Text -eq 'id'
-        }, $true)).Count -gt 0
-    }
-)
-$assignmentCommandsUsingFormerFallback = @(
-    $assignCommands | Where-Object {
-        @($_.FindAll({
-            param($node)
-            if ($node -isnot [System.Management.Automation.Language.MemberExpressionAst]) { return $false }
-            if ($node.Expression -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
-            $node.Expression.VariablePath.UserPath -eq 'activeCap' -and $node.Member.Extent.Text -eq 'id'
-        }, $true)).Count -gt 0
-    }
-)
+function Get-CapacityArgument($command) {
+    $argument = $command.CommandElements[1]
+    if ($argument -is [System.Management.Automation.Language.VariableExpressionAst]) { return $argument.VariablePath.UserPath }
+    return $null
+}
+$assignmentCommandsUsingTargetCapacity = @($assignCommands | Where-Object { (Get-CapacityArgument $_) -eq 'targetCap' })
+$assignmentCommandsUsingFormerFallback = @($assignCommands | Where-Object { (Get-CapacityArgument $_) -eq 'activeCap' })
 [ordered]@{
     errors = @($errors | ForEach-Object { $_.Message })
     paramNames = $paramNames
     variableNames = $variableNames
+    helperPostsAssignment = $helperPostsAssignment
     assignToCapacityCommandCount = $assignCommands.Count
     assignmentCommandsUsingTargetCapacity = $assignmentCommandsUsingTargetCapacity.Count
     assignmentCommandsUsingFormerFallback = $assignmentCommandsUsingFormerFallback.Count
@@ -144,6 +146,7 @@ $assignmentCommandsUsingFormerFallback = @(
         self.assertEqual(proc.returncode, 0, proc.stderr)
         contract = json.loads(proc.stdout)
         self.assertEqual(contract["errors"], [])
+        self.assertTrue(contract["helperPostsAssignment"])
         self.assertGreater(contract["assignToCapacityCommandCount"], 0)
         self.assertEqual(
             contract["assignmentCommandsUsingTargetCapacity"],
