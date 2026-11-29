@@ -2,6 +2,13 @@
 
 ## [Unreleased] — May 28, 2026
 
+### Fresh-estate Data Agent acceptance (2026-11-15)
+
+- **Fixed** ontology projections staying at the baseline cohort after the Rayfin add-on ingested additional synthetic patients. The add-on now reruns the existing device-association projection notebook with Silver as its default lakehouse, refreshing both Silver projections and their Gold mirrors before downstream checks. It accepts the deployer's timestamp-suffixed notebook name and fails if the notebook is missing or ambiguous.
+- **Added** explicit Patient 360 grouped-count guidance and a gender-count SQL example. Demographic queries count distinct patient IDs in `dbo.Patient` and cannot add ungrouped IDs or names; association queries use the current filtered row count instead of assuming a fixed cohort size.
+- **Fixed** graph acceptance rejecting a grounded patient UUID when the answer formats `assocPatientId` with Markdown or the optional `(patient_id)` label. Matching stays on the same field and line; a missing or malformed UUID still fails.
+- **Documented** the Operations Agent acceptance boundary. A saved definition alone is not proof of generated playbooks, activation or conversation. Missing fresh portal or dedicated backend evidence remains a failed check.
+
 ### Data Agent native schema selection and recovery (2026-11-15)
 
 - **Fixed** Phase 7 Data Agent deployment stopping when Fabric reports that a requested datasource's cached path is unavailable. The existing one-time staging datasource detach and re-import now handles that exact service error as well as a missing native schema element. Recovery still requires a requested datasource ID, selects the full table/function contract again, and fails without publishing if the error persists or names another datasource.

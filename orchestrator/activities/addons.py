@@ -574,12 +574,15 @@ class AddonRunner:
                 return value.strip()
         return ""
 
-    async def verify_silver_tcga_patients(self) -> int:
-        """Verify the HDS Silver Lakehouse SQL endpoint has at least one seeded TCGA patient."""
-        silver = require_one(
+    def silver_lakehouse(self) -> dict:
+        return require_one(
             [i for i in self.items if i.get("type") == "Lakehouse" and str(i.get("displayName") or "").lower().endswith("_silver")],
             "Silver Lakehouse",
         )
+
+    async def verify_silver_tcga_patients(self) -> int:
+        """Verify the HDS Silver Lakehouse SQL endpoint has at least one seeded TCGA patient."""
+        silver = self.silver_lakehouse()
         detail = await asyncio.to_thread(self.cloud.call, "GET", f"{FABRIC}/v1/workspaces/{self.ws}/lakehouses/{silver['id']}")
         sql = (detail.get("properties") or {}).get("sqlEndpointProperties") or {}
         host = sql.get("connectionString")
@@ -617,11 +620,16 @@ class AddonRunner:
             raise RuntimeError("Gold SQL endpoint is not provisioned")
         return gold, sql
 
-    async def run_fabric_job(self, item_type: str, item_name: str, job_type: str, timeout_sec: int = 3600):
+    async def run_fabric_job(self, item_type: str, item_name: str, job_type: str, timeout_sec: int = 3600, default_lakehouse: dict | None = None):
         item = self.item(item_type, item_name)
         skill = "spark-cli" if item_type == "Notebook" else "pipeline-migration"
         post_url = f"{FABRIC}/v1/workspaces/{self.ws}/items/{item['id']}/jobs/instances?jobType={job_type}"
-        resp = await asyncio.to_thread(self.cloud.request, "POST", post_url, FABRIC, {}, skill)
+        body = {}
+        if default_lakehouse is not None:
+            body = {"executionData": {"configuration": {"defaultLakehouse": {
+                "name": default_lakehouse["displayName"], "id": default_lakehouse["id"], "workspaceId": self.ws,
+            }}}}
+        resp = await asyncio.to_thread(self.cloud.request, "POST", post_url, FABRIC, body, skill)
         with resp:
             job_url = resp.headers.get("Location") if hasattr(resp, "headers") and resp.headers else None
             if not job_url:
@@ -1444,6 +1452,21 @@ class AddonRunner:
                     "materialize_reporting_tables",
                     "RunNotebook",
                     timeout_sec=3600,
+                )
+                # Base Step 8b projected Basic/Patient/Device into the ontology tables (and mirrored them
+                # into Gold) before this cohort existed; re-run its deployed notebook so they include it.
+                # Step 8b suffixes the name with a timestamp after a persistent name-reservation conflict.
+                projection = require_one(
+                    [i for i in self.items if i["type"] == "Notebook"
+                     and re.fullmatch(r"create_device_association_table(_\d+)?", i["displayName"])],
+                    "ontology projection notebook create_device_association_table",
+                )
+                await self.run_fabric_job(
+                    "Notebook",
+                    projection["displayName"],
+                    "RunNotebook",
+                    timeout_sec=3600,
+                    default_lakehouse=self.silver_lakehouse(),
                 )
                 await self.verify_silver_tcga_patients()
                 await self.refresh_gold_sql_metadata()

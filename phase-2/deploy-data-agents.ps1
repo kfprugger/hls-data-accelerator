@@ -282,6 +282,7 @@ Patient location rules:
 
 Patient demographics & diagnosis lookup:
 - For patient counts or demographics, query dbo.Patient directly: SELECT COUNT(DISTINCT idOrig) FROM dbo.Patient.
+- For counts by a demographic column or expression, select only that grouping and COUNT(DISTINCT idOrig). GROUP BY every selected non-aggregate expression, and ORDER BY only the grouping or an aggregate. Never add patient IDs, names, or other ungrouped columns to a grouped count.
 - For patient name searches (such as Marcus Vance or other cohort members), search dbo.Patient where p.name_string LIKE '%<First>%' AND p.name_string LIKE '%<Last>%'.
 - Join dbo.Patient to dbo.Condition: dbo.Patient p INNER JOIN dbo.Condition c ON COALESCE(REPLACE(NULLIF(JSON_VALUE(c.subject_string, '`$.msftSourceReference'), ''), 'Patient/', ''), NULLIF(JSON_VALUE(c.subject_string, '`$.idOrig'), '')) = p.idOrig. Cancer diagnoses are in JSON_VALUE(c.code_string, '`$.coding[0].display').
 
@@ -383,6 +384,11 @@ $lhFewShots = @(
         id       = "c1c2c3c4-0019-4000-c000-000000000019"
         question = "How many distinct patients are in the Patient table?"
         query    = "SELECT COUNT(DISTINCT idOrig) AS distinct_patient_count FROM dbo.Patient"
+    },
+    @{
+        id       = "c1c2c3c4-0021-4000-c000-000000000021"
+        question = "How many patients are there by gender?"
+        query    = "SELECT gender, COUNT(DISTINCT idOrig) AS patient_count FROM dbo.Patient GROUP BY gender ORDER BY gender"
     },
     @{
         id       = "c1c2c3c4-0020-4000-c000-000000000020"
@@ -702,10 +708,11 @@ TABLES AND RELATIONSHIPS:
 
   PATIENT LOOKUPS AND TCGA DEMO COHORTS:
   - Demographics and cohort queries: query dbo.Patient directly (e.g. SELECT COUNT(DISTINCT idOrig) FROM dbo.Patient).
+  - For counts by a demographic column or expression, select only that grouping and COUNT(DISTINCT idOrig). GROUP BY every selected non-aggregate expression, and ORDER BY only the grouping or an aggregate. Never add patient IDs, names, or other ungrouped columns to a grouped count.
   - Patient name search: filter p.name_string LIKE '%<First>%' AND p.name_string LIKE '%<Last>%'.
   - Diagnoses and cancer conditions: join dbo.Patient p to dbo.Condition c on COALESCE(REPLACE(NULLIF(JSON_VALUE(c.subject_string, '`$.msftSourceReference'), ''), 'Patient/', ''), NULLIF(JSON_VALUE(c.subject_string, '`$.idOrig'), '')) = p.idOrig. Cancer diagnoses are in JSON_VALUE(c.code_string, '`$.coding[0].display').
 DEVICE-TO-PATIENT LINKING VIA dbo.Basic (CRITICAL):
-  The Basic table has 100 DeviceAssociation records. Key columns:
+  The Basic table contains device-to-patient association records. Query its current filtered row count; never assume a fixed cohort size. Key columns:
   - code_string: JSON object (NOT array) containing the code. The code value is 'device-assoc' (NOT 'ASSIGNED', NOT 'device-association')
     Example: {"coding":[{"code":"device-assoc","display":"Device Association",...}],...}
   - extension: STRING containing JSON array with the device reference.

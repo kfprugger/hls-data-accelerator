@@ -388,12 +388,12 @@ class ReportCoverageTests(unittest.TestCase):
 
 
 class GraphAgentCheckTests(unittest.TestCase):
-    def _run(self, sample_answer):
+    def _run(self, sample_answer, expected_count=100):
         from graph_agent_check import check_graph_agent
         answers = [
             "100 DeviceAssoc entities were found.\n\nSource: DevicePayerOntology.",
             sample_answer,
-            "1. DevicePayerOntology\n   - Patient entities: 100\n   - linkedToDevice relationships: 100\n"
+            f"1. DevicePayerOntology\n   - Patient entities: {expected_count}\n   - linkedToDevice relationships: {expected_count}\n"
             "2. MasimoEventhouse / TelemetryRaw\n   - Distinct currently reporting devices: 100",
         ]
         tool = {"name": "ask", "inputSchema": {"properties": {"userQuestion": {}}}}
@@ -408,12 +408,49 @@ class GraphAgentCheckTests(unittest.TestCase):
         az = Mock()
         az.token.return_value = "token"
         items = [{"type": "DataAgent", "displayName": "Healthcare Graph Agent", "id": "agent"}]
-        return check_graph_agent(az, "ws", items, Mock(), rpc, 100)
+        return check_graph_agent(az, "ws", items, Mock(), rpc, expected_count)
 
     def test_markdown_formatted_association_passes(self):
         result = self._run("- **assocPatientId**: `a88fa4a9-7abf-6238-a5f8-8d1dc76263fc`  \n- **deviceRef**: `MASIMO-RADIUS7-0061`")
         self.assertTrue(result["passed"], result)
         self.assertEqual(result["results"][0]["deviceId"], "MASIMO-RADIUS7-0061")
+
+    def test_labelled_patient_id_formats_pass(self):
+        patient_id = "11111111-2222-4333-8444-555555555555"
+        for field in (
+            f"assocPatientId (patient_id): `{patient_id}`",
+            f"**assocPatientId** (patient_id): `{patient_id}`",
+            f"assocPatientId: {patient_id}",
+            f"assocPatientId {patient_id}",
+        ):
+            with self.subTest(field=field):
+                result = self._run(f"{field}\n- deviceRef: `MASIMO-RADIUS7-0061`")
+                self.assertTrue(result["passed"], result)
+                self.assertEqual(result["results"][0]["patientId"], patient_id)
+
+    def test_unrelated_or_malformed_patient_id_does_not_pass(self):
+        patient_id = "11111111-2222-4333-8444-555555555555"
+        for field in (
+            "assocPatientId: ------------------------------------",
+            f"assocPatientId:\n{patient_id}",
+            f"assocPatientId: not available; encounterId: {patient_id}",
+            f"assocPatientId: {patient_id}abcdef",
+            f"assocPatientId: {patient_id}_bad",
+            "assocPatientId (patient_id): patient-1",
+        ):
+            with self.subTest(field=field):
+                result = self._run(f"{field}\n- deviceRef: `MASIMO-RADIUS7-0061`")
+                self.assertFalse(result["passed"], result)
+
+    def test_stale_ontology_count_still_fails_with_formatted_ids(self):
+        result = self._run(
+            "assocPatientId: 11111111-2222-4333-8444-555555555555\n"
+            "deviceRef: MASIMO-RADIUS7-0061",
+            expected_count=115,
+        )
+        self.assertTrue(result["results"][0]["mixedSourceGrounded"], result)
+        self.assertEqual(result["results"][0]["associationCount"], 100)
+        self.assertFalse(result["passed"], result)
 
     def test_association_without_real_ids_fails(self):
         result = self._run("- **assocPatientId**: `patient-1`\n- **deviceRef**: `device-1`")

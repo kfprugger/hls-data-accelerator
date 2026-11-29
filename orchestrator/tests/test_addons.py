@@ -826,6 +826,7 @@ class WowDemoAddonWiringTests(unittest.IsolatedAsyncioTestCase):
             {"id": "img-id", "type": "Lakehouse", "displayName": "imaging_lakehouse"},
             {"id": "p360-id", "type": "Lakehouse", "displayName": "patient360"},
             {"id": "silver-id", "type": "Lakehouse", "displayName": "healthcare1_msft_silver"},
+            {"id": "projection-id", "type": "Notebook", "displayName": "create_device_association_table"},
             {"id": "eh-id", "type": "KQLDatabase", "displayName": "MasimoEventhouse"},
         ]
         runner.cloud = Mock()
