@@ -2730,11 +2730,11 @@ export function DeployWizard() {
               Preview resources
             </Button>
           </Tooltip>
-          <Tooltip title={"Run a simulated deployment to preview the UI (no Azure/Fabric resources created)"} describeChild>
+          {import.meta.env.DEV && (<Tooltip title={"Run a simulated deployment to preview the UI (no Azure/Fabric resources created)"} describeChild>
             <Button onClick={handleMockDeploy} variant="outlined" size="small" startIcon={<Science />}>
               Mock Deploy
             </Button>
-          </Tooltip>
+          </Tooltip>)}
         </div>
       </div>
 

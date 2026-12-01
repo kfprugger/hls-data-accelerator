@@ -129,6 +129,20 @@ resource environmentStorage 'Microsoft.App/managedEnvironments/storages@2024-03-
     }
   }
 }
+// Sandboxes mount the share through this storage at /data-share (gateway/lifecycle.py), so peers' folders stay unwritable.
+resource environmentStorageReadOnly 'Microsoft.App/managedEnvironments/storages@2024-03-01' = {
+  parent: environment
+  name: 'sandboxes-ro'
+  properties: {
+    azureFile: {
+      accountName: storage.name
+      accountKey: storage.listKeys().keys[0].value
+      shareName: share.name
+      accessMode: 'ReadOnly'
+    }
+  }
+  dependsOn: [environmentStorage]
+}
 
 resource gatewayContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(resourceGroup().id, gatewayIdentity.id, 'Contributor')
@@ -262,7 +276,7 @@ resource gateway 'Microsoft.App/containerApps@2024-03-01' = if (deployGateway) {
       scale: { minReplicas: 1, maxReplicas: 1 }
     }
   }
-  dependsOn: [gatewayContributor, gatewayTables, gatewaySecrets, gatewayIdentityOperator, gatewayPull, sandboxPull, environmentStorage, sandboxTable]
+  dependsOn: [gatewayContributor, gatewayTables, gatewaySecrets, gatewayIdentityOperator, gatewayPull, sandboxPull, environmentStorage, environmentStorageReadOnly, sandboxTable]
 }
 
 output gatewayFqdn string = deployGateway ? gateway!.properties.configuration.ingress.fqdn : ''

@@ -455,7 +455,9 @@ export function getCallerId(token?: string): string {
     const parts = token.split('.');
     if (parts.length >= 2) {
       const claims = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8')) as Record<string, unknown>;
-      if (claims.oid && typeof claims.oid === 'string') return claims.oid;
+      if (claims.oid && typeof claims.oid === 'string') {
+        return typeof claims.tid === 'string' ? `${claims.tid}:${claims.oid}` : claims.oid;
+      }
     }
   } catch {
     // fallback to hash
@@ -557,41 +559,44 @@ function lakehouseInfo(): LakehouseInfo {
 }
 
 /* ------------------------------------------------------------------ SQL Pools */
-const pools = new Map<string, { token: string; pool: sql.ConnectionPool; lastUsed: number; expiresOn: number }>();
+// Keyed by caller + database + token; the entry holds the connect promise so concurrent first calls share one connect.
+const pools = new Map<string, { connecting: Promise<sql.ConnectionPool>; pool?: sql.ConnectionPool; lastUsed: number; expiresOn: number }>();
+// Pools replaced while still serving requests; closed by a later sweep once they have no borrowed or pending connections.
+const draining = new Set<sql.ConnectionPool>();
+
+const poolBusy = (pool: sql.ConnectionPool): boolean => pool.borrowed > 0 || pool.pending > 0;
 
 export async function getPool(token: string, database: string): Promise<sql.ConnectionPool> {
   if (!SQL_SERVER || /^0{8}-/.test(WORKSPACE_ID)) {
     throw new Error('Fabric SQL is not configured: run scripts/setup_fabric.py, then redeploy with `npx rayfin up`.');
   }
   const caller = getCallerId(token);
-  const poolKey = `${database}:${caller}:${crypto.createHash('sha256').update(token).digest('hex')}`;
+  const poolKey = `${caller}:${database}:${crypto.createHash('sha256').update(token).digest('hex')}`;
   const now = Date.now();
   const existing = pools.get(poolKey);
-  if (existing && existing.pool.connected && existing.expiresOn > now) {
+  if (existing && (!existing.pool || (existing.pool.connected && existing.expiresOn > now))) {
     existing.lastUsed = now;
-    return existing.pool;
+    return existing.connecting;
   }
 
-  // Clean up only idle, expired, or disconnected pools; never close in-flight pools of other callers
-  for (const [k, v] of pools.entries()) {
-    const isExpired = v.expiresOn <= now;
-    const isIdle = now - v.lastUsed > 5 * 60_000;
-    if ((!v.pool.connected || isExpired || isIdle) && v.pool.borrowed === 0 && v.pool.pending === 0) {
+  // Close only idle, expired, or disconnected pools that no request is using; leave connects in flight alone.
+  for (const [k, v] of pools) {
+    if (!v.pool || k === poolKey) continue;
+    if ((!v.pool.connected || v.expiresOn <= now || now - v.lastUsed > 5 * 60_000) && !poolBusy(v.pool)) {
       pools.delete(k);
       void v.pool.close().catch(() => undefined);
     }
   }
-
-  const pool = new sql.ConnectionPool({
-    server: SQL_SERVER,
-    database,
-    options: { encrypt: true, trustServerCertificate: false },
-    authentication: { type: 'azure-active-directory-access-token', options: { token } },
-    pool: { max: 12, min: 0, idleTimeoutMillis: 60_000 },
-    requestTimeout: 60_000,
-    connectionTimeout: 30_000,
-  });
-  await pool.connect();
+  for (const pool of draining) {
+    if (!poolBusy(pool)) {
+      draining.delete(pool);
+      void pool.close().catch(() => undefined);
+    }
+  }
+  if (existing?.pool) {
+    if (poolBusy(existing.pool)) draining.add(existing.pool);
+    else void existing.pool.close().catch(() => undefined);
+  }
 
   let expiresOn = now + 50 * 60_000;
   try {
@@ -606,8 +611,25 @@ export async function getPool(token: string, database: string): Promise<sql.Conn
     // fallback
   }
 
-  pools.set(poolKey, { token, pool, lastUsed: now, expiresOn });
-  return pool;
+  const pool = new sql.ConnectionPool({
+    server: SQL_SERVER,
+    database,
+    options: { encrypt: true, trustServerCertificate: false },
+    authentication: { type: 'azure-active-directory-access-token', options: { token } },
+    pool: { max: 12, min: 0, idleTimeoutMillis: 60_000 },
+    requestTimeout: 60_000,
+    connectionTimeout: 30_000,
+  });
+  const entry: { connecting: Promise<sql.ConnectionPool>; pool?: sql.ConnectionPool; lastUsed: number; expiresOn: number } =
+    { connecting: pool.connect(), lastUsed: now, expiresOn };
+  pools.set(poolKey, entry);
+  try {
+    entry.pool = await entry.connecting;
+  } catch (error) {
+    if (pools.get(poolKey) === entry) pools.delete(poolKey);
+    throw error;
+  }
+  return entry.pool;
 }
 
 function normalise(value: unknown): Cell {

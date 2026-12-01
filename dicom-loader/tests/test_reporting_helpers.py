@@ -272,6 +272,63 @@ class ImagingManifestRecordTests(unittest.TestCase):
         self.assertIsNone(record["conditionDisplay"])
         self.assertIsNone(record["fhirImagingStudyId"])
 
+    def test_worker_does_not_count_study_uploaded_when_imaging_study_post_fails(self) -> None:
+        load_dicom = self.import_load_dicom_with_fakes()
+
+        class FakeTcia:
+            def get_series_for_study(self, study_uid):
+                return [{"SeriesInstanceUID": "tcia-series"}]
+
+            def download_series(self, series_uid, download_dir):
+                return ["downloaded.dcm"]
+
+        class FakeAzure:
+            fhir_token = "token"
+
+            def __init__(self) -> None:
+                self.texts: list[str] = []
+
+            def upload_blob(self, blob_path, file_path):
+                return blob_path
+
+            def upload_text(self, blob_path, content):
+                self.texts.append(blob_path)
+
+        def failing_post(*args, **kwargs):
+            raise RuntimeError("ImagingStudy POST failed (400)")
+
+        azure = FakeAzure()
+        stats = {"uploaded": 0, "failed": 0, "imaging_studies_created": 0, "blobs_written": 0}
+        with patch.multiple(
+            load_dicom,
+            TCIAClient=FakeTcia,
+            get_patient_info=lambda *args: {"idOrig": "patient-1"},
+            get_patient_conditions=lambda *args: [],
+            get_studies_for_collection=lambda *args: [{"StudyInstanceUID": "tcia-study"}],
+            retag_series=lambda **kwargs: ("1.2.study", "1.2.series", ["/tmp/instance_0000.dcm"], {}),
+            create_imaging_study=failing_post,
+        ), tempfile.TemporaryDirectory() as tmp_base, self.assertLogs(load_dicom.logger, "ERROR") as logs:
+            load_dicom.process_single_patient_worker(
+                0,
+                {"patientId": "patient-1", "deviceId": "MASIMO-RADIUS7-0001"},
+                "https://fhir.example",
+                azure,
+                set(),
+                {"mappings": [], "default": {"collection": "LIDC-IDRI", "modality": "CT"}},
+                ["Hospital"],
+                [{"StudyInstanceUID": "tcia-study"}],
+                "LIDC-IDRI",
+                stats,
+                tmp_base,
+            )
+
+        self.assertIn("ImagingStudy POST failed", "\n".join(logs.output))
+        self.assertEqual(stats["blobs_written"], 1)
+        self.assertEqual(stats["uploaded"], 0)
+        self.assertEqual(stats["failed"], 1)
+        self.assertEqual(stats["imaging_studies_created"], 0)
+        self.assertEqual(azure.texts, [])
+
 
 if __name__ == "__main__":
     unittest.main()

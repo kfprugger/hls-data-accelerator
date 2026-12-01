@@ -622,7 +622,7 @@ class PersistentDatabaseTests(unittest.TestCase):
                 hosted.clear_azure_auth_seal()
                 self.assertFalse(seal_file.exists())
 
-    def test_legacy_version1_seal_rejected_and_unlinked_and_sweep_behavior(self):
+    def test_legacy_version1_seal_rejected_and_unlinked(self):
         import hashlib
         import zlib
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -694,30 +694,7 @@ class PersistentDatabaseTests(unittest.TestCase):
                     self.assertFalse(hosted.restore_azure_auth_cache())
                     self.assertTrue(seal_file.exists())
 
-                # (iii) Sweep deletes peer's legacy seal and keeps version-2 seal
-                with tempfile.TemporaryDirectory() as shared_root_str:
-                    shared_root = Path(shared_root_str)
-                    peer_legacy = shared_root / "peer_legacy"
-                    peer_legacy.mkdir()
-                    (peer_legacy / ".encrypted-azure-auth.bin").write_bytes(b"HLS1" + nonce_v1 + ciphertext_v1)
-
-                    peer_v2 = shared_dir_v2 = shared_root / "peer_v2"
-                    peer_v2.mkdir()
-                    (peer_v2 / ".encrypted-azure-auth.bin").write_bytes(seal_file.read_bytes())
-
-                    peer_corrupt = shared_root / "peer_corrupt"
-                    peer_corrupt.mkdir()
-                    (peer_corrupt / ".encrypted-azure-auth.bin").write_bytes(b"corrupt-data")
-
-                    sweep_stats = hosted.sweep_legacy_azure_auth_seals(shared_root)
-                    self.assertEqual(sweep_stats["scanned"], 3)
-                    self.assertEqual(sweep_stats["kept"], 1)
-                    self.assertEqual(sweep_stats["deleted"], 2)
-                    self.assertFalse((peer_legacy / ".encrypted-azure-auth.bin").exists())
-                    self.assertFalse((peer_corrupt / ".encrypted-azure-auth.bin").exists())
-                    self.assertTrue((peer_v2 / ".encrypted-azure-auth.bin").exists())
-
-    def test_seal_read_failure_preserves_cache_and_protects_peers(self):
+    def test_seal_read_failure_preserves_cache(self):
         with tempfile.TemporaryDirectory() as data_dir_str, tempfile.TemporaryDirectory() as cli_dir_str:
             data_dir = Path(data_dir_str)
             cli_dir = Path(cli_dir_str)
@@ -773,78 +750,6 @@ class PersistentDatabaseTests(unittest.TestCase):
                 self.assertTrue((cli_dir / "msal_token_cache.json").exists())
                 restored = json.loads((cli_dir / "msal_token_cache.json").read_text())
                 self.assertEqual(restored["RefreshToken"]["rt-1"]["secret"], "v2-refresh-secret")
-
-                # 2. Peer read failures and sweep behavior
-                with tempfile.TemporaryDirectory() as shared_root_str:
-                    shared_root = Path(shared_root_str)
-
-                    # Peer with valid HLS2 seal that hits a transient read failure
-                    peer_transient = shared_root / "peer_transient"
-                    peer_transient.mkdir()
-                    seal_transient = peer_transient / ".encrypted-azure-auth.bin"
-                    seal_transient.write_bytes(original_seal_bytes)
-
-                    # Peer with verified legacy header (HLS1)
-                    peer_legacy = shared_root / "peer_legacy"
-                    peer_legacy.mkdir()
-                    seal_legacy = peer_legacy / ".encrypted-azure-auth.bin"
-                    seal_legacy.write_bytes(b"HLS1" + os.urandom(28))
-
-                    # Peer with verified corrupt 4-byte header
-                    peer_corrupt = shared_root / "peer_corrupt"
-                    peer_corrupt.mkdir()
-                    seal_corrupt = peer_corrupt / ".encrypted-azure-auth.bin"
-                    seal_corrupt.write_bytes(b"BAD0" + os.urandom(28))
-
-                    # Peer with incomplete header (< 4 bytes)
-                    peer_truncated = shared_root / "peer_truncated"
-                    peer_truncated.mkdir()
-                    seal_truncated = peer_truncated / ".encrypted-azure-auth.bin"
-                    seal_truncated.write_bytes(b"HL")
-
-                    # Open-failure case: the file exists when scanned, but opening it under the lock fails
-                    # (peer logged out and re-sealed outside this sweep). An open failure is not proof of a
-                    # legacy header, so the current seal must survive.
-                    peer_recreated = shared_root / "peer_recreated"
-                    peer_recreated.mkdir()
-                    seal_recreated = peer_recreated / ".encrypted-azure-auth.bin"
-                    seal_recreated.write_bytes(original_seal_bytes)
-
-                    real_open = Path.open
-                    def mock_open(path_obj, *args, **kwargs):
-                        resolved = path_obj.resolve()
-                        if resolved == seal_transient.resolve():
-                            raise OSError("SMB transient read failure")
-                        if resolved == seal_recreated.resolve():
-                            # Recreate the file with valid HLS2 seal using real_open
-                            with real_open(seal_recreated, "wb") as f:
-                                f.write(original_seal_bytes)
-                            raise FileNotFoundError("Simulated concurrent peer logout")
-                        return real_open(path_obj, *args, **kwargs)
-
-                    with patch.object(Path, "open", mock_open):
-                        stats = hosted.sweep_legacy_azure_auth_seals(shared_root)
-
-                    self.assertEqual(stats["scanned"], 5)
-                    self.assertEqual(stats["kept"], 0)
-                    self.assertEqual(stats["deleted"], 2)
-                    self.assertEqual(stats["errors"], 3)
-
-                    # Peer seals with read errors survived intact
-                    self.assertTrue(seal_transient.exists())
-                    self.assertEqual(seal_transient.read_bytes(), original_seal_bytes)
-
-                    # Recreated peer replacement seal was not deleted
-                    self.assertTrue(seal_recreated.exists())
-                    self.assertEqual(seal_recreated.read_bytes(), original_seal_bytes)
-
-                    # Truncated seal was not deleted without complete 4-byte header
-                    self.assertTrue(seal_truncated.exists())
-                    self.assertEqual(seal_truncated.read_bytes(), b"HL")
-
-                    # Verified legacy headers were deleted
-                    self.assertFalse(seal_legacy.exists())
-                    self.assertFalse(seal_corrupt.exists())
 
     def _seal_env(self, data_dir: Path, cli_dir: Path) -> dict:
         return {
@@ -943,26 +848,10 @@ class PersistentDatabaseTests(unittest.TestCase):
                     writer.join(0.5)
                     return old, writer, results
 
-                # Sweeper: legacy header read, writer races to replace it.
-                seal_file.write_bytes(b"HLS1" + os.urandom(40))
-                real_open = Path.open
-                race = {}
-                def racing_open(path_obj, *args, **kwargs):
-                    if path_obj == seal_file and not race:
-                        handle, race["writer"], race["results"] = reseal_while_reading(lambda: real_open(path_obj, *args, **kwargs))
-                        return handle
-                    return real_open(path_obj, *args, **kwargs)
-                with patch.object(Path, "open", racing_open):
-                    stats = hosted.sweep_legacy_azure_auth_seals(data_dir.parent)
-                race["writer"].join(15)
-                self.assertEqual(race["results"], [True])
-                self.assertEqual(stats["deleted"], 1)
-                self.assertEqual(seal_file.read_bytes()[:4], b"HLS2")
-
                 # Restore: invalid envelope read, writer races to replace it.
                 seal_file.write_bytes(b"BAD0" + os.urandom(40))
                 real_read_bytes = Path.read_bytes
-                race.clear()
+                race = {}
                 def racing_read_bytes(path_obj, *args, **kwargs):
                     if path_obj == seal_file and not race:
                         old, race["writer"], race["results"] = reseal_while_reading(lambda: real_read_bytes(path_obj, *args, **kwargs))
@@ -975,40 +864,6 @@ class PersistentDatabaseTests(unittest.TestCase):
                 self.assertTrue(hosted.restore_azure_auth_cache())
                 restored = json.loads((restore_cli / "msal_token_cache.json").read_text())
                 self.assertEqual(restored["RefreshToken"]["rt-1"]["secret"], "replacement-refresh-secret")
-
-                # A held lock is a busy seal, not a corrupt one: cleanup leaves it in place.
-                seal_file.write_bytes(b"HLS1" + os.urandom(40))
-                with hosted._seal_lock(seal_file):
-                    with patch.object(hosted, "_SWEEP_LOCK_TIMEOUT_SECONDS", 0.1):
-                        stats = hosted.sweep_legacy_azure_auth_seals(data_dir.parent)
-                self.assertEqual((stats["deleted"], stats["errors"]), (0, 1))
-                self.assertTrue(seal_file.exists())
-
-    def test_startup_sweep_gives_up_when_peer_lock_cannot_be_created(self):
-        # A peer directory that refuses the lock file must cost the startup sweep its short lock
-        # timeout, not spin forever; the peer's seal stays in place.
-        with tempfile.TemporaryDirectory() as root_str:
-            shared_root = Path(root_str)
-            seal_file = shared_root / "peer" / ".encrypted-azure-auth.bin"
-            seal_file.parent.mkdir()
-            seal_file.write_bytes(b"HLS1" + os.urandom(40))
-            real_open = os.open
-            lock_attempts = []
-
-            def deny_lock(path, flags, *args, **kwargs):
-                if str(path).endswith(".lock"):
-                    lock_attempts.append(path)
-                    if len(lock_attempts) > 200:
-                        raise AssertionError("seal lock kept retrying after its deadline")
-                    raise PermissionError(13, "Permission denied", str(path))
-                return real_open(path, flags, *args, **kwargs)
-
-            with patch.object(hosted.os, "open", deny_lock), \
-                 patch.object(hosted, "_SWEEP_LOCK_TIMEOUT_SECONDS", 0.1):
-                stats = hosted.sweep_legacy_azure_auth_seals(shared_root)
-            self.assertLess(len(lock_attempts), 200)
-            self.assertEqual((stats["scanned"], stats["deleted"], stats["errors"]), (1, 0, 1))
-            self.assertTrue(seal_file.exists())
 
     def test_hotfix_tar_requires_matching_image_commit_and_never_runs_from_shared_dir(self):
         import io
@@ -1380,7 +1235,8 @@ class SealLockAndSignOutTests(unittest.TestCase):
         return patch.object(hosted, "_exclusive_create", observed_create), polling
 
     def test_sealer_queued_behind_peer_lock_seals_nothing_after_sign_out(self):
-        # The review's sequence: a peer sweep holds our lock, the sealer polls, sign-out runs, the peer releases.
+        # The review's sequence: another holder (the outgoing revision in an image roll) holds our lock, the sealer polls,
+        # sign-out runs, the holder releases.
         self.assertTrue(hosted.seal_azure_auth_cache())
         self.lock.write_bytes(b"0" * 32)
         observer, polling = self._observe_sealer_polling()
@@ -1595,7 +1451,7 @@ class SealLockAndSignOutTests(unittest.TestCase):
         sealed = self.seal.read_bytes()
         for f in self.cli.iterdir():
             f.unlink()
-        self.lock.write_bytes(b"d" * 32)  # a peer's sweep holds the lock
+        self.lock.write_bytes(b"d" * 32)  # another holder has the lock
         with patch.object(hosted, "_SEAL_LOCK_TIMEOUT_SECONDS", 0.2):
             # M14: a busy lock is not a bad seal.
             self.assertFalse(hosted.restore_azure_auth_cache())
@@ -1605,24 +1461,6 @@ class SealLockAndSignOutTests(unittest.TestCase):
             hosted.clear_azure_auth_seal()
         self.assertFalse(self.seal.exists())
         self.assertEqual(self.lock.read_bytes(), b"d" * 32, "sign-out removed a lock it does not own")
-
-    def test_startup_sweep_waits_two_seconds_per_busy_peer(self):
-        # M20: one busy peer must not hold up startup for the full seal-lock timeout.
-        shared = self.root / "shared"
-        for peer in ("peer-a", "peer-b"):
-            (shared / peer).mkdir(parents=True)
-            (shared / peer / hosted._SEAL_FILENAME).write_bytes(b"HLS1" + os.urandom(40))
-            (shared / peer / (hosted._SEAL_FILENAME + ".lock")).write_bytes(b"e" * 32)
-        clock = [1000.0]
-
-        def fake_sleep(seconds):
-            clock[0] += seconds
-
-        with patch.object(hosted.time, "monotonic", lambda: clock[0]), patch.object(hosted.time, "sleep", fake_sleep):
-            stats = hosted.sweep_legacy_azure_auth_seals(shared)
-        self.assertEqual((stats["scanned"], stats["deleted"], stats["errors"]), (2, 0, 2))
-        self.assertGreaterEqual(clock[0] - 1000.0, 4.0)
-        self.assertLess(clock[0] - 1000.0, 4.5)
 
     def test_seal_and_restored_files_are_owner_only(self):
         # M21
@@ -1739,7 +1577,7 @@ class SealEventLoopTests(unittest.IsolatedAsyncioTestCase):
         return result, max(b - a for a, b in zip(ticks, ticks[1:]))
 
     async def test_sign_in_seal_waits_off_the_event_loop(self):
-        self.lock.write_bytes(b"1" * 32)  # a peer's sweep holds the lock for a moment
+        self.lock.write_bytes(b"1" * 32)  # another holder (the outgoing revision in an image roll) has the lock for a moment
         asyncio.get_running_loop().call_later(0.3, self.lock.unlink)
         process = AsyncMock()
         process.stdout = asyncio.StreamReader()

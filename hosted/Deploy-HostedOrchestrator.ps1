@@ -753,6 +753,16 @@ if (-not $SkipImages) {
 }
 
 if ($SkipInfra) {
+    # main.bicep creates 'sandboxes-ro'. A gateway bootstrapped before it needs it before sandboxes mount /data-share from it.
+    $environmentName = ($existingApp.properties.managedEnvironmentId -split '/')[-1]
+    $envStorages = Invoke-AzJson @('containerapp', 'env', 'storage', 'list', '--name', $environmentName, '--resource-group', $ResourceGroup)
+    if (-not ($envStorages -and @($envStorages.name) -contains 'sandboxes-ro')) {
+        $keys = @(Invoke-AzJson @('storage', 'account', 'keys', 'list', '--account-name', $storage, '--resource-group', $ResourceGroup))
+        $null = Invoke-AzJson @('containerapp', 'env', 'storage', 'set', '--name', $environmentName, '--resource-group', $ResourceGroup,
+            '--storage-name', 'sandboxes-ro', '--access-mode', 'ReadOnly', '--azure-file-account-name', $storage,
+            '--azure-file-account-key', $keys[0].value, '--azure-file-share-name', 'sandboxes')
+        $keys = $null
+    }
     $null = Invoke-AzJson @('containerapp', 'update', '--name', 'hls-gateway', '--resource-group', $ResourceGroup,
         '--image', $gatewayImage, '--set-env-vars', "HLS_SANDBOX_IMAGE=$sandboxImage")
     Wait-GatewayHealth $defaultFqdn 10 -CheckRevision

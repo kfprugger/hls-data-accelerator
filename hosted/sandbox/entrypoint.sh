@@ -15,5 +15,6 @@ mkdir -p "$HLS_STATE_DIR"
 # .hls-hotfix-commit marker equals HLS_IMAGE_COMMIT; an unpack failure stops the sandbox.
 /app/hls-data-accelerator/orchestrator/.venv/bin/python /app/hls-data-accelerator/orchestrator/shared/hotfix.py
 # Same backend launch used by Start-WebUI.ps1; exec preserves SIGTERM delivery.
-# HOME (Azure credentials) is container-local. Only HLS_DATA_DIR is mounted.
+# HOME (Azure credentials) is container-local. HLS_DATA_DIR is this sandbox's own share folder;
+# HLS_SHARED_DATA_DIR is the whole share, mounted read-only.
 exec /app/hls-data-accelerator/orchestrator/.venv/bin/python /app/hls-data-accelerator/orchestrator/local_server.py

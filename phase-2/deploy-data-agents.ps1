@@ -73,50 +73,7 @@ function Get-AccessTokenForResource {
 function Get-FabricAccessToken { return Get-AccessTokenForResource -ResourceUrl "https://api.fabric.microsoft.com" }
 
 . (Join-Path $PSScriptRoot '../utilities/data-agent-selection.ps1')
-
-function Invoke-FabricApi {
-    param (
-        [string]$Method   = "GET",
-        [string]$Endpoint,
-        [object]$Body     = $null,
-        [int]$MaxRetries   = 3
-    )
-    $token   = Get-FabricAccessToken
-    $headers = @{ "Authorization" = "Bearer $token"; "Content-Type" = "application/json"; "x-ms-fabric-skill" = "e2e-medallion-architecture" }
-    $uri     = "$FabricApiBase$Endpoint"
-    $bodyJson = if ($Body) { $Body | ConvertTo-Json -Depth 20 -Compress } else { $null }
-
-    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
-        try {
-            $params = @{ Method = $Method; Uri = $uri; Headers = $headers; TimeoutSec = 120 }
-            if ($bodyJson -and $Method -ne "GET") { $params["Body"] = $bodyJson }
-            return (Invoke-RestMethod @params)
-        }
-        catch {
-            $statusCode = $null
-            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
-            $readOnly = $Method.ToUpperInvariant() -in @('GET','HEAD','OPTIONS')
-            $exception = $_.Exception
-            $transport = $false
-            $tlsFailure = $false
-            while ($exception) {
-                if ($exception -is [System.Security.Authentication.AuthenticationException]) { $tlsFailure = $true }
-                if ($exception -is [System.IO.IOException] -or $exception -is [System.Net.Sockets.SocketException] -or $exception -is [System.TimeoutException] -or $exception -is [System.OperationCanceledException]) { $transport = $true }
-                $exception = $exception.InnerException
-            }
-            if (($statusCode -eq 429 -or ($readOnly -and ($statusCode -ge 500 -or (-not $statusCode -and $transport -and -not $tlsFailure)))) -and $attempt -lt $MaxRetries) {
-                $retryAfter = [Math]::Min(120, 10 * [Math]::Pow(2, $attempt - 1))
-                if ($statusCode -eq 429) {
-                    try { $retryAfter = [int]$_.Exception.Response.Headers["Retry-After"] } catch {}
-                }
-                Write-Host "  Fabric API transient HTTP ${statusCode}. Waiting ${retryAfter}s... (attempt $attempt/$MaxRetries)" -ForegroundColor Yellow
-                Start-Sleep -Seconds $retryAfter
-                continue
-            }
-            throw $_
-        }
-    }
-}
+. (Join-Path $PSScriptRoot '../utilities/fabric-api.ps1')
 
 function ConvertTo-Base64 {
     param ([string]$Text)

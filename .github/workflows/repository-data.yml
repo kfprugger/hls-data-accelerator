@@ -3,6 +3,7 @@ name: Repository source integrity
 on:
   push:
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -45,5 +46,14 @@ jobs:
       - name: Exercise backend regressions
         working-directory: orchestrator
         run: python -m unittest discover -s tests -p 'test_*.py'
+      - name: Exercise hosted gateway and hosted deploy regressions
+        run: |
+          python -m venv "$RUNNER_TEMP/hosted"
+          "$RUNNER_TEMP/hosted/bin/python" -m pip install -r hosted/gateway/requirements.txt pytest==8.4.2
+          "$RUNNER_TEMP/hosted/bin/python" -m pytest hosted/gateway/tests hosted/tests -q -p no:cacheprovider
       - name: Check deployment-script syntax
         run: pwsh -NoProfile -File ./test_deploy_logic.ps1
+      - name: Exercise PowerShell helper regressions
+        run: |
+          pwsh -NoProfile -File ./utilities/tests/test_fabric_api.ps1
+          pwsh -NoProfile -File ./cleanup/tests/test_remove_fhir_data.ps1

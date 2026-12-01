@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -271,6 +272,17 @@ def _host(value: str) -> str:
     return (parsed.hostname or "").lower()
 
 
+def _tied(value: str, ties: list[str]) -> list[str]:
+    """The ties found in a URL, bare host or connection string (``Endpoint=sb://h/;...``, ``tcp:h,1433``).
+
+    A host tie (it has a dot) must equal a whole hostname in ``value``: ``hls.blob.core.windows.net`` is not
+    in ``https://myhls.blob.core.windows.net``. Other ties (the workspace id) are matched as substrings.
+    """
+    value = value.lower()
+    hosts = {token.strip(".-") for token in re.split(r"[^a-z0-9._-]+", value)}
+    return [t for t in ties if t and (t in hosts if "." in t else t in value)]
+
+
 def _resource_group_of(resource_id: str) -> str:
     parts = resource_id.split("/")
     lowered = [p.lower() for p in parts]
@@ -410,8 +422,7 @@ class DeploymentTeardown:
         found: set[str] = set()
         for container in resource.get("containers") or []:
             for env in (container or {}).get("env") or []:
-                value = str((env or {}).get("value") or "").lower()
-                found.update(t for t in ties if t and t in value)
+                found.update(_tied(str((env or {}).get("value") or ""), ties))
         return sorted(found)
 
     def _plan_front_ends(self, plan: TeardownPlan) -> None:
@@ -574,8 +585,8 @@ class DeploymentTeardown:
         hosts = [t for t in plan.tie_values if "." in t]
         count = 0
         for connection in self.rest.pages(f"{FABRIC}/v1/connections", FABRIC, fields=("id",)):
-            path = str(((connection.get("connectionDetails") or {}).get("path")) or "").lower()
-            if path and any(h in path for h in hosts):
+            path = str(((connection.get("connectionDetails") or {}).get("path")) or "")
+            if path and _tied(path, hosts):
                 self.rest.call("DELETE", f"{FABRIC}/v1/connections/{connection['id']}", FABRIC)
                 self._record("Fabric connection", connection.get("displayName", connection["id"]))
                 self.report.log("success", f"Deleted Fabric connection '{connection.get('displayName')}'")
@@ -583,11 +594,11 @@ class DeploymentTeardown:
         if not count:
             self.report.log("info", "No Fabric connections point at this deployment's endpoints")
 
-    def _graph_delete_apps(self, display_name: str, owner_prefix: str | None) -> None:
+    def _graph_delete_apps(self, display_name: str, owner_prefix: str) -> None:
         query = urllib.parse.quote(f"displayName eq '{display_name.replace(chr(39), chr(39) * 2)}'")
         for app in self.rest.pages(f"{GRAPH}/v1.0/applications?$filter={query}&$select=id,appId,displayName,tags", GRAPH,
                                    fields=("id", "appId")):
-            if owner_prefix is not None and not any(str(t).lower().startswith(owner_prefix) for t in app.get("tags") or []):
+            if not any(str(t).lower().startswith(owner_prefix) for t in app.get("tags") or []):
                 self.report.log("warn", f"Kept Entra app '{display_name}' ({app['appId']}): owner tag does not match this deployment")
                 continue
             by_app = urllib.parse.quote(f"appId eq '{app['appId']}'")
@@ -596,20 +607,32 @@ class DeploymentTeardown:
             self.rest.call("DELETE", f"{GRAPH}/v1.0/applications/{app['id']}", GRAPH)
             self._record("Entra app", f"{display_name} ({app['appId']})")
             self.report.log("success", f"Deleted Entra app '{display_name}' and its service principal")
-        if owner_prefix is None:  # the workspace identity's own service principal, if it outlived deprovisioning
-            for sp in self.rest.pages(f"{GRAPH}/v1.0/servicePrincipals?$filter={query}&$select=id,appId,servicePrincipalType",
-                                      GRAPH, fields=("id", "appId")):
-                if sp.get("servicePrincipalType") in ("ManagedIdentity", "Application"):
-                    self.rest.call("DELETE", f"{GRAPH}/v1.0/servicePrincipals/{sp['id']}", GRAPH)
-                    self._record("Entra service principal", f"{display_name} ({sp['appId']})")
 
     def _delete_workspace_identity(self, plan: TeardownPlan) -> None:
+        # Read the identity before deprovisioning: afterwards only its ids say which Entra objects are ours.
+        try:
+            _, workspace = self.rest.call("GET", f"{FABRIC}/v1/workspaces/{plan.workspace_id}", FABRIC)
+        except HttpError as error:
+            workspace = None
+            self.report.log("warn", f"Workspace identity read: {error}")
+        identity = (workspace or {}).get("workspaceIdentity") or {}
         try:
             self.rest.call("POST", f"{FABRIC}/v1/workspaces/{plan.workspace_id}/deprovisionIdentity", FABRIC)
             self.report.log("success", "Workspace identity deprovisioned")
         except HttpError as error:
             self.report.log("warn", f"Workspace identity deprovision: {error}")
-        self._graph_delete_apps(self.spec.workspace_name, owner_prefix=None)
+        app_id, sp_id = identity.get("applicationId"), identity.get("servicePrincipalId")
+        if not (app_id and sp_id):  # never fall back to the display name: another tenant app may share it
+            self.report.log("info", "No workspace identity ids to clean up in Entra")
+            return
+        # Deprovisioning normally removes these; delete any leftover by id (404 means already gone).
+        status, _ = self.rest.call("DELETE", f"{GRAPH}/v1.0/servicePrincipals/{urllib.parse.quote(sp_id, safe='')}", GRAPH)
+        if status != 404:
+            self._record("Entra service principal", f"{self.spec.workspace_name} ({app_id})")
+        app = urllib.parse.quote(app_id, safe="")
+        status, _ = self.rest.call("DELETE", f"{GRAPH}/v1.0/applications(appId='{app}')", GRAPH)
+        if status != 404:
+            self._record("Entra app", f"{self.spec.workspace_name} ({app_id})")
 
     def _delete_workspace(self, plan: TeardownPlan) -> None:
         self.rest.call("DELETE", f"{FABRIC}/v1/workspaces/{plan.workspace_id}", FABRIC)

@@ -604,8 +604,6 @@ def process_single_patient_worker(
             with stats_lock:
                 stats["blobs_written"] += 1
 
-        with stats_lock:
-            stats["uploaded"] += 1
         logger.info("  [%d] Uploaded study %s (%d files)", idx + 1, study_uid, len(retagged_files))
 
         img_study_id = None
@@ -645,6 +643,9 @@ def process_single_patient_worker(
         manifest_path = f"_manifest/studies/{patient_id}/{study_uid}.json"
         azure.upload_text(manifest_path, json.dumps(manifest_record, separators=(",", ":"), sort_keys=True))
         logger.info("  [%d] Wrote imaging manifest %s", idx + 1, manifest_path)
+        # Count only after ImagingStudy POST and manifest write both succeeded.
+        with stats_lock:
+            stats["uploaded"] += 1
 
         # Clean up temp files for this patient
         shutil.rmtree(download_dir, ignore_errors=True)
@@ -816,7 +817,7 @@ def main():
 
     if fixture_manifest and (stats["failed"] > 0 or stats["uploaded"] != len(associations) or stats["imaging_studies_created"] != len(associations)):
         raise RuntimeError(f"Canonical DICOM load incomplete: {stats}")
-    if stats["failed"] > 0 and stats["uploaded"] == 0:
+    if stats["failed"] > 0 or stats["uploaded"] != len(associations):
         sys.exit(1)
 
 

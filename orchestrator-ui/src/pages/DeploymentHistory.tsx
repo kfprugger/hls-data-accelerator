@@ -234,7 +234,7 @@ export function DeploymentHistory() {
     };
     const refresh = useCallback(() => {
         setError("");
-        const mockDeps = listMockDeployments();
+        const mockDeps = import.meta.env.DEV ? listMockDeployments() : [];
         listDeployments()
             .then(async (real) => {
             const merged = [...mockDeps, ...(await hydrateRunningTeardownBatches(real))];

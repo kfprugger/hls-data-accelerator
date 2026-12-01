@@ -74,7 +74,7 @@ def fhir_request(method, path, token, data=None):
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     
     try:
-        with urllib.request.urlopen(req) as response:
+        with urllib.request.urlopen(req, timeout=60) as response:
             return json.loads(response.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         error_body = e.read().decode('utf-8')
@@ -299,6 +299,11 @@ def main():
     
     # Verify
     verify_associations(token)
+
+    # PUT by fixed id is idempotent, so created counts new and pre-existing associations alike.
+    if created < DEVICE_COUNT:
+        print(f"\nERROR: only {created}/{DEVICE_COUNT} device associations written")
+        sys.exit(1)
     
     print("\n" + "=" * 60)
     print("COMPLETE")

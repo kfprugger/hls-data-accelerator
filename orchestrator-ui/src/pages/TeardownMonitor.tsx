@@ -183,6 +183,7 @@ export function TeardownMonitor() {
     const [instances, setInstances] = useState<TeardownInstance[]>([]);
     const [dismissedIds, setDismissedIds] = useState<Set<string>>(new Set());
     const [operatorMode, setOperatorMode] = useState(false);
+    const [error, setError] = useState("");
     // Load dismissed from backend on mount
     useEffect(() => {
         requestJson<string[]>("/api/dismissed-teardowns", { timeoutMs: 5000, retry: 1 })
@@ -209,12 +210,13 @@ export function TeardownMonitor() {
             return next;
         });
     };
-    const poll = useCallback(() => {
-        // 1. Gather mock teardowns
-        const allMocks = listMockTeardowns();
+    // Resolves whether any teardown is still running, or null when the backend call failed.
+    const poll = useCallback((): Promise<boolean | null> => {
+        // 1. Gather mock teardowns (dev-only preview)
+        const allMocks = import.meta.env.DEV ? listMockTeardowns() : [];
         const mockInstances = allMocks.map((inst) => getMockTeardownInstance(inst.instanceId) ?? inst);
         // 2. Fetch real teardowns from the backend
-        listDeployments()
+        return listDeployments()
             .then((realDeployments) => {
             const realTeardowns = realDeployments.filter((d) => {
                 const cs = d.customStatus;
@@ -259,17 +261,36 @@ export function TeardownMonitor() {
                 };
             });
             // Combine both real and mock instances
-            setInstances([...mappedReal, ...mockInstances]);
+            const next = [...mappedReal, ...mockInstances];
+            setInstances(next);
+            setError("");
+            return next.some((i) => i.status === "running");
         })
-            .catch(() => {
-            // Fall back to just mock instances if API is down
-            setInstances(mockInstances);
+            .catch((e) => {
+            setError(e instanceof Error ? `Unable to load teardowns from backend: ${e.message}` : "Unable to load teardowns from backend.");
+            return null;
         });
     }, []);
+    // One fetch on mount, then a 3 s setTimeout chain while a teardown is running or the last fetch failed.
     useEffect(() => {
-        poll();
-        const interval = setInterval(poll, 500);
-        return () => clearInterval(interval);
+        let cancelled = false;
+        let running = false;
+        let timer: number | undefined;
+        const tick = async () => {
+            const result = await poll();
+            if (cancelled)
+                return;
+            // A failed fetch keeps the last known state and tries again, so a blip does not end monitoring.
+            if (result !== null)
+                running = result;
+            if (running || result === null)
+                timer = window.setTimeout(tick, 3000);
+        };
+        void tick();
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+        };
     }, [poll]);
     const visible = instances.filter((i) => !dismissedIds.has(i.instanceId));
     const activeCount = visible.filter((i) => i.status === "running").length;
@@ -289,6 +310,10 @@ export function TeardownMonitor() {
             : `${activeCount} active, ${completedCount} completed`}
         </Typography>
       </div>
+
+      {error && (<Typography style={{ color: "var(--m3-colorStatusDangerForeground1)", display: "block" }} component="span" variant="caption">
+          {error}
+        </Typography>)}
 
       {visible.length === 0 && (<div className={styles.emptyState}>
           <Typography component="span" variant="body2">Select resources on the Teardown tab and click Delete to start teardown.</Typography>

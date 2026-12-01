@@ -90,9 +90,10 @@ def _saved_target() -> dict | None:
 
 
 _SEAL_FILENAME = ".encrypted-azure-auth.bin"
-# Seal writers, restorers and cross-sandbox sweepers serialize on an O_EXCL lock file beside the seal.
-# Azure Files is mounted with ``nobrl``, so fcntl/flock locks are not shared between sandboxes; exclusive
-# create is atomic on SMB and on local filesystems. The lock file holds its owner's random token.
+# Seal writers, restorers and sign-out serialize on an O_EXCL lock file beside the seal.
+# Azure Files is mounted with ``nobrl``, so fcntl/flock locks are not shared between containers, and an image roll
+# briefly runs two revisions on one /data. Exclusive create is atomic on SMB and on local filesystems. The lock
+# file holds its owner's random token.
 # Critical sections are a few KB of I/O, so a lock older than the stale limit belongs to a crashed holder.
 # A lock instance is only ever unlinked by the single winner of an exclusive-create election file named
 # after that instance (``<lock>.break.<instance>``), which the winner re-checks before unlinking. Breaking a
@@ -100,7 +101,6 @@ _SEAL_FILENAME = ".encrypted-azure-auth.bin"
 # a successor's lock. An election file abandoned by a crashed winner is itself broken the same way.
 _SEAL_LOCK_STALE_SECONDS = 60.0
 _SEAL_LOCK_TIMEOUT_SECONDS = 10.0
-_SWEEP_LOCK_TIMEOUT_SECONDS = 2.0
 _SEAL_LOCK_RELEASE_SECONDS = 2.0
 _SEAL_LOCK_POLL_SECONDS = 0.05
 _LOCK_TOKEN = re.compile(rb"[0-9a-f]{32}")
@@ -202,7 +202,7 @@ def _remove_lock_instance(path: Path, instance: str, token: bytes, deadline: flo
 
 
 @contextlib.contextmanager
-def _seal_lock(seal_file: Path, timeout: float | None = None):
+def _seal_lock(seal_file: Path):
     """Hold the per-directory seal lock. Raises TimeoutError (an OSError) when it cannot be acquired.
 
     Raises FileNotFoundError at once when the seal directory does not exist. Not re-entrant: callers take
@@ -210,7 +210,7 @@ def _seal_lock(seal_file: Path, timeout: float | None = None):
     """
     lock = seal_file.with_name(seal_file.name + ".lock")
     token = uuid.uuid4().hex.encode("ascii")
-    deadline = time.monotonic() + (_SEAL_LOCK_TIMEOUT_SECONDS if timeout is None else timeout)
+    deadline = time.monotonic() + _SEAL_LOCK_TIMEOUT_SECONDS
     while not _exclusive_create(lock, token):
         try:
             current = _lock_instance(lock)
@@ -518,68 +518,7 @@ def clear_azure_auth_seal(data_dir: Path | None = None) -> None:
         # Outside the lock-acquisition handlers: a guard timeout or unlink failure here is never retried.
         _unlink_seal_for_sign_out(seal_file)
 
-def _sweep_seal_locked(seal_file: Path) -> str:
-    """Classify and maybe delete one seal; caller holds its lock. Returns the stats key to count."""
-    try:
-        with seal_file.open("rb") as f:
-            header = f.read(4)
-    except Exception as read_exc:
-        _log.warning("Cannot read seal header at %s: %s", seal_file, read_exc)
-        return "errors"
-    if len(header) < 4:
-        _log.warning("Incomplete seal header at %s: read %d bytes, expected 4", seal_file, len(header))
-        return "errors"
-    if header == b"HLS2":
-        return "kept"
-    try:
-        seal_file.unlink(missing_ok=True)
-    except Exception as del_exc:
-        _log.warning("Failed to delete legacy Azure auth seal at %s: %s", seal_file, del_exc)
-        return "errors"
-    _log.info("Deleted legacy Azure auth seal at %s (header=%r)", seal_file, header)
-    return "deleted"
 
-
-def sweep_legacy_azure_auth_seals(shared_root: Path | None = None) -> dict[str, int]:
-    """Startup sweep: delete legacy (version != 2) seals across all sandbox directories.
-
-    Scans only one level deep (<root>/*/<seal file name>). Never recurse further.
-    Never reads contents beyond the 4-byte version header.
-    Header check and unlink happen under the peer's seal lock so a concurrent re-seal is never deleted;
-    a busy lock or unreadable header leaves the seal in place.
-    Never raises out of startup.
-    """
-    stats = {"scanned": 0, "kept": 0, "deleted": 0, "errors": 0}
-    try:
-        root_path = shared_root or (Path(os.environ["HLS_SHARED_DATA_DIR"]) if os.environ.get("HLS_SHARED_DATA_DIR") else None)
-        if not root_path or not root_path.is_dir():
-            return stats
-        for child in root_path.iterdir():
-            try:
-                if not child.is_dir():
-                    continue
-                seal_file = child / _SEAL_FILENAME
-                if not seal_file.is_file():
-                    continue
-                stats["scanned"] += 1
-                try:
-                    with _seal_lock(seal_file, _SWEEP_LOCK_TIMEOUT_SECONDS):
-                        outcome = _sweep_seal_locked(seal_file)
-                except OSError as lock_exc:
-                    _log.warning("Skipping seal at %s; lock unavailable: %s", seal_file, lock_exc)
-                    outcome = "errors"
-                stats[outcome] += 1
-            except Exception as child_exc:
-                stats["errors"] += 1
-                _log.warning("Error inspecting sandbox directory %s: %s", child, child_exc)
-        _log.info(
-            "Legacy auth seal sweep finished: scanned=%d, kept=%d, deleted=%d, errors=%d",
-            stats["scanned"], stats["kept"], stats["deleted"], stats["errors"]
-        )
-    except Exception as exc:
-        _log.warning("Legacy auth seal sweep encountered unexpected error: %s", exc)
-        stats["errors"] += 1
-    return stats
 def _login_snapshot(session_id: str, session: dict) -> dict:
     return {"session_id": session_id, "tool": session["tool"], **session["target"],
             "user_code": session.get("user_code"), "verification_uri": session.get("verification_uri"),

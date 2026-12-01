@@ -6,7 +6,6 @@ import base64
 import hashlib
 import json
 import os
-import tempfile
 from pathlib import Path
 import re
 import shlex
@@ -1408,22 +1407,6 @@ class AddonRunner:
                 shutil.rmtree(root / "work/totalseg", ignore_errors=True)
             await self.command("rayfin-imaging: build_mip.py", [str(py), str(root / "pipeline/volumes/build_mip.py")], root)
             await self.command("rayfin-imaging: build initial volume manifest", [str(py), str(root / "pipeline/volumes/build_manifest.py")], root)
-            if cache_dir is not None:
-                staging: Path | None = None
-                try:
-                    cache_dir.parent.mkdir(parents=True, exist_ok=True)
-                    staging = Path(tempfile.mkdtemp(prefix=f".{cache_dir.name}-tmp-", dir=str(cache_dir.parent)))
-                    shutil.copytree(root / "work/lakehouse", staging / "lakehouse")
-                    shutil.copytree(root / "work/volumes", staging / "volumes")
-                    if not cache_dir.exists():
-                        os.replace(staging, cache_dir)
-                        staging = None
-                    self.log(f"Populated internal shared cache at {cache_dir} for subsequent deployments.", "info")
-                except Exception as cache_exc:
-                    self.log(f"Could not populate internal shared cache: {cache_exc}", "warn")
-                finally:
-                    if staging is not None:
-                        shutil.rmtree(staging, ignore_errors=True)
         try:
             storage = self.resource("Microsoft.Storage/storageAccounts")["name"]
             cohort_py = root / ".venv/bin/python"

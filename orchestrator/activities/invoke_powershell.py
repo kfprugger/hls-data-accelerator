@@ -254,7 +254,6 @@ def run_preflight(config: dict[str, Any]) -> dict[str, Any]:
     process = subprocess.Popen(
         args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, cwd=str(SCRIPT_DIR),
-        shell=(sys.platform == "win32"),
         encoding="utf-8", errors="replace",
         start_new_session=(sys.platform != "win32"),
     )
@@ -613,7 +612,6 @@ def _run_powershell(args: list[str], step_callback: Any = None, pid_callback: An
         stderr=subprocess.STDOUT,
         text=True,
         cwd=str(SCRIPT_DIR),
-        shell=(sys.platform == "win32"),
         bufsize=1,
         encoding="utf-8",
         errors="replace",

@@ -676,7 +676,8 @@ export function PhaseMonitor() {
         XLSX.utils.book_append_sheet(workbook, worksheet, "Security & Artifacts");
         XLSX.writeFile(workbook, `security_artifacts_report_${instanceId}.xlsx`);
     };
-    const isMock = instanceId ? isMockInstance(instanceId) : false;
+    // Mock runs are a dev-only preview; production always reads the backend.
+    const isMock = import.meta.env.DEV && !!instanceId && isMockInstance(instanceId);
     // Reset all deployment-specific states on instanceId change
     useEffect(() => {
         setStatus(null);

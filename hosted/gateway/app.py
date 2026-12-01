@@ -21,6 +21,8 @@ from .lifecycle import (
 from .policy import SESSION_SECONDS, Settings, User, allowed, clean_headers, proxy_headers
 
 log = logging.getLogger("hls.gateway")
+# Each anonymous /auth/login holds a flow (with its PKCE verifier) in memory for 10 minutes; the cap bounds a flood.
+MAX_PENDING_FLOWS = 1000
 
 
 def page(title, body, status=200):
@@ -132,17 +134,19 @@ def create_app(settings=None, manager=None, msal_client=None):
 
     @app.get("/auth/login")
     async def login(request: Request):
-        now = time.time()
-        app.state.flows = {k: v for k, v in app.state.flows.items() if now - v[0] < 600}
-        old_flow = request.session.pop("auth_flow_id", None)
-        app.state.flows.pop(old_flow, None)
+        app.state.flows.pop(request.session.pop("auth_flow_id", None), None)
         # MSAL adds reserved openid/profile scopes and generates/verifies PKCE and nonce.
         flow = await asyncio.to_thread(
             app.state.msal.initiate_auth_code_flow, scopes=["email"],
             redirect_uri=app.state.settings.public_base_url + "/auth/callback",
         )
+        # Trim and insert with no await in between, so concurrent sign-ins cannot pass the cap.
+        # Dicts keep insertion order: drop expired flows, then the oldest beyond the cap.
+        now, flows = time.time(), app.state.flows
+        while flows and (len(flows) >= MAX_PENDING_FLOWS or now - next(iter(flows.values()))[0] >= 600):
+            del flows[next(iter(flows))]
         flow_id = secrets.token_urlsafe(32)
-        app.state.flows[flow_id] = (now, flow)
+        flows[flow_id] = (now, flow)
         request.session["auth_flow_id"] = flow_id
         return RedirectResponse(flow["auth_uri"], status_code=302)
 

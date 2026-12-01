@@ -138,70 +138,7 @@ function Get-KustoAccessToken {
     return Get-AccessTokenForResource -ResourceUrl "https://api.kusto.windows.net"
 }
 
-function Invoke-FabricApi {
-    <#
-    .SYNOPSIS
-        Wrapper for Fabric REST API calls with automatic token refresh and error handling.
-    #>
-    param (
-        [string]$Method = "GET",
-        [string]$Endpoint,
-        [object]$Body = $null,
-        [int]$MaxRetries = 8
-    )
-
-    $token = Get-FabricAccessToken
-    $headers = @{
-        "Authorization" = "Bearer $token"
-        "Content-Type"  = "application/json"
-    }
-
-    $uri = "$FabricApiBase$Endpoint"
-    $bodyJson = if ($Body) { $Body | ConvertTo-Json -Depth 10 } else { $null }
-
-    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
-        try {
-            $params = @{
-                Method  = $Method
-                Uri     = $uri
-                Headers = $headers
-            }
-            if ($bodyJson -and $Method -ne "GET") {
-                $params["Body"] = $bodyJson
-            }
-
-            $response = Invoke-RestMethod @params
-            return $response
-        }
-        catch {
-            $statusCode = $null
-            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
-            $errorBody = ""
-            try { $errorBody = $_.ErrorDetails.Message } catch {}
-
-            # Transport-level failures (SSL/TLS handshake, connection reset, DNS, timeout) surface
-            # with no HTTP response, so $statusCode is null. These are transient and must be retried
-            # too — otherwise a single network blip fails the whole step after all real work succeeded.
-            $isTransport = ($null -eq $statusCode) -and (
-                $_.Exception -is [System.Net.Http.HttpRequestException] -or
-                $_.Exception.Message -match "SSL connection|connection could not be established|actively refused|connection was closed|timed out|Unable to (read|connect|write)|An error occurred while sending the request"
-            )
-            if (($statusCode -eq 429 -or $statusCode -ge 500 -or ($statusCode -eq 403 -and $errorBody -match "RequestDeniedByInboundPolicy") -or $isTransport) -and $attempt -lt $MaxRetries) {
-                $retryAfter = [Math]::Min(120, 10 * [Math]::Pow(2, $attempt - 1))
-                if ($statusCode -eq 429) {
-                    try { $retryAfter = [int]$_.Exception.Response.Headers["Retry-After"] } catch {}
-                }
-                $reason = if ($isTransport) { "Fabric transient network/SSL error" } elseif ($statusCode -eq 403) { "Fabric inbound policy denied request" } elseif ($statusCode -eq 429) { "Rate limited" } else { "Fabric transient HTTP $statusCode" }
-                Write-Host "  $reason. Waiting ${retryAfter}s before retry $($attempt + 1)/$MaxRetries..." -ForegroundColor Yellow
-                Start-Sleep -Seconds $retryAfter
-                continue
-            }
-            else {
-                throw $_
-            }
-        }
-    }
-}
+. (Join-Path $PSScriptRoot 'utilities/fabric-api.ps1')
 
 function Set-MasimoDashboardDefinition {
     param (
@@ -234,7 +171,7 @@ function Set-MasimoDashboardDefinition {
 
     $definition = $dashboardJson | ConvertFrom-Json -ErrorAction Stop
     $payload = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($dashboardJson))
-    $null = Invoke-FabricApi -Method POST -Endpoint "/workspaces/$WorkspaceId/items/$DashboardId/updateDefinition" `
+    $null = Invoke-FabricApi -RetryMutations -Method POST -Endpoint "/workspaces/$WorkspaceId/items/$DashboardId/updateDefinition" `
         -Body @{ definition = @{ parts = @( @{ path = "RealTimeDashboard.json"; payload = $payload; payloadType = "InlineBase64" } ) } }
 
     return @{ Pages = $definition.pages.Count; Tiles = $definition.tiles.Count }
@@ -281,37 +218,6 @@ function Invoke-KustoMgmt {
         }
     }
     return $false
-}
-
-function Wait-FabricItem {
-    <#
-    .SYNOPSIS
-        Polls until a Fabric item is fully provisioned (handles 202 long-running operations).
-    #>
-    param (
-        [string]$WorkspaceId,
-        [string]$ItemType,
-        [string]$ItemName,
-        [int]$TimeoutSeconds = 120
-    )
-
-    # Map type names to REST endpoints
-    # NOTE: Specific endpoints (eventhouses, kqlDatabases) may 404 in newer API versions
-    # Use generic items?type= as primary, with specific endpoints as fallback
-    $endpoint = "items?type=$ItemType"
-
-    $elapsed = 0
-    while ($elapsed -lt $TimeoutSeconds) {
-        try {
-            $items = Invoke-FabricApi -Endpoint "/workspaces/$WorkspaceId/$endpoint"
-            $found = $items.value | Where-Object { $_.displayName -eq $ItemName }
-            if ($found) { return $found }
-        } catch {}
-        Start-Sleep -Seconds 5
-        $elapsed += 5
-        Write-Host "  Waiting for $ItemType '$ItemName'... (${elapsed}s)" -ForegroundColor Gray
-    }
-    throw "Timed out waiting for $ItemType '$ItemName' after ${TimeoutSeconds}s"
 }
 
 # ============================================================================
@@ -695,7 +601,7 @@ if ($Phase2) {
                             credentials          = $connCredentials
                         }
                     }
-                    $newConn = Invoke-FabricApi -Method POST -Endpoint "/connections" -Body $connBody
+                    $newConn = Invoke-FabricApi -RetryMutations -Method POST -Endpoint "/connections" -Body $connBody
                     $connectionId = $newConn.id
                     Write-Host "  ✓ Connection created: fhir-export-$exportStorageAccountName ($connectionId)" -ForegroundColor Green
                 } catch {
@@ -784,7 +690,7 @@ if ($Phase2) {
                     $scMaxRetries = 3
                     for ($scAttempt = 1; $scAttempt -le $scMaxRetries; $scAttempt++) {
                         try {
-                            $null = Invoke-FabricApi -Method POST `
+                            $null = Invoke-FabricApi -RetryMutations -Method POST `
                                 -Endpoint "/workspaces/$workspaceId/items/$BronzeLakehouseId/shortcuts" `
                                 -Body $scBody
                             Write-Host "  ✓ Bronze LH shortcut: $shortcutPath/$shortcutName" -ForegroundColor Green
@@ -1067,7 +973,7 @@ dependencies:
             }
         }
         try {
-            $null = Invoke-FabricApi -Method POST `
+            $null = Invoke-FabricApi -RetryMutations -Method POST `
                 -Endpoint "/workspaces/$workspaceId/items/$kqlDbId/shortcuts?shortcutConflictPolicy=CreateOrOverwrite" `
                 -Body $shortcutBody
             Write-Host "  ✓ $($sc.Name) shortcut → Tables/$($sc.Table)" -ForegroundColor Green
@@ -1178,7 +1084,7 @@ dependencies:
     } else {
         Write-Host "  Creating KQL Dashboard '$mapDashboardName'..." -ForegroundColor White
         try {
-            $dashResp = Invoke-FabricApi -Method POST -Endpoint "/workspaces/$workspaceId/items" `
+            $dashResp = Invoke-FabricApi -RetryMutations -Method POST -Endpoint "/workspaces/$workspaceId/items" `
                 -Body @{ displayName = $mapDashboardName; type = "KQLDashboard"; description = "Location-aware clinical alert dashboard showing HDS-enriched patient/device alerts across facilities." }
             $mapDashId = $dashResp.id
             Write-Host "  ✓ Map dashboard created: $mapDashId" -ForegroundColor Green
@@ -1301,7 +1207,7 @@ dependencies:
         $mapB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($mapDashJson))
 
         try {
-            $null = Invoke-FabricApi -Method POST -Endpoint "/workspaces/$workspaceId/items/$mapDashId/updateDefinition" `
+            $null = Invoke-FabricApi -RetryMutations -Method POST -Endpoint "/workspaces/$workspaceId/items/$mapDashId/updateDefinition" `
                 -Body @{ definition = @{ parts = @( @{ path = "RealTimeDashboard.json"; payload = $mapB64; payloadType = "InlineBase64" } ) } }
             Write-Host "  ✓ Map dashboard definition applied (4 tiles)" -ForegroundColor Green
             Write-Host "    • Alert Locations (map — bubble chart by hospital)" -ForegroundColor Gray
@@ -1511,7 +1417,7 @@ try {
         Write-Host "  ✓ Workspace already exists: $FabricWorkspaceName (ID: $workspaceId)" -ForegroundColor Green
     } else {
         Write-Host "  Creating workspace '$FabricWorkspaceName'..." -ForegroundColor White
-        $newWs = Invoke-FabricApi -Method "POST" -Endpoint "/workspaces" -Body @{
+        $newWs = Invoke-FabricApi -RetryMutations -Method "POST" -Endpoint "/workspaces" -Body @{
             displayName = $FabricWorkspaceName
             description = "Healthcare intelligence workspace for connected clinical devices, FHIR/HDS clinical foundations, DICOM imaging cohorts, Fabric IQ ontologies, CMS quality, claims analytics, payer operations, and real-time telemetry."
         }
@@ -1541,7 +1447,7 @@ try {
                 exit 1
             }
             Write-Host "  Assigning capacity: $($activeCapacity.displayName) (SKU: $($activeCapacity.sku))..." -ForegroundColor White
-            Invoke-FabricApi -Method "POST" -Endpoint "/workspaces/$workspaceId/assignToCapacity" -Body @{
+            Invoke-FabricApi -RetryMutations -Method "POST" -Endpoint "/workspaces/$workspaceId/assignToCapacity" -Body @{
                 capacityId = $activeCapacity.id
             }
             Start-Sleep -Seconds 5
@@ -1558,7 +1464,7 @@ try {
     # Provision workspace managed identity
     Write-Host "  Provisioning workspace managed identity..." -ForegroundColor White
     try {
-        $identityResult = Invoke-FabricApi -Method "POST" -Endpoint "/workspaces/$workspaceId/provisionIdentity"
+        $identityResult = Invoke-FabricApi -RetryMutations -Method "POST" -Endpoint "/workspaces/$workspaceId/provisionIdentity"
         if ($identityResult.applicationId) {
             Write-Host "  ✓ Workspace identity provisioned (App: $($identityResult.applicationId), SP: $($identityResult.servicePrincipalId))" -ForegroundColor Green
         } else {
@@ -1648,7 +1554,7 @@ if ($eventhouse) {
 } else {
     Write-Host "  Creating Eventhouse '$eventhouseName'..." -ForegroundColor White
     try {
-        $ehResult = Invoke-FabricApi -Method "POST" -Endpoint "/workspaces/$workspaceId/eventhouses" -Body @{
+        $ehResult = Invoke-FabricApi -RetryMutations -Method "POST" -Endpoint "/workspaces/$workspaceId/eventhouses" -Body @{
             displayName = $eventhouseName
             description = "Eventhouse for connected-device telemetry, clinical alert history, payer RTI streams, claim events, care-gap/fraud/high-cost scoring, and cross-domain operational KQL functions."
         }
@@ -1701,7 +1607,7 @@ if ($kqlDb) {
                 parentEventhouseItemId = $eventhouseId
             }
         }
-        Invoke-FabricApi -Method "POST" -Endpoint "/workspaces/$workspaceId/kqlDatabases" -Body $kqlDbPayload
+        Invoke-FabricApi -RetryMutations -Method "POST" -Endpoint "/workspaces/$workspaceId/kqlDatabases" -Body $kqlDbPayload
         Write-Host "  ✓ KQL Database created: $kqlDbName" -ForegroundColor Green
     } catch {
         $errCode = $null
@@ -1746,7 +1652,7 @@ if ($eventstream) {
 } else {
     Write-Host "  Creating Eventstream '$eventstreamName'..." -ForegroundColor White
     try {
-        Invoke-FabricApi -Method "POST" -Endpoint "/workspaces/$workspaceId/eventstreams" -Body @{
+        Invoke-FabricApi -RetryMutations -Method "POST" -Endpoint "/workspaces/$workspaceId/eventstreams" -Body @{
             displayName = $eventstreamName
             description = "Ingests Masimo Radius-7 telemetry into Fabric for device monitoring, clinical alerting, HDS-enriched analytics, and cross-domain operations."
         }
@@ -1887,7 +1793,7 @@ if (-not $ehConnStr) {
         foreach ($stale in $staleConns) {
             Write-Host "  Removing legacy non-unique Event Hub connection '$($stale.displayName)' ($($stale.id))..." -ForegroundColor Yellow
             try {
-                Invoke-FabricApi -Method "DELETE" -Endpoint "/connections/$($stale.id)" | Out-Null
+                Invoke-FabricApi -RetryMutations -Method "DELETE" -Endpoint "/connections/$($stale.id)" | Out-Null
                 Write-Host "  ✓ Removed legacy connection" -ForegroundColor Green
             } catch {
                 Write-Host "  ⚠ Could not remove legacy connection: $_" -ForegroundColor Yellow
@@ -2215,7 +2121,7 @@ if ($eventstreamId) {
                 }
                 if (-not $resumeRequested -and @($runtimeNodes | Where-Object { $_.status -eq "Paused" }).Count -gt 0) {
                     Write-Host "  Resuming paused Eventstream nodes from their last checkpoint..." -ForegroundColor Yellow
-                    Invoke-FabricApi -Method "POST" -Endpoint "/workspaces/$workspaceId/eventstreams/$eventstreamId/resume" -Body @{
+                    Invoke-FabricApi -RetryMutations -Method "POST" -Endpoint "/workspaces/$workspaceId/eventstreams/$eventstreamId/resume" -Body @{
                         startType = "WhenLastStopped"
                     } | Out-Null
                     $resumeRequested = $true
@@ -2802,7 +2708,7 @@ if ($existingDash) {
 } else {
     Write-Host "  Creating KQL Dashboard '$dashboardName'..." -ForegroundColor White
     try {
-        $dashResp = Invoke-FabricApi -Method POST -Endpoint "/workspaces/$workspaceId/items" `
+        $dashResp = Invoke-FabricApi -RetryMutations -Method POST -Endpoint "/workspaces/$workspaceId/items" `
             -Body @{ displayName = $dashboardName; type = "KQLDashboard"; description = "Command center for Masimo patient monitoring: live device telemetry, clinical alerts, device detail, operations, and facility map." }
         $dashId = $dashResp.id
         Write-Host "  ✓ Dashboard created: $dashId" -ForegroundColor Green

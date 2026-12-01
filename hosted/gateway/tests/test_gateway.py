@@ -2,6 +2,8 @@ import asyncio
 import copy
 import hashlib
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -237,10 +239,13 @@ def test_container_contract_survives_sdk_serialization(settings):
     assert container["resources"] == {"cpu": 4.0, "memory": "8Gi"}
     assert container["volumeMounts"] == [
         {"volumeName": "sandboxes", "mountPath": "/data", "subPath": USER.key},
-        {"volumeName": "sandboxes", "mountPath": "/data-share"},
+        {"volumeName": "sandboxes-ro", "mountPath": "/data-share"},
     ]
-    assert template["volumes"] == [{"name": "sandboxes", "storageType": "AzureFile", "storageName": "sandboxes",
-                                    "mountOptions": "uid=10001,gid=10001,dir_mode=0750,file_mode=0750,nobrl,mfsymlinks,cache=strict"}]
+    options = "uid=10001,gid=10001,dir_mode=0750,file_mode=0750,nobrl,mfsymlinks,cache=strict"
+    assert template["volumes"] == [
+        {"name": "sandboxes", "storageType": "AzureFile", "storageName": "sandboxes", "mountOptions": options},
+        {"name": "sandboxes-ro", "storageType": "AzureFile", "storageName": "sandboxes-ro", "mountOptions": options},
+    ]
     env = {entry["name"]: entry for entry in container["env"]}
     assert env["HLS_GATEWAY_KEY"] == {"name": "HLS_GATEWAY_KEY", "secretRef": "gateway-key"}
     assert env["HLS_HOSTED"]["value"] == "1"
@@ -303,6 +308,7 @@ def test_image_update_waits_until_old_revision_is_inactive(settings, monkeypatch
 
 def test_image_update_reapplies_volume_mount_options(settings):
     # med-1125: a live sandbox kept file_mode=0640, so add-on npm installs could not run binaries on /data.
+    # A sandbox created before "sandboxes-ro" must also lose its writable /data-share mount.
     apps = object.__new__(AzureApps)
     apps.settings = settings
     sent = []
@@ -311,13 +317,21 @@ def test_image_update_reapplies_volume_mount_options(settings):
     apps.wait_for_single_revision = lambda name: None
     live = {"properties": {"template": {
         "revisionSuffix": "kmp21ia",
-        "containers": [{"name": "sandbox", "image": "old"}],
+        "containers": [{"name": "sandbox", "image": "old", "volumeMounts": [
+            {"volumeName": "sandboxes", "mountPath": "/data", "subPath": USER.key},
+            {"volumeName": "sandboxes", "mountPath": "/data-share"},
+        ]}],
         "volumes": [{"name": "sandboxes", "storageType": "AzureFile", "storageName": "sandboxes",
                      "mountOptions": "uid=10001,gid=10001,dir_mode=0750,file_mode=0640,nobrl,mfsymlinks,cache=strict"}],
     }}}
     apps.update_image(USER.app_name, live)
     template = sent[0]["properties"]["template"]
     assert template["volumes"][0]["mountOptions"] == "uid=10001,gid=10001,dir_mode=0750,file_mode=0750,nobrl,mfsymlinks,cache=strict"
+    assert [volume["storageName"] for volume in template["volumes"]] == ["sandboxes", "sandboxes-ro"]
+    assert template["containers"][0]["volumeMounts"] == [
+        {"volumeName": "sandboxes", "mountPath": "/data", "subPath": USER.key},
+        {"volumeName": "sandboxes-ro", "mountPath": "/data-share"},
+    ]
     assert template["containers"][0]["image"] == settings.sandbox_image
     assert "revisionSuffix" not in template
 
@@ -334,6 +348,21 @@ def test_last_seen_writes_at_most_once_per_minute(settings, monkeypatch):
             await manager.touch(row)
         writes = [u for u in manager.registry.updates if "last_seen" in u]
         assert [u["last_seen"] for u in writes] == [(NOW + timedelta(seconds=s)).isoformat() for s in (60, 120)]
+        await manager.http.aclose()
+    asyncio.run(scenario())
+
+
+def test_stream_touch_between_writes_does_not_wait_for_the_manager_lock(settings, monkeypatch):
+    async def scenario():
+        clock = [NOW]
+        monkeypatch.setattr("hosted.gateway.lifecycle.utcnow", lambda: clock[0])
+        manager = services(settings)
+        row = await manager.ensure(USER)
+        await manager.close()
+        clock[0] = NOW + timedelta(seconds=30)
+        async with manager.lock:  # held by another user's Azure call
+            await asyncio.wait_for(manager.touch(row), timeout=1)
+        assert row["last_seen"] == clock[0].isoformat()
         await manager.http.aclose()
     asyncio.run(scenario())
 
@@ -431,6 +460,38 @@ def test_callback_is_single_use_and_checks_state(settings):
         client.get("/auth/login", follow_redirects=False)
         assert client.get("/auth/callback?state=wrong&code=code").status_code == 400
         assert client.get("/auth/callback?state=test-state&code=code").status_code == 400
+    asyncio.run(manager.http.aclose())
+
+
+def test_pending_sign_ins_are_capped_oldest_first(settings, monkeypatch):
+    monkeypatch.setattr("hosted.gateway.app.MAX_PENDING_FLOWS", 3)
+    manager = services(settings)
+    app = create_app(settings, manager, Login())
+    with TestClient(app, base_url=settings.public_base_url) as client:
+        for _ in range(5):
+            client.cookies.clear()  # each request comes from a new anonymous browser
+            client.get("/auth/login", follow_redirects=False)
+        assert len(app.state.flows) == 3
+        callback = client.get("/auth/callback", params={"code": "test-code", "state": "test-state"}, follow_redirects=False)
+        assert callback.status_code == 303  # the newest sign-in still completes
+    asyncio.run(manager.http.aclose())
+
+
+def test_concurrent_sign_ins_cannot_pass_the_cap(settings, monkeypatch):
+    monkeypatch.setattr("hosted.gateway.app.MAX_PENDING_FLOWS", 3)
+    barrier = threading.Barrier(5, timeout=10)
+
+    class SlowLogin(Login):
+        def initiate_auth_code_flow(self, **kwargs):
+            barrier.wait()  # all five requests are inside MSAL before any flow is stored
+            return super().initiate_auth_code_flow(**kwargs)
+
+    manager = services(settings)
+    app = create_app(settings, manager, SlowLogin())
+    with TestClient(app, base_url=settings.public_base_url) as client, ThreadPoolExecutor(5) as pool:
+        statuses = list(pool.map(lambda _: client.get("/auth/login", follow_redirects=False).status_code, range(5)))
+        assert statuses == [302] * 5
+        assert len(app.state.flows) == 3
     asyncio.run(manager.http.aclose())
 
 

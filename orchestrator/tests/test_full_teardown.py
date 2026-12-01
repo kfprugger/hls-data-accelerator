@@ -116,7 +116,8 @@ class FakeCloud:
             if method == "DELETE":
                 self.deleted_workspaces.add(ws_id)
                 return 200, {}
-            return (404, None) if ws_id in self.deleted_workspaces else (200, {"id": ws_id})
+            workspace = next((w for w in self.workspaces if w["id"].lower() == ws_id), {"id": ws_id})
+            return (404, None) if ws_id in self.deleted_workspaces else (200, workspace)
         if path == "/v1/connections":
             return 200, {"value": []}
         return 404, None
@@ -262,6 +263,46 @@ class FullTeardownSafetyTests(unittest.TestCase):
 
         app_deletes = [u for u in cloud.deletes() if "/v1.0/applications/" in u]
         self.assertEqual([u.rsplit("/", 1)[1] for u in app_deletes], ["obj-mine"])
+
+    def test_host_ties_match_whole_hostnames_not_suffixes(self) -> None:
+        storage = [{"type": "Microsoft.Storage/storageAccounts", "name": "hls",
+                    "id": _rid("rg-main", "Microsoft.Storage/storageAccounts", "hls")}]
+        cloud = FakeCloud(
+            {
+                "rg-main": storage,
+                "rg-mine": [{"type": "Microsoft.App/containerApps", "name": "app1", "id": _rid("rg-mine", "Microsoft.App/containerApps", "app1")}],
+                "rg-theirs": [{"type": "Microsoft.App/containerApps", "name": "app2", "id": _rid("rg-theirs", "Microsoft.App/containerApps", "app2")}],
+            },
+            container_apps=[_container_app("rg-mine", "app1", "https://hls.blob.core.windows.net/x"),
+                            _container_app("rg-theirs", "app2", "https://myhls.blob.core.windows.net/x")],
+            scripted={"/v1/connections": [(200, {"value": [
+                {"id": "c-mine", "connectionDetails": {"path": "https://hls.blob.core.windows.net/x"}},
+                {"id": "c-theirs", "connectionDetails": {"path": "https://myhls.blob.core.windows.net/x"}},
+            ]})]},
+        )
+        teardown, _ = _teardown(cloud, delete_azure_rg=True)
+
+        teardown.run()
+
+        self.assertEqual(cloud.deleted_groups, {"rg-mine", "rg-main"})
+        self.assertEqual([u.rsplit("/", 1)[1] for u in cloud.deletes() if "/v1/connections/" in u], ["c-mine"])
+
+    def test_workspace_identity_is_deleted_by_id_never_by_display_name(self) -> None:
+        identity = {"applicationId": "app-wsid", "servicePrincipalId": "sp-wsid"}
+        for name, workspace, expected in (
+            ("identity readable", {"id": "ws-1", "displayName": "Sales", "workspaceIdentity": identity},
+             ["https://graph.microsoft.com/v1.0/servicePrincipals/sp-wsid",
+              "https://graph.microsoft.com/v1.0/applications(appId='app-wsid')"]),
+            ("identity unreadable", {"id": "ws-1", "displayName": "Sales"}, []),
+        ):
+            with self.subTest(name):
+                cloud = FakeCloud({"rg-main": MAIN_GROUP}, workspaces=[workspace],
+                                  entra_apps=[{"id": "obj-sales", "appId": "app-sales", "displayName": "Sales", "tags": []}])
+                teardown, _ = _teardown(cloud, workspace_name="Sales", delete_workspace=True, delete_azure_rg=False)
+
+                teardown.run()
+
+                self.assertEqual([u for u in cloud.deletes() if "/v1.0/" in u], expected)
 
     def test_only_unity_catalog_objects_bound_to_this_deployments_connector_are_deleted(self) -> None:
         connector = _rid("rg-main", "Microsoft.Databricks/accessConnectors", "conn")

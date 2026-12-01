@@ -1214,7 +1214,10 @@ def run_pipeline() -> None:
         ).filter(F.col("medication_class").isNotNull())
 
         # Calculate PDC per patient per drug class
-        # Simplified PDC: distinct year-months with an active prescription / 12.
+        # Simplified PDC: distinct year-months with a prescription / months from the
+        # first fill's month to the end of the measurement year (treatment period).
+        pdc_period_start = F.trunc(F.col("first_fill"), "month")
+        pdc_period_months = F.greatest(F.months_between(MEASUREMENT_AS_OF, pdc_period_start), F.lit(1.0))
         med_adherence = med_classified.groupBy("patient_id", "medication_class").agg(
             F.countDistinct(F.date_format(F.col("authored_date"), "yyyy-MM")).alias("months_with_rx"),
             F.count("*").alias("total_fills"),
@@ -1222,7 +1225,7 @@ def run_pipeline() -> None:
             F.max("authored_date").alias("last_fill")
         ).withColumn(
             "pdc_score", F.least(
-                F.round(F.col("months_with_rx") / 12.0, 2),
+                F.round(F.col("months_with_rx") / pdc_period_months, 2),
                 F.lit(1.0)
             )
         ).withColumn(
@@ -1231,7 +1234,7 @@ def run_pipeline() -> None:
         ).withColumn(
             "gap_days", F.when(
                 F.col("pdc_score") < 0.8,
-                F.round((1.0 - F.col("pdc_score")) * 365, 0).cast("int")
+                F.round((1.0 - F.col("pdc_score")) * F.datediff(MEASUREMENT_AS_OF, pdc_period_start), 0).cast("int")
             ).otherwise(0)
         ).withColumn(
             "is_chronic", F.lit(1)
@@ -1921,21 +1924,31 @@ def run_pipeline() -> None:
         coverage_df = read_silver("Coverage")
         condition_df = read_silver("Condition")
 
-        # Member months from Coverage periods
-        member_months_df = coverage_df.select(
+        # Member months: each month of the measurement year with any Coverage counts once per patient,
+        # even when Coverage periods overlap (demo enrichment adds a second Coverage to fixture patients).
+        # A null start/end is open-ended. FHIR period.end is inclusive; cov_end is the day after (exclusive).
+        coverage_periods = coverage_df.select(
             fhir_reference("beneficiary_string", "Patient").alias("patient_ref"),
-            F.get_json_object(F.col("period_string"), "$.start").cast("date").alias("cov_start"),
-            F.coalesce(F.get_json_object(F.col("period_string"), "$.end").cast("date"), MEASUREMENT_AS_OF).alias("cov_end")
+            F.greatest(
+                F.get_json_object(F.col("period_string"), "$.start").cast("date"),
+                F.to_date(F.lit(MEASUREMENT_YEAR_START))
+            ).alias("cov_start"),
+            F.least(
+                F.coalesce(F.date_add(F.get_json_object(F.col("period_string"), "$.end").cast("date"), 1), MEASUREMENT_AS_OF),
+                MEASUREMENT_AS_OF
+            ).alias("cov_end")
         ).withColumn(
             "patient_id", F.regexp_extract(F.col("patient_ref"), r"Patient/(.*)", 1)
-        ).withColumn(
-            "member_months", F.greatest(
-                F.round(F.months_between(F.col("cov_end"), F.col("cov_start")), 0).cast("int"), F.lit(1)
-            )
         )
+        member_months_df = coverage_periods.filter(F.col("cov_end") > F.col("cov_start")).select(
+            "patient_id",
+            F.explode(F.sequence(
+                F.trunc("cov_start", "month"), F.trunc(F.date_sub("cov_end", 1), "month"), F.expr("interval 1 month")
+            )).alias("month")
+        ).distinct()
 
-        total_member_months = member_months_df.agg(F.sum("member_months")).collect()[0][0] or 1
-        total_members = member_months_df.select("patient_id").distinct().count() or 1
+        total_member_months = member_months_df.count() or 1
+        total_members = coverage_periods.select("patient_id").distinct().count() or 1
 
         # Classify encounters
         enc_classified = encounter_df.select(
@@ -1964,7 +1977,11 @@ def run_pipeline() -> None:
         total_ed = ed_encounters.count()
         total_bed_days = ip_encounters.agg(F.sum("los_days")).collect()[0][0] or 0
         avg_los = ip_encounters.agg(F.avg("los_days")).collect()[0][0] or 0
-        total_paid = claim_df.agg(F.sum("paid_amount")).collect()[0][0] or 0
+        # PMPM numerators must cover the same window as the clipped member months.
+        measurement_claims = claim_df.filter(
+            F.col("service_date").between(MEASUREMENT_YEAR_START, MEASUREMENT_YEAR_END)
+        )
+        total_paid = measurement_claims.agg(F.sum("paid_amount")).collect()[0][0] or 0
 
         ip_per_1k = round(total_ip / total_members * 1000, 1)
         ed_per_1k = round(total_ed / total_members * 1000, 1)
@@ -2074,10 +2091,11 @@ def run_pipeline() -> None:
             ).filter(F.col("code").isin(codes)).select("patient_id").distinct()
             cond_count = cond_patients.count()
             if cond_count > 0:
-                cond_cost = claim_df.join(cond_patients, "patient_id", "inner").agg(
+                cond_cost = measurement_claims.join(cond_patients, "patient_id", "inner").agg(
                     F.sum("paid_amount").alias("total_paid")
                 ).collect()[0]["total_paid"] or 0
-                cond_pmpm_rows.append((cond_name, cond_count, float(cond_cost), round(cond_cost / max(cond_count * 12, 1), 2)))
+                cond_member_months = member_months_df.join(cond_patients, "patient_id", "inner").count()
+                cond_pmpm_rows.append((cond_name, cond_count, float(cond_cost), round(cond_cost / max(cond_member_months, 1), 2)))
 
         cond_pmpm_schema = StructType([
             StructField("condition_name", StringType()), StructField("patient_count", IntegerType()),

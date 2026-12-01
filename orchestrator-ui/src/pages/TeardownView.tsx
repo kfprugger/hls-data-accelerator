@@ -188,7 +188,7 @@ export function TeardownView() {
     const [loading, setLoading] = useState(false);
     const [scanning, setScanning] = useState(false);
     const [error, setError] = useState("");
-    const [subscriptions, setSubscriptions] = useState<MockSubscription[]>(getMockSubscriptions());
+    const [subscriptions, setSubscriptions] = useState<MockSubscription[]>(import.meta.env.DEV ? getMockSubscriptions() : []);
     const [candidates, setCandidates] = useState<TeardownCandidate[]>([]);
     const [candidateScope, setCandidateScope] = useState<{
         subscriptionId: string;
@@ -271,7 +271,7 @@ export function TeardownView() {
                         setSelectedSubscription(subs[0].id);
                 }
             })
-                .catch(() => { });
+                .catch((e) => setError(e instanceof Error ? `Unable to load subscriptions: ${e.message}` : "Unable to load subscriptions."));
         }
         // If a global scan is already running or completed, seed UI from it.
         // Otherwise stay idle until the user clicks Scan Resources.
@@ -788,11 +788,11 @@ export function TeardownView() {
         <Button onClick={handleReconcile} disabled={loading || scanning} variant="outlined" startIcon={<Sync />}>
           Reconcile history
         </Button>
-        <Tooltip title={"Demo mode uses generated teardown candidates and never lists live resources."} describeChild>
+        {import.meta.env.DEV && (<Tooltip title={"Demo mode uses generated teardown candidates and never lists live resources."} describeChild>
           <Button onClick={handleMockScan} disabled={scanning} variant="outlined">
             Use demo data
           </Button>
-        </Tooltip>
+        </Tooltip>)}
       </div>
 
       {scanning && (<div className={styles.scanStatus}>

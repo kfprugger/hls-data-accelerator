@@ -59,39 +59,7 @@ function Get-AccessTokenForResource {
 function Get-FabricAccessToken { return Get-AccessTokenForResource -ResourceUrl "https://api.fabric.microsoft.com" }
 function Get-KustoAccessToken { return Get-AccessTokenForResource -ResourceUrl "https://api.kusto.windows.net" }
 
-function Invoke-FabricApi {
-    param (
-        [string]$Method = "GET",
-        [string]$Endpoint,
-        [object]$Body = $null,
-        [int]$MaxRetries = 3
-    )
-    $token = Get-FabricAccessToken
-    $headers = @{ Authorization = "Bearer $token"; "Content-Type" = "application/json" }
-    $uri = "$FabricApiBase$Endpoint"
-    $bodyJson = if ($Body) { $Body | ConvertTo-Json -Depth 30 } else { $null }
-    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
-        try {
-            $params = @{ Method = $Method; Uri = $uri; Headers = $headers }
-            if ($bodyJson -and $Method -ne "GET") { $params["Body"] = $bodyJson }
-            return Invoke-RestMethod @params
-        } catch {
-            $statusCode = $null
-            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
-            $message = Get-ErrorMessage $_
-            $isTransientInbound = $statusCode -eq 403 -and $message -match "RequestDeniedByInboundPolicy|inbound communication policy"
-            if (($statusCode -eq 429 -or $isTransientInbound) -and $attempt -lt $MaxRetries) {
-                $retryAfter = if ($isTransientInbound) { 15 } else { 30 }
-                try { $retryAfter = [int]$_.Exception.Response.Headers["Retry-After"] } catch {}
-                $reason = if ($isTransientInbound) { "Fabric inbound policy denied request" } else { "Rate limited" }
-                Write-Host "  $reason. Waiting ${retryAfter}s... (attempt $attempt/$MaxRetries)" -ForegroundColor Yellow
-                Start-Sleep -Seconds $retryAfter
-                continue
-            }
-            throw $_
-        }
-    }
-}
+. (Join-Path $PSScriptRoot '../utilities/fabric-api.ps1')
 
 function Invoke-KustoMgmt {
     param (
@@ -165,26 +133,6 @@ function Invoke-AcrBuildWithTagVerification {
         throw "Successful ACR build did not publish a verifiable digest for ${Repository}:${Tag}"
     }
     return [string]$metadata.digest
-}
-function Wait-FabricItem {
-    param (
-        [string]$WorkspaceId,
-        [string]$ItemType,
-        [string]$ItemName,
-        [int]$TimeoutSeconds = 120
-    )
-    $elapsed = 0
-    while ($elapsed -lt $TimeoutSeconds) {
-        try {
-            $items = Invoke-FabricApi -Endpoint "/workspaces/$WorkspaceId/items?type=$ItemType"
-            $found = $items.value | Where-Object { $_.displayName -eq $ItemName }
-            if ($found) { if ($found -is [array]) { return $found[0] }; return $found }
-        } catch {}
-        Start-Sleep -Seconds 5
-        $elapsed += 5
-        Write-Host "  Waiting for $ItemType '$ItemName'... (${elapsed}s)" -ForegroundColor Gray
-    }
-    throw "Timed out waiting for $ItemType '$ItemName' after ${TimeoutSeconds}s"
 }
 
 function ConvertTo-Base64 {
