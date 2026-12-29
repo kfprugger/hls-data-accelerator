@@ -183,6 +183,16 @@ export interface DeploymentConfig extends Partial<AddonOptions> {
   phase4_only?: boolean;
   phase7_only?: boolean;
   continue_from_instance_id?: string;
+  enable_wspl?: boolean;
+  wspl_inbound_policy?: "Allow" | "Deny" | string;
+  wspl_apply_deny_immediately?: boolean;
+  wspl_vnet_id?: string;
+  wspl_pe_subnet_id?: string;
+  wspl_aca_subnet_id?: string;
+  wspl_private_dns_zone_id?: string;
+  wspl_vnet_address_prefix?: string;
+  wspl_pe_subnet_cidr?: string;
+  wspl_aca_subnet_cidr?: string;
 }
 
 export type PhaseSubStepStatus = "pending" | "running" | "succeeded" | "failed" | "warning" | "skipped";

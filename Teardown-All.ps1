@@ -175,6 +175,8 @@ try {
         $cleanupPaths = @(
             (Join-Path $stateDir ".deployment-state-$FabricWorkspaceName.json")
             (Join-Path $ScriptDir ".deployment-state-$FabricWorkspaceName.json")
+            (Join-Path $stateDir "wspl-state-$FabricWorkspaceName.json")
+            (Join-Path $ScriptDir "wspl-state-$FabricWorkspaceName.json")
         )
         if ($stateFile) { $cleanupPaths += $stateFile }
         foreach ($path in $cleanupPaths | Select-Object -Unique) {

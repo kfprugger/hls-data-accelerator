@@ -35,7 +35,18 @@ param (
     [string]$SilverLakehouseId = "",         # Silver Lakehouse ID (required for Phase 2)
     [string]$SilverLakehouseName = "",       # Silver Lakehouse display name (auto-detected if blank)
     [string]$KustoUri = "",                   # Kusto Query URI (auto-detected; provide if capacity is paused)
-    [hashtable]$Tags = @{}                     # Resource tags (e.g. @{SecurityControl='Ignore'})
+    [hashtable]$Tags = @{},                    # Resource tags (e.g. @{SecurityControl='Ignore'})
+    [switch]$EnableWspl = $false,              # Provision Workspace Private Link (bicep/wspl.bicep)
+    [ValidateSet("Allow", "Deny")][string]$WsplInboundPolicy = "Deny",
+    [switch]$ApplyWsplDenyImmediately = $false,
+    [string]$WsplVnetId = "",
+    [string]$WsplPeSubnetId = "",
+    [string]$WsplAcaSubnetId = "",
+    [string]$WsplPrivateDnsZoneId = "",
+    [string]$WsplVnetAddressPrefix = "10.240.0.0/16",
+    [string]$WsplPeSubnetCidr = "10.240.1.0/24",
+    [string]$WsplAcaSubnetCidr = "10.240.2.0/23",
+    [string]$WsplCardioAcaSubnetCidr = "10.240.4.0/23"
 )
 
 $ErrorActionPreference = "Stop"
@@ -1125,7 +1136,7 @@ dependencies:
     # small local table instead of snapshotting the alert result itself.
     Write-Host ""
     Write-Host "  Refreshing patient-to-facility location mapping..." -ForegroundColor White
-    $cmd = '.set-or-replace PatientLocationDashboard <| let patient_encounters = external_table(''SilverEncounter'') | mv-expand loc = location | extend patient_orig_id = coalesce(tostring(subject.idOrig), replace_string(tostring(subject.msftSourceReference), "Patient/", ""), tostring(subject.identifier.value)), location_key = coalesce(tostring(loc.location.id), tostring(loc.location.identifier.value)) | where isnotempty(patient_orig_id) and isnotempty(location_key) | summarize arg_max(todatetime(period.start), location_key) by patient_orig_id | project patient_orig_id, location_key; let location_info = external_table(''SilverLocation'') | where isnotempty(position) | extend location_keys = pack_array(tostring(id), tostring(idOrig)) | mv-expand location_key = location_keys | where isnotempty(location_key) | project location_key = tostring(location_key), location_name = name, latitude = todouble(position.latitude), longitude = todouble(position.longitude), city = tostring(address.city), state = tostring(address.state); patient_encounters | join kind=leftouter location_info on location_key | project patient_id = patient_orig_id, location_name = coalesce(location_name, "Unknown (no Encounter Location match)"), city = coalesce(city, "Unknown"), state = coalesce(state, ""), latitude, longitude'
+    $cmd = '.set-or-replace PatientLocationDashboard <| (external_table(''SilverEncounter'') | mv-expand loc = location | extend patient_orig_id = coalesce(tostring(subject.idOrig), replace_string(tostring(subject.msftSourceReference), "Patient/", ""), tostring(subject.identifier.value)), location_key = coalesce(tostring(loc.location.id), tostring(loc.location.identifier.value)) | where isnotempty(patient_orig_id) and isnotempty(location_key) | summarize arg_max(todatetime(period.start), location_key) by patient_orig_id | project patient_orig_id, location_key) | join kind=leftouter (external_table(''SilverLocation'') | where isnotempty(position) | extend location_keys = pack_array(tostring(id), tostring(idOrig)) | mv-expand location_key = location_keys | where isnotempty(location_key) | project location_key = tostring(location_key), location_name = name, latitude = todouble(position.latitude), longitude = todouble(position.longitude), city = tostring(address.city), state = tostring(address.state)) on location_key | project patient_id = patient_orig_id, location_name = coalesce(location_name, "Unknown (no Encounter Location match)"), city = coalesce(city, "Unknown"), state = coalesce(state, ""), latitude, longitude'
     if (Invoke-KustoMgmt -Command $cmd -Label "PatientLocationDashboard mapping" @kqlParams) { $p2Success++ } else { $p2Fail++ }
 
     Write-Host "  Deploying fn_AlertLocationMap (live alerts + cached location mapping)..." -ForegroundColor White
@@ -1365,20 +1376,20 @@ Write-Host ""
 Write-Host "--- STEP 0: VALIDATING PREREQUISITES ---" -ForegroundColor Cyan
 
 # Verify Az module
-if (-not (Get-Module -ListAvailable -Name Az.Accounts)) {
-    Write-Host "ERROR: Az PowerShell module not found. Run: Install-Module Az" -ForegroundColor Red
-    exit 1
-}
-Write-Host "  ✓ Az PowerShell module found" -ForegroundColor Green
-
-# Verify logged in
+# Verify logged in via Azure CLI (with Az PowerShell fallback)
 try {
-    $azContext = Get-AzContext
-    if (-not $azContext) { throw "No Az context" }
-    Write-Host "  ✓ Authenticated as: $($azContext.Account.Id)" -ForegroundColor Green
-    Write-Host "  ✓ Subscription: $($azContext.Subscription.Name) ($($azContext.Subscription.Id))" -ForegroundColor Green
+    $cliAcct = az account show -o json 2>$null | ConvertFrom-Json
+    if ($cliAcct -and $cliAcct.id) {
+        Write-Host "  ✓ Authenticated as: $($cliAcct.user.name)" -ForegroundColor Green
+        Write-Host "  ✓ Subscription: $($cliAcct.name) ($($cliAcct.id))" -ForegroundColor Green
+    } else {
+        $azContext = Get-AzContext -ErrorAction Stop
+        if (-not $azContext) { throw "No Az context" }
+        Write-Host "  ✓ Authenticated as: $($azContext.Account.Id)" -ForegroundColor Green
+        Write-Host "  ✓ Subscription: $($azContext.Subscription.Name) ($($azContext.Subscription.Id))" -ForegroundColor Green
+    }
 } catch {
-    Write-Host "ERROR: Not logged in. Run: Connect-AzAccount" -ForegroundColor Red
+    Write-Host "ERROR: Not logged in. Run: az login" -ForegroundColor Red
     exit 1
 }
 
@@ -1576,6 +1587,66 @@ try {
     }
     exit 1
 }
+# Step 1b (standalone fallback): Deploy Workspace Private Link if -EnableWspl was passed directly to deploy-fabric-rti.ps1
+if ($EnableWspl) {
+    $rtiStateDir = if ($env:HLS_STATE_DIR) { $env:HLS_STATE_DIR } elseif ($env:HLS_DATA_DIR) { Join-Path $env:HLS_DATA_DIR "state-tracking" } else { Join-Path $PSScriptRoot "state-tracking" }
+    if (-not (Test-Path $rtiStateDir)) { New-Item -ItemType Directory -Path $rtiStateDir -Force | Out-Null }
+    $rtiWsplStateFile = Join-Path $rtiStateDir "wspl-state-$FabricWorkspaceName.json"
+    if (-not (Test-Path $rtiWsplStateFile)) {
+        Write-Host ""
+        Write-Host "--- STEP 1b: WORKSPACE PRIVATE LINK (WSPL) ---" -ForegroundColor Cyan
+        $wsplTemplate = Join-Path $PSScriptRoot "bicep/wspl.bicep"
+        $wsplPrefix = ($FabricWorkspaceName -replace '[^a-zA-Z0-9-]', '').ToLowerInvariant()
+        if ([string]::IsNullOrWhiteSpace($wsplPrefix)) { $wsplPrefix = "hlswspl" }
+        if ($wsplPrefix.Length -gt 20) { $wsplPrefix = $wsplPrefix.Substring(0, 20) }
+        $tenantIdCurrent = (az account show --query tenantId -o tsv 2>$null).Trim()
+        $wsplParamsFile = New-TemporaryFile
+        try {
+            @{
+                '$schema'      = "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#"
+                contentVersion = "1.0.0.0"
+                parameters     = @{
+                    location                 = @{ value = $Location }
+                    tenantId                 = @{ value = $tenantIdCurrent }
+                    workspaceId              = @{ value = $workspaceId }
+                    prefix                   = @{ value = $wsplPrefix }
+                    existingVnetId           = @{ value = $WsplVnetId }
+                    existingPeSubnetId       = @{ value = $WsplPeSubnetId }
+                    existingAcaSubnetId      = @{ value = $WsplAcaSubnetId }
+                    existingPrivateDnsZoneId = @{ value = $WsplPrivateDnsZoneId }
+                    vnetAddressPrefix        = @{ value = $WsplVnetAddressPrefix }
+                    peSubnetCidr             = @{ value = $WsplPeSubnetCidr }
+                    acaSubnetCidr            = @{ value = $WsplAcaSubnetCidr }
+                    cardioAcaSubnetCidr      = @{ value = $(if ($WsplCardioAcaSubnetCidr) { $WsplCardioAcaSubnetCidr } else { "10.240.4.0/23" }) }
+                    tags                     = @{ value = $Tags }
+                }
+            } | ConvertTo-Json -Depth 10 | Set-Content -Path $wsplParamsFile -Encoding UTF8
+            $wsplOutRaw = az deployment group create --resource-group $ResourceGroupName --name "wspl-$wsplPrefix" --template-file $wsplTemplate --parameters "@$wsplParamsFile" --query "properties.outputs" -o json
+            if ($LASTEXITCODE -ne 0) { throw "WSPL Bicep deployment failed in deploy-fabric-rti.ps1" }
+            $wsplOut = $wsplOutRaw | ConvertFrom-Json
+            @{
+                workspaceId                = $workspaceId
+                workspaceName              = $FabricWorkspaceName
+                resourceGroupName          = $ResourceGroupName
+                fabricPrivateLinkServiceId = [string]$wsplOut.fabricPrivateLinkServiceId.value
+                fabricPrivateEndpointId    = [string]$wsplOut.fabricPrivateEndpointId.value
+                fabricPrivateEndpointName  = [string]$wsplOut.fabricPrivateEndpointName.value
+                vnetId                     = [string]$wsplOut.vnetId.value
+                peSubnetId                 = [string]$wsplOut.peSubnetId.value
+                acaSubnetId                = [string]$wsplOut.acaSubnetId.value
+                cardioAcaSubnetId          = [string]$wsplOut.cardioAcaSubnetId.value
+                fabricPrivateDnsZoneId     = [string]$wsplOut.fabricPrivateDnsZoneId.value
+                workspaceApiFqdn           = [string]$wsplOut.workspaceApiFqdn.value
+                workspaceDfsFqdn           = [string]$wsplOut.workspaceDfsFqdn.value
+                wsplInboundPolicy          = $WsplInboundPolicy
+            } | ConvertTo-Json -Depth 6 | Set-Content -Path $rtiWsplStateFile -Encoding UTF8
+            Write-Host "  ✓ WSPL deployed for workspace $FabricWorkspaceName ($workspaceId)" -ForegroundColor Green
+        } finally {
+            Remove-Item $wsplParamsFile -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 
 # ============================================================================
 # PREFLIGHT: HDS SOURCE CONTRACT (informational before source deployment)

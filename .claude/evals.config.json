@@ -1,0 +1,20 @@
+{
+  "confirmed": true,
+  "featuresDir": "specs/features",
+  "evidenceDir": "evidence",
+  "requirementId": "REQ-\\d+",
+  "mainBranch": "main",
+  "codePaths": [
+    "bicep",
+    "orchestrator/activities",
+    "orchestrator/shared",
+    "orchestrator/tests",
+    "orchestrator-ui/src"
+  ],
+  "gateCommands": [
+    "az bicep build --file bicep/wspl.bicep --stdout >/dev/null",
+    "az bicep build --file /Users/joey/git/FabricDicomCohortingToolkit/dicom-viewer/infra/main.bicep --stdout >/dev/null",
+    "az bicep build --file /Users/joey/git/.worktrees/wardflow-wspl-v2/caldova-cardio/hds-backend/bicep/cardiology-app.bicep --stdout >/dev/null",
+    "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=\"/Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/lib/python3.14/site-packages:/Users/joey/git/.worktrees/hls-wspl-v2/orchestrator\" /Users/joey/llm-mem/.venv/bin/pytest -p no:cacheprovider orchestrator/tests/test_wspl.py orchestrator/tests/test_addons.py orchestrator/tests/test_full_teardown.py -q"
+  ]
+}

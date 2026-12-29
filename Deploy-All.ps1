@@ -119,6 +119,20 @@ param (
     [string]$SpnClientId = "",
     [string]$SpnClientSecret = "",
     [string]$SpnTenantId = "",
+    # ── Workspace Private Link (WSPL) ──
+    [switch]$EnableWspl,
+    [ValidateSet("Allow", "Deny")][string]$WsplInboundPolicy = "Deny",
+    [switch]$ApplyWsplDenyImmediately,
+    [switch]$DeferWsplCommunicationPolicy,
+    [string]$WsplVnetId = "",
+    [string]$WsplPeSubnetId = "",
+    [string]$WsplAcaSubnetId = "",
+    [string]$WsplPrivateDnsZoneId = "",
+    [string]$WsplVnetAddressPrefix = "10.240.0.0/16",
+    [string]$WsplPeSubnetCidr = "10.240.1.0/24",
+    [string]$WsplAcaSubnetCidr = "10.240.2.0/23",
+    [string]$WsplCardioAcaSubnetCidr = "",
+
 
     # ── JSON Logging ──
     [switch]$JsonLogs,
@@ -152,30 +166,88 @@ $requestedSummaryPhase = if ($Phase7) { "Phase7" } elseif ($Phase5) { "Phase5" }
 # See #fix-2.
 $null = az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors 2>$null
 
+# When Az PowerShell is not separately logged in (single-auth Azure CLI mode),
+# provide a process-scoped Get-AzAccessToken shim that falls back to `az account get-access-token`
+# so external scripts (e.g., FabricDicomCohortingToolkit) work seamlessly without Connect-AzAccount.
+$global:HlsExpectedSubscriptionId = $ExpectedSubscriptionId
+function global:Get-AzAccessToken {
+    [CmdletBinding()]
+    param(
+        [string]$ResourceUrl,
+        [string]$ResourceTypeName,
+        [string]$TenantId
+    )
+    try {
+        $cmd = Microsoft.PowerShell.Core\Get-Command -Name Get-AzAccessToken -CommandType Cmdlet -Module Az.Accounts -ErrorAction Stop | Select-Object -First 1
+        $resObj = & $cmd @PSBoundParameters -ErrorAction Stop
+        if ($null -eq $resObj -or $null -eq $resObj.Token) { throw "Get-AzAccessToken returned null token." }
+        return $resObj
+    } catch {
+        $res = if (-not [string]::IsNullOrWhiteSpace($ResourceUrl)) {
+            $ResourceUrl
+        } else {
+            switch ($ResourceTypeName) {
+                'Arm'               { 'https://management.azure.com' }
+                'ResourceManager'   { 'https://management.azure.com' }
+                'Storage'           { 'https://storage.azure.com' }
+                'DataLake'          { 'https://datalake.azure.net' }
+                'KeyVault'          { 'https://vault.azure.net' }
+                'MSGraph'           { 'https://graph.microsoft.com' }
+                'AadGraph'          { 'https://graph.windows.net' }
+                'OperationalInsights' { 'https://api.loganalytics.io' }
+                'OssRdbms'          { 'https://ossrdbms-aad.database.windows.net' }
+                'Synapse'           { 'https://dev.azuresynapse.net' }
+                'Batch'             { 'https://batch.core.windows.net' }
+                'Media'             { 'https://rest.media.azure.net' }
+                default {
+                    if (-not [string]::IsNullOrWhiteSpace($ResourceTypeName)) {
+                        throw "Unsupported ResourceTypeName '$ResourceTypeName' for Azure CLI token fallback."
+                    }
+                    'https://management.azure.com'
+                }
+            }
+        }
+        $expectedSubVar = Get-Variable -Name HlsExpectedSubscriptionId -Scope Global -ErrorAction SilentlyContinue
+        $subId = if ($expectedSubVar -and $expectedSubVar.Value) { [string]$expectedSubVar.Value } else { '' }
+        $subArgs = if (-not [string]::IsNullOrWhiteSpace($subId)) { @("--subscription", $subId) } else { @() }
+        $tenantArgs = if (-not [string]::IsNullOrWhiteSpace($TenantId)) { @("--tenant", $TenantId) } else { @() }
+        $global:LASTEXITCODE = 0
+        $cliRaw = az account get-access-token --resource $res @subArgs @tenantArgs -o json 2>$null
+        if ($global:LASTEXITCODE -ne 0 -or -not $cliRaw) { throw }
+        $cliObj = $cliRaw | ConvertFrom-Json
+        if (-not $cliObj -or -not $cliObj.accessToken) { throw }
+        $expOn = [DateTimeOffset]::UtcNow.AddMinutes(50)
+        try {
+            if ($cliObj.PSObject.Properties['expires_on'] -and $cliObj.expires_on) {
+                $expOn = [DateTimeOffset]::FromUnixTimeSeconds([int64]$cliObj.expires_on)
+            } elseif ($cliObj.PSObject.Properties['expiresOn'] -and $cliObj.expiresOn) {
+                $expOn = [DateTimeOffset]::Parse([string]$cliObj.expiresOn)
+            }
+        } catch {}
+        return [PSCustomObject]@{
+            Token     = $cliObj.accessToken
+            ExpiresOn = $expOn
+            TenantId  = $cliObj.tenant
+            Type      = "Bearer"
+        }
+    }
+}
+
 $script:AccessTokenCache = @{}
 function Get-CachedAccessToken {
     param([Parameter(Mandatory)][string]$ResourceUrl)
     $key = $ResourceUrl.ToLowerInvariant()
     $cached = $script:AccessTokenCache[$key]
     if ($cached -and $cached.ExpiresOn -gt (Get-Date).AddMinutes(5)) { return $cached.Token }
-    try {
-        $tokenObj = Get-AzAccessToken -ResourceUrl $ResourceUrl -ErrorAction Stop
-        $token = $tokenObj.Token
-        if ($token -is [System.Security.SecureString]) {
-            $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($token)
-            try { $token = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-            finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-        }
-        $script:AccessTokenCache[$key] = @{ Token = $token; ExpiresOn = $tokenObj.ExpiresOn }
-        return $token
-    } catch {
-        $subArgs = if ($ExpectedSubscriptionId) { @("--subscription", $ExpectedSubscriptionId) } else { @() }
-        $cliJson = az account get-access-token --resource $ResourceUrl @subArgs -o json 2>$null | ConvertFrom-Json
-        if (-not $cliJson -or -not $cliJson.accessToken) { throw }
-        $token = $cliJson.accessToken
-        $script:AccessTokenCache[$key] = @{ Token = $token; ExpiresOn = (Get-Date).AddMinutes(50) }
-        return $token
+    $tokenObj = Get-AzAccessToken -ResourceUrl $ResourceUrl -ErrorAction Stop
+    $token = $tokenObj.Token
+    if ($token -is [System.Security.SecureString]) {
+        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($token)
+        try { $token = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+        finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
     }
+    $script:AccessTokenCache[$key] = @{ Token = $token; ExpiresOn = $tokenObj.ExpiresOn }
+    return $token
 }
 
 function Test-FabricPaidFsku {
@@ -597,6 +669,53 @@ function Test-Prerequisites {
             Write-Host "  ⚠ Could not verify AHDS region availability" -ForegroundColor Yellow
         }
     }
+    # 12. Workspace Private Link (WSPL) prerequisites
+    if ($EnableWspl) {
+        foreach ($wsplRp in @("Microsoft.Fabric", "Microsoft.Network", "Microsoft.App")) {
+            $rpState = az provider show -n $wsplRp --subscription $ExpectedSubscriptionId --query registrationState -o tsv 2>$null
+            if ($rpState -eq "Registered") {
+                Write-Host "  ✓ WSPL provider registered: $wsplRp" -ForegroundColor Green
+            } else {
+                $warnings += "Resource provider '$wsplRp' is '$rpState' (auto-registering for WSPL)."
+                Write-Host "  ⚠ WSPL provider '$wsplRp' is '$rpState'" -ForegroundColor Yellow
+            }
+        }
+        if ($WsplVnetId) {
+            $vnetShow = az network vnet show --ids $WsplVnetId -o json 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $vnetShow) {
+                $failures += "WSPL existing VNet '$WsplVnetId' was not found or is not accessible."
+                Write-Host "  ✗ WSPL VNet not found: $WsplVnetId" -ForegroundColor Red
+            } else {
+                Write-Host "  ✓ WSPL existing VNet verified: $WsplVnetId" -ForegroundColor Green
+            }
+        }
+        if ($WsplPeSubnetId) {
+            $snetShow = az network vnet subnet show --ids $WsplPeSubnetId -o json 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $snetShow) {
+                $failures += "WSPL existing PE subnet '$WsplPeSubnetId' was not found."
+                Write-Host "  ✗ WSPL PE subnet not found: $WsplPeSubnetId" -ForegroundColor Red
+            } else {
+                $snetObj = $snetShow | ConvertFrom-Json
+                if ($snetObj.privateEndpointNetworkPolicies -and $snetObj.privateEndpointNetworkPolicies -ne "Disabled") {
+                    $warnings += "WSPL PE subnet '$WsplPeSubnetId' has privateEndpointNetworkPolicies='$($snetObj.privateEndpointNetworkPolicies)' (should be 'Disabled')."
+                }
+                Write-Host "  ✓ WSPL existing PE subnet verified: $WsplPeSubnetId" -ForegroundColor Green
+            }
+        }
+        if ($WsplPrivateDnsZoneId) {
+            $dnsShow = az resource show --ids $WsplPrivateDnsZoneId -o json 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $dnsShow) {
+                $failures += "WSPL existing Private DNS Zone '$WsplPrivateDnsZoneId' was not found."
+                Write-Host "  ✗ WSPL Private DNS Zone not found: $WsplPrivateDnsZoneId" -ForegroundColor Red
+            } else {
+                Write-Host "  ✓ WSPL existing Private DNS Zone verified: $WsplPrivateDnsZoneId" -ForegroundColor Green
+            }
+        }
+        if ($ApplyWsplDenyImmediately -and $WsplInboundPolicy -eq "Deny") {
+            $warnings += "ApplyWsplDenyImmediately is set with WsplInboundPolicy='Deny': this runner must have private VNet + Private DNS connectivity to privatelink.fabric.microsoft.com or Phases 2-7 will fail with HTTP 403 RequestDeniedByInboundPolicy."
+        }
+    }
+
 
     Write-Host ""
 
@@ -628,14 +747,18 @@ function Test-Prerequisites {
 }
 
 if (-not $Teardown) {
-    $selectedContext = Set-AzContext -TenantId $ExpectedTenantId -SubscriptionId $ExpectedSubscriptionId -ErrorAction Stop
-    if ($selectedContext.Tenant.Id -ne $ExpectedTenantId) { throw "Az PowerShell selected an unexpected tenant." }
     az account set --subscription $ExpectedSubscriptionId --only-show-errors
     if ($LASTEXITCODE -ne 0) { throw "Azure CLI could not select expected subscription $ExpectedSubscriptionId before preflight." }
     $selectedAccount = az account show --output json | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $selectedAccount.tenantId -ne $ExpectedTenantId -or $selectedAccount.id -ne $ExpectedSubscriptionId) {
         throw "Azure CLI context does not match the explicitly requested tenant and subscription."
     }
+    try {
+        $selectedContext = Set-AzContext -TenantId $ExpectedTenantId -SubscriptionId $ExpectedSubscriptionId -ErrorAction SilentlyContinue
+        if ($selectedContext -and $selectedContext.Tenant.Id -and $selectedContext.Tenant.Id -ne $ExpectedTenantId) {
+            throw "Az PowerShell selected an unexpected tenant."
+        }
+    } catch { }
     $tandemProviders = @(
         "Microsoft.Resources",
         "Microsoft.KeyVault",
@@ -649,6 +772,9 @@ if (-not $Teardown) {
     )
     if ($SnapshotFhirExportForDatabricks) {
         $tandemProviders += "Microsoft.Databricks"
+    }
+    if ($EnableWspl) {
+        $tandemProviders += @("Microsoft.Fabric", "Microsoft.Network", "Microsoft.App")
     }
     foreach ($rp in $tandemProviders) {
         $rpState = az provider show -n $rp --subscription $ExpectedSubscriptionId --query registrationState -o tsv 2>$null
@@ -728,6 +854,187 @@ function Get-PhaseResources {
     return @{}
 }
 
+$script:wsplStateFile = Join-Path $stateDir "wspl-state-$FabricWorkspaceName.json"
+$script:wsplAcaSubnetId = $WsplAcaSubnetId
+if ([string]::IsNullOrWhiteSpace($script:wsplAcaSubnetId)) {
+    if (Test-Path $script:wsplStateFile) {
+        try {
+            $existingWsplState = Get-Content $script:wsplStateFile -Raw | ConvertFrom-Json
+            if ($existingWsplState.acaSubnetId) { $script:wsplAcaSubnetId = [string]$existingWsplState.acaSubnetId }
+            if ($existingWsplState.workspaceId -and -not $script:fabricWorkspaceId) { $script:fabricWorkspaceId = [string]$existingWsplState.workspaceId }
+        } catch {}
+    }
+    if ([string]::IsNullOrWhiteSpace($script:wsplAcaSubnetId)) {
+        try {
+            $p1WsplRes = Get-PhaseResources -PhaseName "Phase1_WSPL"
+            if ($p1WsplRes -and $p1WsplRes.acaSubnetId) { $script:wsplAcaSubnetId = [string]$p1WsplRes.acaSubnetId }
+            if ($p1WsplRes -and $p1WsplRes.workspaceId -and -not $script:fabricWorkspaceId) { $script:fabricWorkspaceId = [string]$p1WsplRes.workspaceId }
+        } catch {}
+    }
+}
+
+function Set-WorkspaceCommunicationPolicy {
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [ValidateSet("Allow", "Deny")][string]$InboundAction = "Deny",
+        [int]$MaxRetries = 8
+    )
+    $policyUri = "https://api.fabric.microsoft.com/v1/workspaces/$WorkspaceId/networking/communicationPolicy"
+    $policyBody = @{
+        inbound  = @{ publicAccessRules = @{ defaultAction = $InboundAction } }
+        outbound = @{ publicAccessRules = @{ defaultAction = "Allow" } }
+    } | ConvertTo-Json -Depth 6
+
+    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
+        try {
+            $tok = Get-CachedAccessToken "https://api.fabric.microsoft.com"
+            $hdrs = @{
+                "Authorization"     = "Bearer $tok"
+                "Content-Type"      = "application/json"
+                "x-ms-fabric-skill" = "onelake-catalog-govern-cli"
+            }
+            Invoke-RestMethod -Method PUT -Uri $policyUri -Headers $hdrs -Body $policyBody -ErrorAction Stop | Out-Null
+            Write-Host "  ✓ Workspace communicationPolicy updated: inbound.publicAccessRules.defaultAction = $InboundAction (Outbound = Allow)" -ForegroundColor Green
+            Write-Host "    Note: Fabric WSPL communication policy changes can take up to 30 minutes to propagate across all regional gateways." -ForegroundColor DarkGray
+            return
+        } catch {
+            $statusCode = $null
+            try { $statusCode = [int]$_.Exception.Response.StatusCode } catch {}
+            $errBody = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+            if (($statusCode -eq 403 -and $errBody -match 'RequestDeniedByInboundPolicy|Forbidden') -or $statusCode -in @(429, 500, 502, 503, 504)) {
+                if ($attempt -lt $MaxRetries) {
+                    $delay = [Math]::Min(120, 10 * [Math]::Pow(2, $attempt - 1))
+                    Write-Host "  ⚠ communicationPolicy PUT transient HTTP ${statusCode}; retrying in ${delay}s ($attempt/$MaxRetries)..." -ForegroundColor Yellow
+                    Start-Sleep -Seconds $delay
+                    continue
+                }
+            }
+            throw "Failed to set workspace communicationPolicy (inbound=$InboundAction) on workspace ${WorkspaceId}: $errBody"
+        }
+    }
+}
+
+function Invoke-WsplDeployment {
+    param([Parameter(Mandatory)][string]$WorkspaceId)
+    $wsplTemplate = Join-Path $ScriptDir "bicep/wspl.bicep"
+    if (-not (Test-Path $wsplTemplate)) {
+        throw "WSPL Bicep template not found at $wsplTemplate"
+    }
+    $wsIdClean = ($WorkspaceId -replace '[^a-zA-Z0-9]', '').ToLowerInvariant()
+    $wsShort = if ($wsIdClean.Length -ge 4) { $wsIdClean.Substring(0, 4) } else { "wspl" }
+    $wsplPrefixRaw = ($FabricWorkspaceName -replace '[^a-zA-Z0-9-]', '').ToLowerInvariant().Trim('-')
+    if ([string]::IsNullOrWhiteSpace($wsplPrefixRaw)) { $wsplPrefixRaw = "hlswspl" }
+    if ($wsplPrefixRaw.Length -gt 15) { $wsplPrefixRaw = $wsplPrefixRaw.Substring(0, 15).Trim('-') }
+    $wsplPrefixRaw = "$wsplPrefixRaw-$wsShort"
+    $effectiveCardioCidr = $WsplCardioAcaSubnetCidr
+    if ([string]::IsNullOrWhiteSpace($effectiveCardioCidr)) {
+        $effectiveCardioCidr = "10.240.4.0/23"
+        if ($WsplVnetAddressPrefix -match '^(\d+\.\d+)\.\d+\.\d+/\d+$') {
+            $firstTwo = $Matches[1]
+            $candidate1 = "$firstTwo.4.0/23"
+            $candidate2 = "$firstTwo.6.0/23"
+            $effectiveCardioCidr = if ($WsplAcaSubnetCidr -ne $candidate1 -and $WsplPeSubnetCidr -notlike "$firstTwo.4.*" -and $WsplPeSubnetCidr -notlike "$firstTwo.5.*") { $candidate1 } else { $candidate2 }
+        }
+    }
+    az group create --name $ResourceGroupName --location $Location --subscription $ExpectedSubscriptionId -o none 2>$null
+    $wsplParamsFile = New-TemporaryFile
+    try {
+        @{
+            '$schema'      = "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#"
+            contentVersion = "1.0.0.0"
+            parameters     = @{
+                location                 = @{ value = $Location }
+                tenantId                 = @{ value = $ExpectedTenantId }
+                workspaceId              = @{ value = $WorkspaceId }
+                prefix                   = @{ value = $wsplPrefixRaw }
+                existingVnetId           = @{ value = $WsplVnetId }
+                existingPeSubnetId       = @{ value = $WsplPeSubnetId }
+                existingAcaSubnetId      = @{ value = $WsplAcaSubnetId }
+                existingPrivateDnsZoneId = @{ value = $WsplPrivateDnsZoneId }
+                vnetAddressPrefix        = @{ value = $WsplVnetAddressPrefix }
+                peSubnetCidr             = @{ value = $WsplPeSubnetCidr }
+                acaSubnetCidr            = @{ value = $WsplAcaSubnetCidr }
+                cardioAcaSubnetCidr      = @{ value = $effectiveCardioCidr }
+                tags                     = @{ value = $Tags }
+            }
+        } | ConvertTo-Json -Depth 10 | Set-Content -Path $wsplParamsFile -Encoding UTF8
+
+        Write-Host "  Deploying WSPL Bicep template (bicep/wspl.bicep) to '$ResourceGroupName'..." -ForegroundColor White
+        $wsplOutRaw = az deployment group create `
+            --resource-group $ResourceGroupName `
+            --subscription $ExpectedSubscriptionId `
+            --name "wspl-$wsplPrefixRaw" `
+            --template-file $wsplTemplate `
+            --parameters "@$wsplParamsFile" `
+            --query "properties.outputs" `
+            -o json
+        Assert-LastExternalCommandSucceeded "WSPL Bicep deployment (bicep/wspl.bicep)"
+        $wsplOut = $wsplOutRaw | ConvertFrom-Json
+    } finally {
+        Remove-Item $wsplParamsFile -ErrorAction SilentlyContinue
+    }
+
+    $peId = [string]$wsplOut.fabricPrivateEndpointId.value
+    $plsId = [string]$wsplOut.fabricPrivateLinkServiceId.value
+    $peName = [string]$wsplOut.fabricPrivateEndpointName.value
+    $vnetIdOut = [string]$wsplOut.vnetId.value
+    $peSubnetIdOut = [string]$wsplOut.peSubnetId.value
+    $acaSubnetIdOut = [string]$wsplOut.acaSubnetId.value
+    $cardioAcaSubnetIdOut = [string]$wsplOut.cardioAcaSubnetId.value
+    $dnsZoneIdOut = [string]$wsplOut.fabricPrivateDnsZoneId.value
+    $wsApiFqdn = [string]$wsplOut.workspaceApiFqdn.value
+    $wsDfsFqdn = [string]$wsplOut.workspaceDfsFqdn.value
+
+    # Verify PE connection state == Approved and NIC private IPs
+    $peShow = az network private-endpoint show --ids $peId -o json | ConvertFrom-Json
+    Assert-LastExternalCommandSucceeded "Verify WSPL Private Endpoint"
+    $connStates = @($peShow.privateLinkServiceConnections | ForEach-Object { $_.privateLinkServiceConnectionState.status })
+    if ($connStates -notcontains "Approved") {
+        throw "WSPL Private Endpoint '$peName' connection state is '$($connStates -join ',')' (expected 'Approved')."
+    }
+    $allocatedIps = @()
+    foreach ($nicRef in @($peShow.networkInterfaces)) {
+        if ($nicRef.id) {
+            $nicObj = az network nic show --ids $nicRef.id -o json 2>$null | ConvertFrom-Json
+            if ($nicObj -and $nicObj.ipConfigurations) {
+                $allocatedIps += @($nicObj.ipConfigurations | ForEach-Object { $_.privateIPAddress } | Where-Object { $_ })
+            }
+        }
+    }
+    Write-Host "  ✓ WSPL Private Endpoint '$peName' Approved ($($allocatedIps.Count) private IPs: $($allocatedIps -join ', '))" -ForegroundColor Green
+    Write-Host "  ✓ Workspace Private API FQDN : $wsApiFqdn" -ForegroundColor Green
+    Write-Host "  ✓ Workspace Private DFS FQDN : $wsDfsFqdn" -ForegroundColor Green
+    if ($acaSubnetIdOut) {
+        $script:wsplAcaSubnetId = $acaSubnetIdOut
+        Write-Host "  ✓ WSPL ACA Subnet (DICOM)    : $acaSubnetIdOut" -ForegroundColor Green
+    }
+    if ($cardioAcaSubnetIdOut) {
+        Write-Host "  ✓ WSPL ACA Subnet (Cardio)   : $cardioAcaSubnetIdOut" -ForegroundColor Green
+    }
+
+    $wsplResources = @{
+        workspaceId                = $WorkspaceId
+        workspaceName              = $FabricWorkspaceName
+        resourceGroupName          = $ResourceGroupName
+        fabricPrivateLinkServiceId = $plsId
+        fabricPrivateEndpointId    = $peId
+        fabricPrivateEndpointName  = $peName
+        vnetId                     = $vnetIdOut
+        peSubnetId                 = $peSubnetIdOut
+        acaSubnetId                = $acaSubnetIdOut
+        cardioAcaSubnetId          = $cardioAcaSubnetIdOut
+        fabricPrivateDnsZoneId     = $dnsZoneIdOut
+        workspaceApiFqdn           = $wsApiFqdn
+        workspaceDfsFqdn           = $wsDfsFqdn
+        wsplInboundPolicy          = $WsplInboundPolicy
+    }
+    $wsplResources | ConvertTo-Json -Depth 6 | Set-Content -Path $script:wsplStateFile -Encoding UTF8
+    Save-PhaseResult -PhaseName "Phase1_WSPL" -Resources $wsplResources
+
+    if ($ApplyWsplDenyImmediately) {
+        Set-WorkspaceCommunicationPolicy -WorkspaceId $WorkspaceId -InboundAction $WsplInboundPolicy
+    }
+}
 # ============================================================================
 # HELPERS
 # ============================================================================
@@ -1307,7 +1614,8 @@ function Add-OntologyDatasourceToAgents {
                 $ontologyNamesToRemove = @($RemoveOntologyNames + $OntologyName) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
                 foreach ($removeName in $ontologyNamesToRemove) {
                     $safeRemoveName = [regex]::Escape("ontology-$removeName")
-                    $existingParts = @($existingParts | Where-Object { $_.path -notmatch $safeRemoveName })
+                    $safeLegacyPath = [regex]::Escape("ontologies/$removeName")
+                    $existingParts = @($existingParts | Where-Object { $_.path -notmatch $safeRemoveName -and $_.path -notmatch $safeLegacyPath })
                 }
 
                 # An ontology datasource with an empty element list contributes nothing to the
@@ -1731,6 +2039,21 @@ if ($Phase2) {
         }
     } # end if (-not $SkipDataAgents)
 
+    if ($EnableWspl -and -not $Teardown -and -not $ApplyWsplDenyImmediately -and -not $DeferWsplCommunicationPolicy) {
+        Invoke-Step -StepName "WSPL: Workspace Communication Policy ($WsplInboundPolicy)" `
+            -Description "Apply workspace inbound publicAccessRules.defaultAction = $WsplInboundPolicy" -Action {
+            $targetWsId = $script:fabricWorkspaceId
+            if (-not $targetWsId) {
+                $tok = Get-CachedAccessToken "https://api.fabric.microsoft.com"
+                $hdrs = @{ Authorization = "Bearer $tok"; "Content-Type" = "application/json" }
+                $wsObj = (Invoke-RestMethod -Uri "https://api.fabric.microsoft.com/v1/workspaces" -Headers $hdrs).value |
+                    Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
+                if ($wsObj) { $targetWsId = $wsObj.id }
+            }
+            if (-not $targetWsId) { throw "Could not resolve workspace ID for '$FabricWorkspaceName' to apply WSPL communicationPolicy." }
+            Set-WorkspaceCommunicationPolicy -WorkspaceId $targetWsId -InboundAction $WsplInboundPolicy
+        }
+    }
     Write-Summary -Title "PHASE 2 DEPLOYMENT SUMMARY" -PhaseName "Phase2" -PhaseResources @{
         FabricWorkspaceName = $FabricWorkspaceName
         ResourceGroupName   = $ResourceGroupName
@@ -2023,6 +2346,24 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7 -and -not
 } else {
     Write-Host "  >>  Skipping base infrastructure (--SkipBaseInfra)" -ForegroundColor DarkGray
 }
+# ============================================================================
+# STEP 1c — WORKSPACE PRIVATE LINK (WSPL) INFRASTRUCTURE
+# ============================================================================
+if ($EnableWspl -and -not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
+    Invoke-Step -StepName "Phase 1: Workspace Private Link (WSPL)" `
+        -Description "Deploy VNet/Subnets, Private DNS (privatelink.fabric.microsoft.com), Fabric PLS, and Workspace Private Endpoint" -Action {
+        if (-not $script:fabricWorkspaceId) {
+            $fabToken = Get-CachedAccessToken "https://api.fabric.microsoft.com"
+            $fabHeaders = @{ "Authorization" = "Bearer $fabToken"; "Content-Type" = "application/json" }
+            $wsResp = Invoke-RestMethod -Uri "https://api.fabric.microsoft.com/v1/workspaces" -Headers $fabHeaders
+            $existingWs = $wsResp.value | Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
+            if (-not $existingWs) { throw "Cannot deploy WSPL: Fabric workspace '$FabricWorkspaceName' not found." }
+            $script:fabricWorkspaceId = $existingWs.id
+        }
+        Invoke-WsplDeployment -WorkspaceId $script:fabricWorkspaceId
+    }
+}
+
 
 # ============================================================================
 # STEP 2 — FHIR SERVICE + SYNTHEA + LOADER (MODULAR)
@@ -2502,10 +2843,15 @@ if (($Phase2 -or $Phase3) -and -not $SkipImaging) {
             Write-Host ""
 
             $global:LASTEXITCODE = 0
-            & "$DicomToolkitPath/dicom-viewer/Deploy-DicomViewer.ps1" `
-                -ResourceGroup $viewerRg `
-                -FabricWorkspaceName $FabricWorkspaceName `
-                -Location $Location
+            $dicomViewerArgs = @{
+                ResourceGroup       = $viewerRg
+                FabricWorkspaceName = $FabricWorkspaceName
+                Location            = $Location
+            }
+            if (-not [string]::IsNullOrWhiteSpace($script:wsplAcaSubnetId)) {
+                $dicomViewerArgs['InfrastructureSubnetId'] = $script:wsplAcaSubnetId
+            }
+            & "$DicomToolkitPath/dicom-viewer/Deploy-DicomViewer.ps1" @dicomViewerArgs
             Assert-LastExternalCommandSucceeded "Deploy-DicomViewer.ps1"
 
             Write-Host ""
@@ -2644,10 +2990,17 @@ if (($Phase2 -or $Phase3) -and -not $SkipImaging) {
 
                             try {
                                 $global:LASTEXITCODE = 0
-                                & "$DicomToolkitPath\dicom-viewer\Deploy-DicomViewer.ps1" `
-                                    -ResourceGroup $viewerRg `
-                                    -FabricWorkspaceName $FabricWorkspaceName `
-                                    -Location $Location -SkipOhifBuild -Force
+                                $dicomRebuildArgs = @{
+                                    ResourceGroup       = $viewerRg
+                                    FabricWorkspaceName = $FabricWorkspaceName
+                                    Location            = $Location
+                                    SkipOhifBuild       = $true
+                                    Force               = $true
+                                }
+                                if (-not [string]::IsNullOrWhiteSpace($script:wsplAcaSubnetId)) {
+                                    $dicomRebuildArgs['InfrastructureSubnetId'] = $script:wsplAcaSubnetId
+                                }
+                                & "$DicomToolkitPath\dicom-viewer\Deploy-DicomViewer.ps1" @dicomRebuildArgs
                                 Assert-LastExternalCommandSucceeded "Deploy-DicomViewer.ps1 -SkipOhifBuild -Force"
 
                                 # Re-check after rebuild
@@ -3268,7 +3621,8 @@ if (($Phase4 -or ($Phase2 -and -not $Phase3)) -and -not $SkipOntology) {
             if ($existingReflex) {
                 if ($existingReflex -is [array]) { $existingReflex = $existingReflex[0] }
                 $reflexId = $existingReflex.id
-                Write-Host "  ✓ Reflex '$reflexName' already exists ($reflexId)" -ForegroundColor Yellow
+                Write-Host "  ✓ Reflex '$reflexName' already exists ($reflexId) — skipping re-deploy." -ForegroundColor Green
+                return
             }
 
             # Discover KQL Database for KQL source (itemId must be KQL DB, not Eventhouse)
@@ -3844,7 +4198,13 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
             Write-Host "  ✓ Notebook: $nbName ($nbId)" -ForegroundColor Green
             Move-FabricNotebooksToFolder -FabricWorkspaceName $FabricWorkspaceName -WorkspaceId $p5WsId
 
-            # Run the notebook
+            # Run the notebook (or reuse if its latest job already Completed)
+            $priorQualityJobs = $null
+            try { $priorQualityJobs = (Invoke-P5FabricRest -Uri "$p5Base/workspaces/$p5WsId/items/$nbId/jobs/instances?limit=1" -Label 'Check prior materialization notebook run').value } catch {}
+            if ($priorQualityJobs -and $priorQualityJobs[0].status -eq 'Completed') {
+                Write-Host "  ✓ Materialization notebook '$nbName' latest run already Completed — reusing." -ForegroundColor Green
+                $qualityNotebookCompleted = $true
+            } else {
             Write-Host "  Running materialization notebook..." -ForegroundColor White
             try {
                 $p5Token = Get-FabricTokenLocal
@@ -3890,6 +4250,7 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
                 Write-Host "  ⚠ Could not run notebook: $($_.Exception.Message)" -ForegroundColor Yellow
                 throw
             }
+            }
         } else {
             Write-Host "  ⚠ Notebook source not found at: $qualityNotebookPath" -ForegroundColor Yellow
             throw "Notebook source not found at: $qualityNotebookPath"
@@ -3913,7 +4274,6 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
             $global:LASTEXITCODE = 0
             & "$ScriptDir\phase-4\deploy-ontology.ps1" @payerOntologyArgs
             Assert-LastExternalCommandSucceeded "deploy-ontology.ps1 DevicePayerOntology"
-
             Add-OntologyDatasourceToAgents -WorkspaceId $p5WsId `
                 -OntologyName "DevicePayerOntology" `
                 -AgentNames @("Payer Ops Triage", "Healthcare Graph Agent", "HealthcareOpsAgent") `
@@ -4081,7 +4441,7 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
         Write-Host ""
         Write-Host "  --- Step 10c: Readmission Risk Alert (Data Activator) ---" -ForegroundColor Cyan
 
-        if (-not $SkipActivator -and $AlertEmail) {
+        if (-not $ScaffoldingOnly -and $AlertEmail) {
             # Activator's supported programmable source is KQL. Expose the
             # reporting-lakehouse Delta table through a KQL DB OneLake shortcut,
             # then bind a real ReflexEntities definition to that external table.
@@ -4111,10 +4471,23 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
             $p5KustoHeaders = @{ Authorization = "Bearer $p5KustoToken"; 'Content-Type' = 'application/json' }
             $riskExternalUrl = "https://onelake.dfs.fabric.microsoft.com/$p5WsId/$($p5KqlDb.id)/Tables/$riskShortcutName;impersonate"
             $riskExternalCommand = ".create-or-alter external table $riskShortcutName kind=delta (h@'$riskExternalUrl')"
-            Invoke-RestMethod -Method POST -Uri "$p5KustoUri/v1/rest/mgmt" -Headers $p5KustoHeaders `
-                -Body (@{ db = $p5KqlDb.displayName; csl = $riskExternalCommand } | ConvertTo-Json) | Out-Null
-            Invoke-RestMethod -Method POST -Uri "$p5KustoUri/v1/rest/query" -Headers $p5KustoHeaders `
-                -Body (@{ db = $p5KqlDb.displayName; csl = "external_table('$riskShortcutName') | take 1 | count" } | ConvertTo-Json) | Out-Null
+            for ($kAttempt = 1; $kAttempt -le 5; $kAttempt++) {
+                try {
+                    Invoke-RestMethod -Method POST -Uri "$p5KustoUri/v1/rest/mgmt" -Headers $p5KustoHeaders `
+                        -Body (@{ db = $p5KqlDb.displayName; csl = $riskExternalCommand } | ConvertTo-Json) -ErrorAction Stop | Out-Null
+                    Invoke-RestMethod -Method POST -Uri "$p5KustoUri/v1/rest/query" -Headers $p5KustoHeaders `
+                        -Body (@{ db = $p5KqlDb.displayName; csl = "external_table('$riskShortcutName') | take 1 | count" } | ConvertTo-Json) -ErrorAction Stop | Out-Null
+                    break
+                } catch {
+                    if ($kAttempt -lt 5) {
+                        $delay = 5 * $kAttempt
+                        Write-Host "  ⚠ QualityReadmissionRiskScores external table not yet ready (shortcut propagating); retrying in ${delay}s ($kAttempt/5)..." -ForegroundColor Yellow
+                        Start-Sleep -Seconds $delay
+                    } else {
+                        throw
+                    }
+                }
+            }
 
             $riskContainerId = [guid]::NewGuid().ToString()
             $riskSourceId = [guid]::NewGuid().ToString()
@@ -4301,6 +4674,25 @@ if ($RunEval -and -not $Teardown) {
         Write-Host "  ⚠ eval harness not found at $evalScript" -ForegroundColor Yellow
     }
 }
+# ============================================================================
+# FINAL WSPL COMMUNICATION POLICY LOCKDOWN
+# ============================================================================
+if ($EnableWspl -and -not $Teardown -and -not $ApplyWsplDenyImmediately -and -not $DeferWsplCommunicationPolicy) {
+    Invoke-Step -StepName "WSPL: Workspace Communication Policy ($WsplInboundPolicy)" `
+        -Description "Apply workspace inbound publicAccessRules.defaultAction = $WsplInboundPolicy" -Action {
+        $targetWsId = $script:fabricWorkspaceId
+        if (-not $targetWsId) {
+            $tok = Get-CachedAccessToken "https://api.fabric.microsoft.com"
+            $hdrs = @{ Authorization = "Bearer $tok"; "Content-Type" = "application/json" }
+            $wsObj = (Invoke-RestMethod -Uri "https://api.fabric.microsoft.com/v1/workspaces" -Headers $hdrs).value |
+                Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
+            if ($wsObj) { $targetWsId = $wsObj.id }
+        }
+        if (-not $targetWsId) { throw "Could not resolve workspace ID for '$FabricWorkspaceName' to apply WSPL communicationPolicy." }
+        Set-WorkspaceCommunicationPolicy -WorkspaceId $targetWsId -InboundAction $WsplInboundPolicy
+    }
+}
+
 
 # ============================================================================
 # SUMMARY

@@ -232,6 +232,21 @@ def run_preflight(config: dict[str, Any]) -> dict[str, Any]:
         args.append("-Phase7")
     if config.get("skip_imaging"):
         args.append("-SkipImaging")
+    if config.get("enable_wspl"):
+        args.append("-EnableWspl")
+        args += ["-WsplInboundPolicy", config.get("wspl_inbound_policy") or "Deny"]
+        if config.get("wspl_apply_deny_immediately"):
+            args.append("-ApplyWsplDenyImmediately")
+        for key, parameter in (("wspl_vnet_id", "-WsplVnetId"),
+                               ("wspl_pe_subnet_id", "-WsplPeSubnetId"),
+                               ("wspl_aca_subnet_id", "-WsplAcaSubnetId"),
+                               ("wspl_private_dns_zone_id", "-WsplPrivateDnsZoneId"),
+                               ("wspl_vnet_address_prefix", "-WsplVnetAddressPrefix"),
+                               ("wspl_pe_subnet_cidr", "-WsplPeSubnetCidr"),
+                               ("wspl_aca_subnet_cidr", "-WsplAcaSubnetCidr"),
+                               ("wspl_cardio_aca_subnet_cidr", "-WsplCardioAcaSubnetCidr")):
+            if config.get(key):
+                args += [parameter, str(config[key])]
 
     logger.info("Running preflight checks...")
 
@@ -373,6 +388,23 @@ def _build_deploy_args(config: dict[str, Any]) -> list[str]:
             params.append("-SkipOpsAgent")
         if config.get("skip_graph_agent"):
             params.append("-SkipGraphAgent")
+        if config.get("enable_wspl"):
+            params.append("-EnableWspl")
+            params.append(f"-WsplInboundPolicy {_ps_single_quoted(config.get('wspl_inbound_policy') or 'Deny')}")
+            if config.get("wspl_apply_deny_immediately"):
+                params.append("-ApplyWsplDenyImmediately")
+            if config.get("defer_wspl_policy"):
+                params.append("-DeferWsplCommunicationPolicy")
+            for key, parameter in (("wspl_vnet_id", "-WsplVnetId"),
+                                   ("wspl_pe_subnet_id", "-WsplPeSubnetId"),
+                                   ("wspl_aca_subnet_id", "-WsplAcaSubnetId"),
+                                   ("wspl_private_dns_zone_id", "-WsplPrivateDnsZoneId"),
+                                   ("wspl_vnet_address_prefix", "-WsplVnetAddressPrefix"),
+                                   ("wspl_pe_subnet_cidr", "-WsplPeSubnetCidr"),
+                                   ("wspl_aca_subnet_cidr", "-WsplAcaSubnetCidr"),
+                                   ("wspl_cardio_aca_subnet_cidr", "-WsplCardioAcaSubnetCidr")):
+                if config.get(key):
+                    params.append(f"{parameter} {_ps_single_quoted(str(config[key]))}")
         if config.get("phase2_only"):
             params.append("-Phase2")
         if config.get("phase3_only"):
@@ -476,6 +508,23 @@ def _build_deploy_args(config: dict[str, Any]) -> list[str]:
         args.append("-SkipOpsAgent")
     if config.get("skip_graph_agent"):
         args.append("-SkipGraphAgent")
+    if config.get("enable_wspl"):
+        args.append("-EnableWspl")
+        args += ["-WsplInboundPolicy", config.get("wspl_inbound_policy") or "Deny"]
+        if config.get("wspl_apply_deny_immediately"):
+            args.append("-ApplyWsplDenyImmediately")
+        if config.get("defer_wspl_policy"):
+            args.append("-DeferWsplCommunicationPolicy")
+        for key, parameter in (("wspl_vnet_id", "-WsplVnetId"),
+                               ("wspl_pe_subnet_id", "-WsplPeSubnetId"),
+                               ("wspl_aca_subnet_id", "-WsplAcaSubnetId"),
+                               ("wspl_private_dns_zone_id", "-WsplPrivateDnsZoneId"),
+                               ("wspl_vnet_address_prefix", "-WsplVnetAddressPrefix"),
+                               ("wspl_pe_subnet_cidr", "-WsplPeSubnetCidr"),
+                               ("wspl_aca_subnet_cidr", "-WsplAcaSubnetCidr"),
+                               ("wspl_cardio_aca_subnet_cidr", "-WsplCardioAcaSubnetCidr")):
+            if config.get(key):
+                args += [parameter, str(config[key])]
 
     if config.get("phase2_only"):
         args.append("-Phase2")

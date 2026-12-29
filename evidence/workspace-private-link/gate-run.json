@@ -1,0 +1,25 @@
+{
+  "at": "2026-11-06T18:09:05.368Z",
+  "results": [
+    {
+      "cmd": "az bicep build --file bicep/wspl.bicep --stdout >/dev/null",
+      "exit": 0,
+      "tail": "WARNING: A new Bicep release is available: v0.48.1. Upgrade now by running \"az bicep upgrade\".\nWARNING: /Users/joey/git/.worktrees/hls-wspl-v2/bicep/wspl.bicep(141,20) : Warning BCP081: Resource type \"Microsoft.Fabric/privateLinkServicesForFabric@2024-06-01\" does not have types available. Bicep is unable to validate resource properties prior to deployment, but this will not block the resource from being deployed. [https://aka.ms/bicep/core-diagnostics#BCP081]"
+    },
+    {
+      "cmd": "az bicep build --file /Users/joey/git/FabricDicomCohortingToolkit/dicom-viewer/infra/main.bicep --stdout >/dev/null",
+      "exit": 0,
+      "tail": "WARNING: A new Bicep release is available: v0.48.1. Upgrade now by running \"az bicep upgrade\"."
+    },
+    {
+      "cmd": "az bicep build --file /Users/joey/git/.worktrees/wardflow-wspl-v2/caldova-cardio/hds-backend/bicep/cardiology-app.bicep --stdout >/dev/null",
+      "exit": 0,
+      "tail": "WARNING: A new Bicep release is available: v0.48.1. Upgrade now by running \"az bicep upgrade\"."
+    },
+    {
+      "cmd": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=\"/Users/joey/git/.worktrees/hls-auth-refresh/orchestrator/.venv/lib/python3.14/site-packages:/Users/joey/git/.worktrees/hls-wspl-v2/orchestrator\" /Users/joey/llm-mem/.venv/bin/pytest -p no:cacheprovider orchestrator/tests/test_wspl.py orchestrator/tests/test_addons.py orchestrator/tests/test_full_teardown.py -q",
+      "exit": 0,
+      "tail": "..........................................                               [100%]\n42 passed in 13.46s"
+    }
+  ]
+}

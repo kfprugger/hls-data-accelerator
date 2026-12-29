@@ -33,6 +33,7 @@ DEPLOYMENT_TAG = "hls-deployment"
 CARDIOLOGY_OWNER_TAG = "hls-cardiology-app:"
 
 PHASE_PREFLIGHT = "Preflight"
+PHASE_WSPL = "Workspace Private Link"
 PHASE_FRONT_END_APPS = "Front-End Apps"
 PHASE_DATABRICKS = "Databricks Unity Catalog"
 PHASE_CONNECTIONS = "Fabric Connections"
@@ -103,6 +104,7 @@ class TeardownPlan:
     connector_ids: list[str] = field(default_factory=list)
     databricks_urls: list[str] = field(default_factory=list)
     front_ends: list[FrontEndGroup] = field(default_factory=list)
+    workspace_items_deferred: bool = False
 
     def summary(self) -> dict[str, Any]:
         return asdict(self)
@@ -157,7 +159,7 @@ class HttpError(Exception):
     def __init__(self, status: int, method: str, url: str, body: str) -> None:
         super().__init__(f"{method} {url.split('?')[0]} -> HTTP {status}: {body[:300]}")
         self.status = status
-
+        self.body = body
 
 Opener = Callable[[urllib.request.Request, float], Any]
 
@@ -287,7 +289,15 @@ class DeploymentTeardown:
             return
         plan.workspace_id = match[0]["id"]
         ties.add(plan.workspace_id.lower())
-        items = list(self.rest.pages(f"{FABRIC}/v1/workspaces/{plan.workspace_id}/items", FABRIC))
+        try:
+            items = list(self.rest.pages(f"{FABRIC}/v1/workspaces/{plan.workspace_id}/items", FABRIC))
+        except HttpError as err:
+            if err.status == 403 and ("RequestDeniedByInboundPolicy" in err.body or "DeniedByPolicy" in err.body):
+                plan.workspace_items_deferred = True
+                self.report.log("warn", f"Workspace {plan.workspace_id} items listing is blocked by WSPL inbound policy (HTTP 403); "
+                                        "will unlock WSPL and re-enumerate during execution")
+                return
+            raise
         plan.app_backends = [{"id": i["id"], "name": i["displayName"]} for i in items if i.get("type") == "AppBackend"]
         names = {b["name"] for b in plan.app_backends}
         plan.companion_items = [{"id": i["id"], "name": i["displayName"], "type": i["type"]} for i in items
@@ -296,7 +306,13 @@ class DeploymentTeardown:
         for kind, prop in (("lakehouses", ("sqlEndpointProperties", "connectionString")),
                            ("warehouses", ("connectionString",)), ("eventhouses", ("queryServiceUri",)),
                            ("eventhouses", ("ingestionServiceUri",))):
-            status, body = self.rest.call("GET", f"{FABRIC}/v1/workspaces/{plan.workspace_id}/{kind}", FABRIC)
+            try:
+                status, body = self.rest.call("GET", f"{FABRIC}/v1/workspaces/{plan.workspace_id}/{kind}", FABRIC)
+            except HttpError as err:
+                if err.status == 403:
+                    unavailable.add(kind)
+                    continue
+                raise
             if status == 404:  # these listings need an active capacity
                 unavailable.add(kind)
                 continue
@@ -421,6 +437,8 @@ class DeploymentTeardown:
         if plan_only:
             return result
         spec = self.spec
+        if (spec.delete_workspace or spec.delete_azure_rg) and (plan.workspace_id or plan.main_group_exists):
+            self._step(PHASE_WSPL, self._delete_workspace_private_links, plan)
         if spec.delete_workspace and plan.workspace_id:
             self._step(PHASE_FRONT_END_APPS, self._delete_front_end_apps, plan)
         if spec.delete_azure_rg and plan.databricks_urls:
@@ -462,6 +480,149 @@ class DeploymentTeardown:
                 return
             self._sleep(5)
         raise RuntimeError(f"{label} '{item['name']}' still exists 2 minutes after delete")
+
+    def _delete_workspace_private_links(self, plan: TeardownPlan) -> None:
+        ws_id_lower = (plan.workspace_id or "").lower()
+        pls_resources: list[dict] = []
+        seen_pls_ids: set[str] = set()
+
+        def _matches_workspace(pls_body: dict | None, res_tags: dict | None = None) -> bool:
+            if not ws_id_lower:
+                return bool(self.spec.delete_azure_rg and plan.main_group_exists)
+            props_ws = str(((pls_body or {}).get("properties") or {}).get("workspaceId") or "").lower()
+            tag_ws = str(((res_tags or (pls_body or {}).get("tags")) or {}).get("workspaceId") or "").lower()
+            return props_ws == ws_id_lower or tag_ws == ws_id_lower
+
+        if self.spec.resource_group_name and plan.main_group_exists:
+            for res in self._group_resources(self.spec.resource_group_name) or []:
+                if res.get("type", "").lower() == "microsoft.fabric/privatelinkservicesforfabric":
+                    rid = res["id"]
+                    status, pls_body = self.rest.call("GET", f"{ARM}{rid}?api-version=2024-06-01", ARM)
+                    if status != 404 and _matches_workspace(pls_body, res.get("tags")):
+                        pls_resources.append({"id": rid, "name": res["name"], "resourceGroup": self.spec.resource_group_name})
+                        seen_pls_ids.add(rid.lower())
+        if ws_id_lower and self.spec.delete_workspace:
+            try:
+                graph_pls = self._graph_query(
+                    "resources | where type =~ 'microsoft.fabric/privatelinkservicesforfabric' "
+                    f"| where tostring(properties.workspaceId) =~ '{ws_id_lower}' "
+                    "| project id, name, resourceGroup"
+                )
+                for row in graph_pls:
+                    rid = str(row.get("id") or "")
+                    if rid and rid.lower() not in seen_pls_ids:
+                        pls_resources.append(row)
+                        seen_pls_ids.add(rid.lower())
+            except Exception as err:
+                self.report.log("warn", f"Resource Graph query for Fabric Private Link Services failed: {err}")
+        pls_ids_lower = {r["id"].lower() for r in pls_resources}
+        pe_resources: list[dict] = []
+        seen_pe_ids: set[str] = set()
+
+        def _pe_targets_pls(conns: list[dict] | None) -> bool:
+            if not pls_ids_lower:
+                return False
+            return any(
+                str((c.get("properties") or {}).get("privateLinkServiceId") or "").lower() in pls_ids_lower
+                for c in (conns or [])
+            )
+
+        if self.spec.resource_group_name and plan.main_group_exists and pls_ids_lower:
+            for res in self._group_resources(self.spec.resource_group_name) or []:
+                if res.get("type", "").lower() == "microsoft.network/privateendpoints":
+                    rid = res["id"]
+                    conns = ((res.get("properties") or {}).get("privateLinkServiceConnections"))
+                    if conns is None:
+                        status, pe_body = self.rest.call("GET", f"{ARM}{rid}?api-version=2024-05-01", ARM)
+                        if status != 404 and pe_body:
+                            conns = ((pe_body.get("properties") or {}).get("privateLinkServiceConnections"))
+                    if _pe_targets_pls(conns) and rid.lower() not in seen_pe_ids:
+                        pe_resources.append({"id": rid, "name": res["name"]})
+                        seen_pe_ids.add(rid.lower())
+        if pls_ids_lower:
+            try:
+                all_pes = self._graph_query(
+                    "resources | where type =~ 'microsoft.network/privateendpoints' "
+                    "| project id, name, conns = properties.privateLinkServiceConnections"
+                )
+                for pe in all_pes:
+                    pe_id = str(pe.get("id") or "")
+                    if pe_id and _pe_targets_pls(pe.get("conns")) and pe_id.lower() not in seen_pe_ids:
+                        pe_resources.append({"id": pe_id, "name": pe.get("name", pe_id)})
+                        seen_pe_ids.add(pe_id.lower())
+            except Exception as err:
+                self.report.log("warn", f"Resource Graph query for WSPL Private Endpoints failed: {err}")
+
+        for pe in pe_resources:
+            self.rest.call("DELETE", f"{ARM}{pe['id']}?api-version=2024-05-01", ARM)
+            pe_gone = False
+            for _ in range(24):
+                status, _ = self.rest.call("GET", f"{ARM}{pe['id']}?api-version=2024-05-01", ARM)
+                if status == 404:
+                    pe_gone = True
+                    break
+                self._sleep(5)
+            if not pe_gone:
+                raise RuntimeError(f"WSPL Private Endpoint '{pe['name']}' still exists 2 minutes after delete")
+            self._record("Private endpoint", pe["name"])
+            self.report.log("success", f"Deleted WSPL Private Endpoint '{pe['name']}'")
+        for pls in pls_resources:
+            try:
+                status, pls_body = self.rest.call("GET", f"{ARM}{pls['id']}?api-version=2024-06-01", ARM)
+                if status != 404 and pls_body:
+                    for pec in ((pls_body.get("properties") or {}).get("privateEndpointConnections") or []):
+                        pec_name = pec.get("name")
+                        if pec_name:
+                            self.rest.call("DELETE", f"{ARM}{pls['id']}/privateEndpointConnections/{pec_name}?api-version=2024-06-01", ARM)
+            except Exception as pec_err:
+                self.report.log("warn", f"Could not clean privateEndpointConnections on '{pls['name']}': {pec_err}")
+            self.rest.call("DELETE", f"{ARM}{pls['id']}?api-version=2024-06-01", ARM)
+            pls_gone = False
+            for _ in range(24):
+                status, _ = self.rest.call("GET", f"{ARM}{pls['id']}?api-version=2024-06-01", ARM)
+                if status == 404:
+                    pls_gone = True
+                    break
+                self._sleep(5)
+            if not pls_gone:
+                raise RuntimeError(f"Fabric Private Link Service '{pls['name']}' still exists 2 minutes after delete")
+            self._record("Fabric Private Link Service", pls["name"])
+            self.report.log("success", f"Deleted Fabric Private Link Service '{pls['name']}'")
+
+        if self.spec.delete_workspace and plan.workspace_id and (pls_resources or pe_resources or plan.workspace_items_deferred):
+            outbound_rule: dict = {"publicAccessRules": {"defaultAction": "Allow"}}
+            try:
+                _, existing_pol = self.rest.call("GET", f"{FABRIC}/v1/workspaces/{plan.workspace_id}/networking/communicationPolicy", FABRIC)
+                if isinstance(existing_pol, dict) and isinstance(existing_pol.get("outbound"), dict):
+                    outbound_rule = existing_pol["outbound"]
+            except Exception as read_err:
+                self.report.log("warn", f"Could not read existing workspace communicationPolicy ({read_err}); defaulting outbound=Allow")
+            try:
+                self.rest.call(
+                    "PUT",
+                    f"{FABRIC}/v1/workspaces/{plan.workspace_id}/networking/communicationPolicy",
+                    FABRIC,
+                    {
+                        "inbound": {"publicAccessRules": {"defaultAction": "Allow"}},
+                        "outbound": outbound_rule,
+                    },
+                )
+                self.report.log("success", f"Reset workspace {plan.workspace_id} communicationPolicy to Allow")
+            except HttpError as err:
+                self.report.log("warn", f"Could not reset workspace communicationPolicy to Allow ({err.status}); continuing teardown")
+
+        if self.spec.delete_workspace and plan.workspace_items_deferred and plan.workspace_id:
+            plan.workspace_items_deferred = False
+            ties: set[str] = set(plan.tie_values)
+            try:
+                self._plan_workspace(plan, ties)
+                plan.tie_values = sorted(ties)
+                plan.front_ends = []
+                self._plan_front_ends(plan)
+            except Exception as err:
+                self.report.log("warn", f"Deferred workspace item enumeration still blocked: {err}")
+        if not pls_resources and not pe_resources:
+            self.report.log("info", "No Workspace Private Link resources found")
 
     def _delete_front_end_apps(self, plan: TeardownPlan) -> None:
         if not plan.app_backends:

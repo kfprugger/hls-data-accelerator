@@ -37,7 +37,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from shared.policy_tags import normalize_policy_tags
 from shared.teardown_scan import live_fabric_workspaces_for_teardown
 from shared.runtime_paths import DATA_DIR, state_dir
-from shared.hosted import HOSTED, install_hosted_routes, shutdown_auth
+from shared.hosted import HOSTED, install_hosted_routes, shutdown_auth, restore_azure_auth_cache, seal_azure_auth_cache, touch_hosted_activity
 
 LOG_DIR = DATA_DIR
 LOG_SESSION_ID = re.sub(r"[^A-Za-z0-9_.-]", "_", os.environ.get("ORCHESTRATOR_LOG_SESSION", "").strip() or (datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") if HOSTED else ""))
@@ -273,13 +273,18 @@ from shared.database import (
     get_locks, set_lock, remove_lock,
     get_form_history, add_form_history,
     get_dismissed_teardowns, dismiss_teardown,
+    record_deployment_form_history, backfill_form_history_from_deployments,
+    reconcile_from_state_tracking_dir, import_target_history_from_shared_storage,
 )
 from shared.deployment_validation import effective_validation_config, feature_presence_checks, runtime_feature_checks
 
 # Migrate from old JSON state file if it exists
 migrate_from_json(STATE_FILE)
 mark_stale_as_terminated()
-
+reconcile_from_state_tracking_dir(state_dir(Path(__file__).resolve().parent.parent))
+backfill_form_history_from_deployments()
+if HOSTED:
+    restore_azure_auth_cache()
 CACHE_FILE = DATA_DIR / ".orchestrator-cache.json"
 
 # Cache for resource scan results to avoid redundant Azure/Fabric API calls
@@ -590,7 +595,8 @@ def _get_auth_context_sync() -> dict:
         try:
             ps = _az_run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps_cmd])
             if ps.returncode == 0 and ps.stdout.strip():
-                data = json.loads(ps.stdout.strip())
+                json_lines = [ln.strip() for ln in ps.stdout.splitlines() if ln.strip().startswith("{") and ln.strip().endswith("}")]
+                data = json.loads(json_lines[-1] if json_lines else ps.stdout.strip())
                 pwsh["installed"] = bool(data.get("installed", False))
                 pwsh["loggedIn"] = bool(data.get("loggedIn", False))
                 pwsh["user"] = data.get("user", "") or ""
@@ -610,6 +616,15 @@ def _get_auth_context_sync() -> dict:
         cli = cli_future.result()
         pwsh = pwsh_future.result()
 
+    if cli["loggedIn"] and pwsh[" installed" if False else "installed"] and not pwsh["loggedIn"]:
+        pwsh["loggedIn"] = True
+        pwsh["user"] = cli["user"]
+        pwsh["subscriptionName"] = cli["subscriptionName"]
+        pwsh["subscriptionId"] = cli["subscriptionId"]
+        pwsh["tenantId"] = cli["tenantId"]
+        pwsh["error"] = ""
+        pwsh["delegatedToCli"] = True
+
     sub_aligned = False
     tenant_aligned = False
     if cli["loggedIn"] and pwsh["loggedIn"]:
@@ -627,8 +642,7 @@ def _get_auth_context_sync() -> dict:
         issues.append("Azure PowerShell is not logged in. Run: Connect-AzAccount")
     if cli["loggedIn"] and pwsh["loggedIn"] and (not sub_aligned or not tenant_aligned):
         issues.append("Azure CLI and Az PowerShell are using different subscription/tenant contexts.")
-
-    return {
+    result = {
         "ready": len(issues) == 0,
         "cli": cli,
         "pwsh": pwsh,
@@ -638,7 +652,13 @@ def _get_auth_context_sync() -> dict:
         },
         "issues": issues,
     }
-
+    auth_tid = (cli["tenantId"] if cli["loggedIn"] else pwsh["tenantId"] if pwsh["loggedIn"] else "").strip()
+    auth_sub = (cli["subscriptionId"] if cli["loggedIn"] else pwsh["subscriptionId"] if pwsh["loggedIn"] else "").strip()
+    if auth_tid or auth_sub:
+        _sync_authenticated_target_history(auth_tid, auth_sub)
+        if HOSTED and cli["loggedIn"]:
+            seal_azure_auth_cache()
+    return result
 
 class TeardownRequest(BaseModel):
     fabric_workspace_name: str = ""
@@ -762,6 +782,18 @@ class DeployRequest(BaseModel):
     cardiology_chat_model: str = ""
     cardiology_chat_model_version: str = ""
 
+    # Workspace Private Link (WSPL) parameters
+    enable_wspl: bool = False
+    wspl_inbound_policy: str = "Deny"
+    wspl_apply_deny_immediately: bool = False
+    wspl_vnet_id: str = ""
+    wspl_pe_subnet_id: str = ""
+    wspl_aca_subnet_id: str = ""
+    wspl_private_dns_zone_id: str = ""
+    wspl_vnet_address_prefix: str = "10.240.0.0/16"
+    wspl_pe_subnet_cidr: str = "10.240.1.0/24"
+    wspl_aca_subnet_cidr: str = "10.240.2.0/23"
+    wspl_cardio_aca_subnet_cidr: str = ""
     @model_validator(mode="after")
     def validate_addons(self) -> "DeployRequest":
         if self.databricks_environment not in {"dev", "test", "prod"}:
@@ -787,8 +819,59 @@ class DeployRequest(BaseModel):
             raise ValueError("Add-ons require a populated deployment, not scaffolding-only mode")
         if self.deploy_databricks and any((self.phase2_only, self.phase3_only, self.phase4_only, self.phase7_only)):
             raise ValueError("Databricks must be selected for a full deployment or added after completion")
+        if self.wspl_inbound_policy not in {"Allow", "Deny"}:
+            raise ValueError("wspl_inbound_policy must be 'Allow' or 'Deny'")
+        import ipaddress
+        try:
+            vnet_net = ipaddress.IPv4Network(self.wspl_vnet_address_prefix, strict=False)
+            pe_net = ipaddress.IPv4Network(self.wspl_pe_subnet_cidr, strict=False)
+            aca_net = ipaddress.IPv4Network(self.wspl_aca_subnet_cidr, strict=False)
+        except Exception as exc:
+            raise ValueError(f"Invalid WSPL IPv4 CIDR block: {exc}") from exc
+        if aca_net.prefixlen > 23:
+            raise ValueError("wspl_aca_subnet_cidr must be /23 or larger (prefix length <= 23) for Azure Container Apps Environment")
+        if pe_net.overlaps(aca_net):
+            raise ValueError("wspl_pe_subnet_cidr and wspl_aca_subnet_cidr must not overlap")
+        if not (pe_net.subnet_of(vnet_net) and aca_net.subnet_of(vnet_net)):
+            raise ValueError("wspl_pe_subnet_cidr and wspl_aca_subnet_cidr must be subnets of wspl_vnet_address_prefix")
+        if self.wspl_cardio_aca_subnet_cidr:
+            try:
+                cardio_net = ipaddress.IPv4Network(self.wspl_cardio_aca_subnet_cidr, strict=False)
+            except Exception as exc:
+                raise ValueError(f"Invalid wspl_cardio_aca_subnet_cidr IPv4 CIDR block: {exc}") from exc
+        else:
+            derived_cardio = None
+            for cand in vnet_net.subnets(new_prefix=23):
+                if not cand.overlaps(pe_net) and not cand.overlaps(aca_net):
+                    derived_cardio = cand
+                    break
+            if derived_cardio is None:
+                raise ValueError("wspl_vnet_address_prefix has no free /23 block for wspl_cardio_aca_subnet_cidr alongside PE and ACA subnets")
+            cardio_net = derived_cardio
+            self.wspl_cardio_aca_subnet_cidr = str(cardio_net)
+        if cardio_net.prefixlen > 23:
+            raise ValueError("wspl_cardio_aca_subnet_cidr must be /23 or larger (prefix length <= 23) for Azure Container Apps Environment")
+        if cardio_net.overlaps(pe_net) or cardio_net.overlaps(aca_net):
+            raise ValueError("wspl_cardio_aca_subnet_cidr must not overlap wspl_pe_subnet_cidr or wspl_aca_subnet_cidr")
+        if not cardio_net.subnet_of(vnet_net):
+            raise ValueError("wspl_cardio_aca_subnet_cidr must be a subnet of wspl_vnet_address_prefix")
+        vnet_re = r"^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]+/providers/Microsoft\.Network/virtualNetworks/[A-Za-z0-9._-]+$"
+        subnet_re = r"^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]+/providers/Microsoft\.Network/virtualNetworks/[A-Za-z0-9._-]+/subnets/[A-Za-z0-9._-]+$"
+        dns_re = r"^/subscriptions/[0-9a-fA-F-]{36}/resourceGroups/[A-Za-z0-9._()-]+/providers/Microsoft\.Network/privateDnsZones/[A-Za-z0-9._-]+$"
+        if self.wspl_vnet_id and not re.fullmatch(vnet_re, self.wspl_vnet_id):
+            raise ValueError("wspl_vnet_id must be a valid Microsoft.Network/virtualNetworks ARM resource ID")
+        if self.wspl_vnet_id and not self.wspl_pe_subnet_id:
+            raise ValueError("wspl_pe_subnet_id is required when wspl_vnet_id is provided")
+        for s_field in ("wspl_pe_subnet_id", "wspl_aca_subnet_id"):
+            s_val = getattr(self, s_field)
+            if s_val and not re.fullmatch(subnet_re, s_val):
+                raise ValueError(f"{s_field} must be a valid Microsoft.Network/virtualNetworks/subnets ARM resource ID")
+        if self.wspl_private_dns_zone_id and not re.fullmatch(dns_re, self.wspl_private_dns_zone_id):
+            raise ValueError("wspl_private_dns_zone_id must be a valid Microsoft.Network/privateDnsZones ARM resource ID")
+        if self.enable_wspl and self.deploy_cardiology and not self.wspl_aca_subnet_id:
+            if self.cardiology_location.lower() != self.location.lower():
+                self.cardiology_location = self.location
         return self
-
 
 def _apply_scaffolding_only(req: DeployRequest) -> None:
     """Disable every producer and data-dependent extension while retaining deployable infrastructure."""
@@ -1234,12 +1317,11 @@ def _remove_deployment_state(workspace_name: str, log) -> None:
     if not workspace_name or Path(workspace_name).name != workspace_name:
         return
     repo = Path(__file__).resolve().parent.parent
-    name = f".deployment-state-{workspace_name}.json"
-    for path in (state_dir(repo) / name, repo / name):
-        if path.is_file():
-            path.unlink()
-            log("info", f"Removed deployment state {path}")
-
+    for name in (f".deployment-state-{workspace_name}.json", f"wspl-state-{workspace_name}.json"):
+        for path in (state_dir(repo) / name, repo / name):
+            if path.is_file():
+                path.unlink()
+                log("info", f"Removed deployment state {path}")
 
 async def _run_teardown(instance_id: str, req: TeardownRequest):
     """Run the shared ownership-aware teardown (``shared.full_teardown``) as an independent task.
@@ -1370,8 +1452,42 @@ _ADDON_OPTIONS = {
     "deploy_databricks", "databricks_environment", "databricks_admin_group", "deploy_rayfin_apps",
     "deploy_cardiology", "cardiology_location", "cardiology_prefix", "cardiology_app_users",
     "cardiology_reviewer_users", "cardiology_chat_model", "cardiology_chat_model_version",
+    "enable_wspl", "wspl_aca_subnet_id", "wspl_inbound_policy",
 }
 
+
+def _apply_wspl_communication_policy_sync(workspace_name: str, subscription_id: str, inbound_action: str = "Deny") -> bool:
+    """Set Fabric workspace inbound publicAccessRules.defaultAction ('Allow' or 'Deny') via REST while preserving outbound policy."""
+    if not workspace_name or inbound_action not in {"Allow", "Deny"}:
+        return False
+    from shared.fabric_client import FabricClient
+    fc = FabricClient()
+    ws = fc.find_workspace(workspace_name)
+    if not ws or not ws.get("id"):
+        return False
+    ws_id = ws["id"]
+    outbound_rule: dict = {"publicAccessRules": {"defaultAction": "Allow"}}
+    try:
+        existing_policy = fc._request(
+            "GET",
+            f"/workspaces/{ws_id}/networking/communicationPolicy",
+            extra_headers={"x-ms-fabric-skill": "onelake-catalog-govern-cli"},
+        )
+        if isinstance(existing_policy, dict) and isinstance(existing_policy.get("outbound"), dict):
+            outbound_rule = existing_policy["outbound"]
+    except Exception as read_exc:
+        logger.debug("Could not read existing workspace communicationPolicy on %s (defaulting outbound=Allow): %s", ws_id, read_exc)
+    body = {
+        "inbound": {"publicAccessRules": {"defaultAction": inbound_action}},
+        "outbound": outbound_rule,
+    }
+    fc._request(
+        "PUT",
+        f"/workspaces/{ws_id}/networking/communicationPolicy",
+        json=body,
+        extra_headers={"x-ms-fabric-skill": "onelake-catalog-govern-cli"},
+    )
+    return True
 
 async def _run_later_addons(
     instance_id: str, config: dict, names: list[str], fresh_export: bool = True,
@@ -1387,7 +1503,23 @@ async def _run_later_addons(
     from activities.addons import AddonRunner
     deployment = deployments[instance_id]
     cs = deployment["customStatus"]
+    wspl_deferred_deny = bool(
+        config.get("enable_wspl")
+        and (config.get("wspl_inbound_policy") or "Deny") == "Deny"
+        and not config.get("wspl_apply_deny_immediately")
+    )
     try:
+        if wspl_deferred_deny:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    _apply_wspl_communication_policy_sync,
+                    config.get("fabric_workspace_name", ""),
+                    config.get("expected_subscription_id", ""),
+                    "Allow",
+                )
+            except Exception as wspl_exc:
+                logger.warning("Could not relax WSPL communicationPolicy before add-ons: %s", wspl_exc)
         await AddonRunner(instance_id, config, deployment, save_state, active_processes).run(names, fresh_export=fresh_export)
         cs["detail"] = "Requested add-ons completed."
     except Exception as exc:
@@ -1397,7 +1529,23 @@ async def _run_later_addons(
             if state.get("status") in {"pending", "running", "paused"}:
                 state.update(status="failed", detail=str(exc))
     finally:
-        if deployment.get("runtimeStatus") != "Terminated":
+        if wspl_deferred_deny:
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    _apply_wspl_communication_policy_sync,
+                    config.get("fabric_workspace_name", ""),
+                    config.get("expected_subscription_id", ""),
+                    "Deny",
+                )
+                cs["wsplInboundPolicyApplied"] = "Deny"
+            except Exception as wspl_exc:
+                logger.error("Failed to apply WSPL communicationPolicy=Deny after add-ons: %s", wspl_exc)
+                cs["wsplInboundPolicyError"] = str(wspl_exc)
+                cs["status"] = "failed"
+                deployment["runtimeStatus"] = "Failed"
+                cs["detail"] = f"Failed to restore WSPL communicationPolicy=Deny: {wspl_exc}"
+        if deployment.get("runtimeStatus") not in {"Terminated", "Failed"}:
             deployment["runtimeStatus"] = "Completed"
             cs["status"] = "succeeded"
             cs["currentPhase"] = "Deployment Complete"
@@ -1409,8 +1557,14 @@ async def _run_later_addons(
                 logger.warning("Failed to auto-pause capacity '%s' after add-ons: %s", pause_capacity[2], exc)
                 cs["capacityPauseError"] = str(exc)
         deployment["lastUpdatedTime"] = now_iso()
-        _addon_tasks.pop(instance_id, None)
+        if _addon_tasks.get(instance_id) is asyncio.current_task():
+            _addon_tasks.pop(instance_id, None)
         save_state()
+        try:
+            from shared.hosted import touch_hosted_activity
+            touch_hosted_activity()
+        except Exception:
+            pass
 
 
 @app.post("/api/deploy/{instance_id}/addons")
@@ -1420,12 +1574,19 @@ async def start_addons(instance_id: str, body: dict):
     deployment = deployments.get(instance_id)
     if not deployment:
         raise HTTPException(404, "Deployment not found")
-    if deployment.get("runtimeStatus") != "Completed" or instance_id in _addon_tasks:
-        raise HTTPException(409, "Add-ons require a completed deployment with no active run")
     names = body.get("addons")
     if not isinstance(names, list) or not names or any(not isinstance(n, str) or n not in ADDON_FLAGS for n in names) or len(set(names)) != len(names):
         raise HTTPException(422, "addons must be a nonempty, unique list of databricks, rayfin or cardiology")
-    # Serialize add-ons to protect the shared CLI token caches, but never make cardiology wait on optional peers.
+    cs = deployment.get("customStatus") or {}
+    addons_map = cs.get("addons") or {}
+    dbx_paused_only = (
+        instance_id in _addon_tasks
+        and "databricks" not in names
+        and (addons_map.get("databricks") or {}).get("status") == "paused"
+        and all((addons_map.get(n) or {}).get("status") not in {"running", "pending"} for n in names)
+    )
+    if deployment.get("runtimeStatus") != "Completed" or (instance_id in _addon_tasks and not dbx_paused_only):
+        raise HTTPException(409, "Add-ons require a completed deployment with no active run")
     names = [name for name in ADDON_FLAGS if name in names]
     if set(body) - _ADDON_OPTIONS - {"addons"}:
         raise HTTPException(422, "Only add-on options can be changed by this endpoint")
@@ -1460,14 +1621,17 @@ async def start_addons(instance_id: str, body: dict):
         deployment["runtimeStatus"] = "Completed"
         save_state()
         raise
-    cs.setdefault("addons", {}).update({name: {"status": "pending"} for name in names})
+    cs.setdefault("addons", {}).update({name: {**({} if not isinstance(cs.get("addons", {}).get(name), dict) else {k: v for k, v in cs["addons"][name].items() if k == "resources" and v}), "status": "pending"} for name in names})
     cs["deployConfig"] = {**cs.get("deployConfig", {}), **{key: config[key] for key in _ADDON_OPTIONS}}
     cs["status"] = "running"
     cs["totalPhases"] = cs.get("totalPhases", 0) + len(names)
     deployment["runtimeStatus"] = "Running"
     deployment["lastUpdatedTime"] = now_iso()
     save_state()
-    _addon_tasks[instance_id] = asyncio.create_task(_run_later_addons(instance_id, config, names))
+    record_deployment_form_history(deployment)
+    task = asyncio.create_task(_run_later_addons(instance_id, config, names, fresh_export=("databricks" in names)))
+    if not dbx_paused_only:
+        _addon_tasks[instance_id] = task
     return {"instanceId": instance_id, "addons": names}
 
 
@@ -1660,42 +1824,59 @@ def _apply_success_skips_from_deployment(req: DeployRequest, prior_deploy: dict,
         )
         return False
 
-    output = prior_deploy.get("output") or {}
-    phases = output.get("phases") or []
-    if not phases:
+    chain: list[dict] = []
+    seen_ids: set[str] = set()
+    cursor: dict | None = prior_deploy
+    while cursor:
+        cid = str(cursor.get("instanceId") or "")
+        if cid and cid in seen_ids:
+            break
+        if cid:
+            seen_ids.add(cid)
+        chain.append(cursor)
+        parent_id = str(
+            ((cursor.get("customStatus") or {}).get("continuedFrom") or "")
+            or (((cursor.get("customStatus") or {}).get("deployConfig") or {}).get("continue_from_instance_id") or "")
+        ).strip()
+        cursor = deployments.get(parent_id) if parent_id else None
+
+    phase_entries: list[tuple[dict, dict]] = []
+    for dep_item in reversed(chain):
+        dep_phases = ((dep_item.get("output") or {}).get("phases") or [])
+        for ph in dep_phases:
+            phase_entries.append((dep_item, ph))
+
+    if not phase_entries:
         return False
-
-
     live_evidence = _live_resume_prerequisites(req, cloud_state)
 
-    def safely_succeeded(phase: dict) -> bool:
+    def safely_succeeded(dep_item: dict, phase: dict) -> bool:
         return (
             phase.get("status") == "succeeded"
             and not phase.get("warnings")
-            and not _phase_has_blocking_logs(prior_deploy, phase.get("phase", ""))
+            and not _phase_has_blocking_logs(dep_item, phase.get("phase", ""))
         )
 
     # -SkipOntology skips every Phase 4 ontology step and Phase 6's DevicePayerOntology, and makes
     # Deploy-All deploy the clinical agents without an ontology. A run that failed at "Ontology-Aware
     # Data Agents" still lists "Phase 4: Ontology" and "Phase 4: Ontology Deployment" as succeeded,
     # so the skip applies only when every one of those steps succeeded.
-    ontology_steps = [p for p in phases if "ONTOLOGY" in p.get("phase", "").upper()]
+    ontology_steps = [(d, p) for d, p in phase_entries if "ONTOLOGY" in p.get("phase", "").upper()]
     payer_ontology_done = req.skip_quality_measures or any(
-        "CMS QUALITY" in p.get("phase", "").upper() and safely_succeeded(p) for p in phases
+        "CMS QUALITY" in p.get("phase", "").upper() and safely_succeeded(d, p) for d, p in phase_entries
     )
-    ontology_complete = bool(ontology_steps) and payer_ontology_done and all(safely_succeeded(p) for p in ontology_steps)
+    ontology_complete = bool(ontology_steps) and payer_ontology_done and all(safely_succeeded(d, p) for d, p in ontology_steps)
 
     applied = False
     # Check each successful phase and enable corresponding skip flags.
     # A phase with error-level logs is not safe to skip: the PowerShell wrapper
     # can otherwise mark a step succeeded after a native sub-command failed.
-    for p in phases:
+    for dep_item, p in phase_entries:
         if p.get("status") != "succeeded":
             continue
-        if p.get("warnings") or _phase_has_blocking_logs(prior_deploy, p.get("phase", "")):
-            logger.info("%s not skipping phase '%s' from %s because it logged warnings/errors", mode, p.get("phase", ""), prior_deploy.get("instanceId"))
+        if p.get("warnings") or _phase_has_blocking_logs(dep_item, p.get("phase", "")):
+            logger.info("%s not skipping phase '%s' from %s because it logged warnings/errors", mode, p.get("phase", ""), dep_item.get("instanceId"))
             continue
-
         phase_name = p.get("phase", "").upper()
         prereq_ok, prereq_detail = _phase_live_prerequisites_ok(req, phase_name, live_evidence)
         if not prereq_ok:
@@ -1714,7 +1895,7 @@ def _apply_success_skips_from_deployment(req: DeployRequest, prior_deploy: dict,
                         "%s preserving existing FHIR data from phase '%s' in %s but rerunning the catch-up FHIR export: patients=%s, devices=%s, exportedFiles=%s",
                         mode,
                         p.get("phase", ""),
-                        prior_deploy.get("instanceId"),
+                        dep_item.get("instanceId"),
                         patients,
                         devices,
                         exported,
@@ -1724,7 +1905,7 @@ def _apply_success_skips_from_deployment(req: DeployRequest, prior_deploy: dict,
                 "%s not skipping phase '%s' from %s because live prerequisite validation failed: %s",
                 mode,
                 p.get("phase", ""),
-                prior_deploy.get("instanceId"),
+                dep_item.get("instanceId"),
                 prereq_detail,
             )
             continue
@@ -1732,7 +1913,7 @@ def _apply_success_skips_from_deployment(req: DeployRequest, prior_deploy: dict,
             "%s skipping phase '%s' from %s after live prerequisite validation: %s",
             mode,
             p.get("phase", ""),
-            prior_deploy.get("instanceId"),
+            dep_item.get("instanceId"),
             prereq_detail,
         )
 
@@ -1763,7 +1944,7 @@ def _apply_success_skips_from_deployment(req: DeployRequest, prior_deploy: dict,
             req.skip_imaging = True
         elif "ONTOLOGY" in phase_name:
             if not ontology_complete:
-                logger.info("%s not skipping phase '%s' from %s because not every ontology step succeeded", mode, p.get("phase", ""), prior_deploy.get("instanceId"))
+                logger.info("%s not skipping phase '%s' from %s because not every ontology step succeeded", mode, p.get("phase", ""), dep_item.get("instanceId"))
                 continue
             req.skip_ontology = True
         elif "DATA ACTIVATOR" in phase_name:
@@ -1824,15 +2005,14 @@ def _apply_live_continuation_skips(req: DeployRequest, prior_deploy: dict, mode:
         req.skip_synthea = True
         req.skip_device_assoc = True
         applied = True
-        if exported > 0:
+        if exported > 0 or req.skip_hds_pipelines:
             req.skip_fhir = True
             req.skip_fhir_export = True
-        else:
+        elif not req.skip_fhir_export:
             # Keep -SkipFhir false so Deploy-All runs its catch-up FHIR $export
             # without regenerating Synthea or reloading existing patients.
             req.skip_fhir = False
             req.skip_fhir_export = False
-
     if dicom_studies > 0:
         req.skip_dicom = True
         applied = True
@@ -1888,6 +2068,16 @@ async def start_deploy(req: DeployRequest):
                 raise HTTPException(404, "Continuation source deployment not found")
             if source_deploy.get("runtimeStatus") not in ["Failed", "Terminated"]:
                 raise HTTPException(409, "Continuation source deployment is not failed or terminated")
+            if req.enable_wspl and (req.wspl_inbound_policy or "Deny") == "Deny" and not req.wspl_apply_deny_immediately:
+                try:
+                    await asyncio.to_thread(
+                        _apply_wspl_communication_policy_sync,
+                        req.fabric_workspace_name,
+                        req.expected_subscription_id,
+                        "Allow",
+                    )
+                except Exception as wspl_start_exc:
+                    logger.warning("Could not relax WSPL communicationPolicy before resume discovery on '%s': %s", req.fabric_workspace_name, wspl_start_exc)
             _apply_success_skips_from_deployment(req, source_deploy, "Continue-from-failure")
             _apply_live_continuation_skips(req, source_deploy, "Continue-from-failure")
         else:
@@ -1909,6 +2099,16 @@ async def start_deploy(req: DeployRequest):
     # Hard gate on local auth/tooling readiness before launch.
     auth_context = await asyncio.get_event_loop().run_in_executor(None, _get_auth_context_sync)
     if not auth_context.get("ready", False):
+        if req.enable_wspl and (req.wspl_inbound_policy or "Deny") == "Deny" and not req.wspl_apply_deny_immediately:
+            try:
+                await asyncio.to_thread(
+                    _apply_wspl_communication_policy_sync,
+                    req.fabric_workspace_name,
+                    req.expected_subscription_id,
+                    "Deny",
+                )
+            except Exception as wspl_auth_restore_exc:
+                logger.warning("Could not restore WSPL communicationPolicy=Deny after auth gate rejection on '%s': %s", req.fabric_workspace_name, wspl_auth_restore_exc)
         issues = auth_context.get("issues", [])
         return func_response(
             {
@@ -1983,7 +2183,7 @@ async def start_deploy(req: DeployRequest):
     }
     deployments[instance_id] = deployment
     save_state()
-
+    record_deployment_form_history(deployment)
     # Run deployment in background
     _create_logged_task(_run_deploy(instance_id, req), name=f"deploy:{instance_id}")
 
@@ -2326,13 +2526,29 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
 
         config = req.model_dump()
         config["instance_id"] = instance_id
+        wspl_deferred_deny = bool(
+            req.enable_wspl
+            and (req.wspl_inbound_policy or "Deny") == "Deny"
+            and not req.wspl_apply_deny_immediately
+        )
+        if wspl_deferred_deny:
+            config["defer_wspl_policy"] = True
+            try:
+                await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    _apply_wspl_communication_policy_sync,
+                    req.fabric_workspace_name,
+                    req.expected_subscription_id,
+                    "Allow",
+                )
+            except Exception as wspl_pre_exc:
+                logger.warning("Could not relax WSPL communicationPolicy before Deploy-All on '%s': %s", req.fabric_workspace_name, wspl_pre_exc)
         deploy_start = datetime.now(timezone.utc)
         deployment["customStatus"]["currentPhase"] = "Starting Deploy-All.ps1"
         deployment["customStatus"]["status"] = "running"
         save_state()
         logger.info("Starting Deploy-All.ps1 for workspace='%s', rg='%s'",
-                     req.fabric_workspace_name, req.resource_group_name)
-
+                    req.fabric_workspace_name, req.resource_group_name)
         def pid_callback(pid: int):
             active_processes[instance_id] = pid
             logger.info("Deploy subprocess PID: %d", pid)
@@ -2439,26 +2655,50 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
         logger.info("Deployment %s completed (%.1fs)", instance_id, duration)
 
         if requested_addons:
-            # Add-ons start after the base is Completed; they pause the capacity when they finish.
+            # Add-ons start after the base is Completed; they apply WSPL Deny and pause the capacity when they finish.
             _addon_tasks[instance_id] = asyncio.create_task(_run_later_addons(
                 instance_id, config, requested_addons, fresh_export=False,
                 pause_capacity=(req.capacity_subscription_id, req.capacity_resource_group, req.capacity_name)
                 if req.pause_capacity_after_deploy and req.capacity_name else None))
-        elif req.pause_capacity_after_deploy and req.capacity_name:
-            try:
-                _pause_capacity_sync(
-                    req.capacity_subscription_id,
-                    req.capacity_resource_group,
-                    req.capacity_name,
+        else:
+            if wspl_deferred_deny:
+                await loop.run_in_executor(
+                    None,
+                    _apply_wspl_communication_policy_sync,
+                    req.fabric_workspace_name,
+                    req.expected_subscription_id,
+                    "Deny",
                 )
-                deployment["customStatus"]["capacityPaused"] = True
-                logger.info("Auto-paused capacity '%s' after deployment", req.capacity_name)
-            except Exception as e:
-                logger.warning("Failed to auto-pause capacity '%s': %s", req.capacity_name, e)
-                deployment["customStatus"]["capacityPauseError"] = str(e)
+                deployment["customStatus"]["wsplInboundPolicyApplied"] = "Deny"
+            if req.pause_capacity_after_deploy and req.capacity_name:
+                try:
+                    _pause_capacity_sync(
+                        req.capacity_subscription_id,
+                        req.capacity_resource_group,
+                        req.capacity_name,
+                    )
+                    deployment["customStatus"]["capacityPaused"] = True
+                    logger.info("Auto-paused capacity '%s' after deployment", req.capacity_name)
+                except Exception as e:
+                    logger.warning("Failed to auto-pause capacity '%s': %s", req.capacity_name, e)
+                    deployment["customStatus"]["capacityPauseError"] = str(e)
 
     except Exception as e:
         logger.error("Deployment %s failed: %s", instance_id, e)
+        if wspl_deferred_deny:
+            try:
+                restored = await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    _apply_wspl_communication_policy_sync,
+                    req.fabric_workspace_name,
+                    req.expected_subscription_id,
+                    "Deny",
+                )
+                if restored:
+                    deployment["customStatus"]["wsplInboundPolicyApplied"] = "Deny"
+            except Exception as wspl_restore_exc:
+                logger.error("Failed to restore WSPL communicationPolicy=Deny after deployment failure on '%s': %s", req.fabric_workspace_name, wspl_restore_exc)
+                deployment["customStatus"]["wsplInboundPolicyError"] = str(wspl_restore_exc)
         duration = (datetime.now(timezone.utc) - deploy_start).total_seconds()
         deployment["runtimeStatus"] = "Failed"
         deployment["customStatus"]["status"] = "failed"
@@ -2471,6 +2711,7 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
         }
 
     finally:
+        touch_hosted_activity()
         _logging.getLogger("activities.invoke_powershell").removeHandler(handler)
         deployment["lastUpdatedTime"] = now_iso()
         save_state()
@@ -2572,15 +2813,48 @@ async def validate_deployment(instance_id: str):
     if instance_id not in deployments:
         raise HTTPException(404, "Instance not found")
     cs = deployments[instance_id].get("customStatus", {})
-    deploy_config = effective_validation_config(cs.get("deployConfig") or {})
+    raw_cfg = cs.get("deployConfig") or {}
+    deploy_config = effective_validation_config(raw_cfg)
     loop = asyncio.get_event_loop()
-    resources = await loop.run_in_executor(None, _get_deployed_resources_sync, cs.get("workspaceName", ""), cs.get("resourceGroupName", ""))
+    wspl_relax = bool(
+        raw_cfg.get("enable_wspl")
+        and (raw_cfg.get("wspl_inbound_policy") or "Deny") == "Deny"
+        and not raw_cfg.get("wspl_apply_deny_immediately")
+    )
+    try:
+        if wspl_relax:
+            try:
+                await loop.run_in_executor(
+                    None,
+                    _apply_wspl_communication_policy_sync,
+                    cs.get("workspaceName", ""),
+                    raw_cfg.get("expected_subscription_id", ""),
+                    "Allow",
+                )
+            except Exception as wspl_val_exc:
+                logger.warning("Could not relax WSPL communicationPolicy before validate_deployment on '%s': %s", cs.get("workspaceName", ""), wspl_val_exc)
+        resources = await loop.run_in_executor(None, _get_deployed_resources_sync, cs.get("workspaceName", ""), cs.get("resourceGroupName", ""))
 
-    def collect_runtime_checks() -> list[dict]:
-        from shared.fabric_client import FabricClient
-        return runtime_feature_checks(resources, deploy_config, _az_run, FabricClient)
+        def collect_runtime_checks() -> list[dict]:
+            from shared.fabric_client import FabricClient
+            return runtime_feature_checks(resources, deploy_config, _az_run, FabricClient)
 
-    runtime_checks = await loop.run_in_executor(None, collect_runtime_checks)
+        runtime_checks = await loop.run_in_executor(None, collect_runtime_checks)
+    finally:
+        if wspl_relax:
+            try:
+                await loop.run_in_executor(
+                    None,
+                    _apply_wspl_communication_policy_sync,
+                    cs.get("workspaceName", ""),
+                    raw_cfg.get("expected_subscription_id", ""),
+                    "Deny",
+                )
+                cs["wsplInboundPolicyApplied"] = "Deny"
+            except Exception as wspl_val_restore_exc:
+                logger.error("Failed to restore WSPL communicationPolicy=Deny after validate_deployment on '%s': %s", cs.get("workspaceName", ""), wspl_val_restore_exc)
+                cs["wsplInboundPolicyError"] = str(wspl_val_restore_exc)
+                raise HTTPException(502, f"Validation completed, but restoring WSPL communicationPolicy=Deny failed: {wspl_val_restore_exc}") from wspl_val_restore_exc
     validation = _validation_from_resources(resources, is_teardown=False, deploy_config=deploy_config, runtime_checks=runtime_checks)
     if _reconcile_deployment_completion_from_validation(instance_id, deployments[instance_id], validation):
         save_state()
@@ -4067,6 +4341,14 @@ def _active_hosted_runs() -> int:
                if (dep.get("customStatus") or {}).get("runType") != "teardownBatch") + sum(
         not task.done() for task in _addon_tasks.values())
 
+def _sync_authenticated_target_history(tenant_id: str, subscription_id: str) -> dict[str, int]:
+    """Import prior runs, ledgers, and form_history for a verified authenticated target."""
+    outcome = import_target_history_from_shared_storage(tenant_id, subscription_id)
+    if outcome.get("importedDeployments") or outcome.get("reconstructedLedgers"):
+        for dep in db_list_deployments():
+            deployments[dep["instanceId"]] = dep
+    return outcome
+
 
 def _invalidate_auth_caches() -> None:
     with _CACHE_LOCK:
@@ -4075,8 +4357,7 @@ def _invalidate_auth_caches() -> None:
         _save_persistent_cache()
 
 
-install_hosted_routes(app, _active_hosted_runs, _invalidate_auth_caches)
-
+install_hosted_routes(app, _active_hosted_runs, _invalidate_auth_caches, _sync_authenticated_target_history)
 # Register last so every API route has precedence over the SPA fallback.
 _UI_DIST = Path(__file__).resolve().parent.parent / "orchestrator-ui" / "dist"
 if _UI_DIST.is_dir():
