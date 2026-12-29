@@ -77,6 +77,11 @@ ensure_external_location "hls_${NAMESPACE}_dicom_output" "${DICOM_OUTPUT_URL}/" 
 ensure_external_location "hls_${NAMESPACE}_managed" "${MANAGED_LOCATION_URL}/${NAMESPACE}/" \
   "Managed Delta storage for HLS ${NAMESPACE}" writable
 
+ONELAKE_EXTERNAL_LOCATION_URL="${ONELAKE_EXTERNAL_LOCATION_URL:-}"
+if [[ -n "$ONELAKE_EXTERNAL_LOCATION_URL" ]]; then
+  ensure_external_location "hls_${NAMESPACE}_onelake" "${ONELAKE_EXTERNAL_LOCATION_URL%/}/" \
+    "Fabric OneLake external location (AzureDatabricksStorage) for HLS ${NAMESPACE}" writable
+fi
 for source_location in "hls_${NAMESPACE}_fhir_export" "hls_${NAMESPACE}_dicom_output"; do
   databricks external-locations get "$source_location" -o json | jq -e '.read_only == true' >/dev/null \
     || { echo "FAIL: $source_location is not read-only" >&2; exit 1; }
@@ -135,4 +140,25 @@ verify "DICOM source readable" "LIST '${DICOM_OUTPUT_URL}/'"
 verify "managed write works" "CREATE TABLE IF NOT EXISTS ${CATALOG}.meta._bootstrap_probe (checked_at TIMESTAMP)"
 verify "managed cleanup works" "DROP TABLE IF EXISTS ${CATALOG}.meta._bootstrap_probe"
 
+if [[ -n "$ONELAKE_EXTERNAL_LOCATION_URL" ]]; then
+  echo "Provisioning Unity Catalog external volume and table on Fabric OneLake external location..."
+  for onelake_sql in \
+    "GRANT CREATE EXTERNAL TABLE, CREATE EXTERNAL VOLUME, READ FILES, WRITE FILES ON EXTERNAL LOCATION \`hls_${NAMESPACE}_onelake\` TO \`${WORKLOAD_PRINCIPAL}\`" \
+    "CREATE EXTERNAL VOLUME IF NOT EXISTS ${CATALOG}.gold.onelake_files LOCATION '${ONELAKE_EXTERNAL_LOCATION_URL%/}/volume' COMMENT 'Governed Unity Catalog external volume backed by Fabric OneLake AzureDatabricksStorage'" \
+    "CREATE TABLE IF NOT EXISTS ${CATALOG}.gold.onelake_cohort_sync USING DELTA LOCATION '${ONELAKE_EXTERNAL_LOCATION_URL%/}/tables/onelake_cohort_sync' AS SELECT '${NAMESPACE}' AS namespace, current_timestamp() AS synced_at" \
+    "ALTER TABLE ${CATALOG}.gold.onelake_cohort_sync DROP FEATURE 'catalogManaged' TRUNCATE HISTORY"; do
+    stmt_resp="$(databricks api post /api/2.0/sql/statements --json "$(jq -n \
+      --arg s "$onelake_sql" --arg w "$WAREHOUSE_ID" \
+      '{statement: $s, warehouse_id: $w, wait_timeout: "50s", on_wait_timeout: "CONTINUE"}')")" || true
+    stmt_id="$(jq -r '.statement_id // empty' <<<"$stmt_resp")"
+    stmt_state="$(jq -r '.status.state // empty' <<<"$stmt_resp")"
+    for ((poll = 0; poll < 30; poll++)); do
+      [[ "$stmt_state" != "PENDING" && "$stmt_state" != "RUNNING" ]] && break
+      sleep 3
+      stmt_resp="$(databricks api get "/api/2.0/sql/statements/$stmt_id")"
+      stmt_state="$(jq -r '.status.state // empty' <<<"$stmt_resp")"
+    done
+  done
+  verify "OneLake external location readable" "SELECT count(*) FROM ${CATALOG}.gold.onelake_cohort_sync"
+fi
 echo "Unity Catalog bootstrap complete for ${CATALOG}."
