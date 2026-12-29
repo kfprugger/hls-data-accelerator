@@ -3,7 +3,7 @@
 # WardFlow cardiology source comes from the pinned bundle image published by
 # Deploy-HostedOrchestrator.ps1 -PublishWardflowBundle (hosted/sandbox/wardflow-bundle.Dockerfile).
 # Example: docker build --platform linux/amd64 --build-arg WARDFLOW_BUNDLE_IMAGE=<acr>/hls-wardflow-bundle:<commit> -f hosted/sandbox/Dockerfile .
-ARG WARDFLOW_BUNDLE_IMAGE
+ARG WARDFLOW_BUNDLE_IMAGE=scratch
 FROM ${WARDFLOW_BUNDLE_IMAGE} AS wardflow
 FROM node:20-bookworm-slim AS node
 FROM node AS ui
@@ -13,7 +13,7 @@ RUN npm ci
 COPY orchestrator-ui/ ./
 RUN npm run build
 
-FROM python:3.13-slim-bookworm
+FROM python:3.13-slim-bookworm AS runtime
 ARG TARGETARCH=amd64
 ARG DATABRICKS_CLI_VERSION=1.17.0
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -64,16 +64,18 @@ RUN python -m venv orchestrator/.venv \
  && rm -rf /tmp/requirements
 # Copy only allowlisted runtime inputs.
 COPY --chown=hls:hls . /app/hls-data-accelerator/
-COPY --from=wardflow --chown=hls:hls /wardflow/ /app/wardflow/
-RUN test -s /app/wardflow/.pinned-commit \
- && chmod +x hosted/sandbox/entrypoint.sh \
- && chown -R hls:hls orchestrator/.venv \
+RUN chown -R hls:hls orchestrator/.venv \
  && chown hls:hls /app/hls-data-accelerator/orchestrator
-COPY --from=ui --chown=hls:hls /ui/dist /app/hls-data-accelerator/orchestrator-ui/dist
 ENV HOME=/home/hls AZURE_CONFIG_DIR=/home/hls/.azure HLS_DATA_DIR=/data \
     PATH=/app/hls-data-accelerator/orchestrator/.venv/bin:$PATH
 USER hls
 WORKDIR /app/hls-data-accelerator/orchestrator
+
+# The separately staged batch image stops at runtime. Never transfer WardFlow to a target tenant.
+FROM runtime AS sandbox
+COPY --from=wardflow --chown=hls:hls /wardflow/ /app/wardflow/
+RUN test -s /app/wardflow/.pinned-commit && chmod +x ../hosted/sandbox/entrypoint.sh
+COPY --from=ui --chown=hls:hls /ui/dist /app/hls-data-accelerator/orchestrator-ui/dist
 EXPOSE 7071
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/app/hls-data-accelerator/hosted/sandbox/entrypoint.sh"]

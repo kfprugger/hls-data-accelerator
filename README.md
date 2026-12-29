@@ -100,11 +100,78 @@ Then verify the toolchain and account alignment:
 ```powershell
 ./Preflight-Check.ps1 `
   -FabricWorkspaceName "<fabric-workspace>" `
+  -ResourceGroupName "<deployment-resource-group>" `
+  -NetworkMode public `
   -Location "eastus" `
   -AdminSecurityGroup "<entra-security-group>"
 ```
 
 Preflight checks host architecture, PowerShell, Azure CLI, Bicep, both Azure login contexts, resource providers, the Entra group, Fabric API access, paid capacity readiness, and the companion imaging toolkit.
+
+Use the same resource group and **Network mode** for preflight and deployment.
+`Preflight-Check.ps1`, `Deploy-All.ps1` and `phase-1/deploy-fhir.ps1` take `-NetworkMode`;
+the API accepts `network_mode`. Omitted values default to **`public`**, including old deployment requests.
+
+| Choice | Behavior |
+|---|---|
+| `public` (default) | Run the existing deployment if Azure Policy permits it. Do not provision the private network, runner or jump box. |
+| `auto` | Check inherited policies and initiatives. Run Public if permitted. Otherwise stop. Never opt in to Private automatically. |
+| `private` | Use the orchestrator for a new clinical and imaging batch deployment. Direct PowerShell outside the isolated runner stops before provisioning. |
+
+A private result never switches to public. Only approved public deployments add the
+legacy `SecurityControl=Ignore` tag and allow the FHIR storage public-access update.
+The resolver checks Deny and Modify rules for `publicNetworkAccess` and firewall
+defaults (`networkAcls.defaultAction` and `networkRuleSet.defaultAction`). When you
+select cardiology, it checks both resource groups. For Storage and Key Vault, it
+evaluates exclusions that match the `SecurityControl=Ignore` resource tag sent
+by the Public deployment. It does not assume that a resource group has this tag.
+Unknown tag expressions, locations and other uncertain conditions still block
+a potentially restricted deployment. It is not a full Azure Policy
+simulator. If inventory fails, check the selected subscription and permissions to read
+assignments, policy sets and definitions. Start and add-on retries check policy again.
+
+#### Optional Private batch
+
+Private restricts **inbound** access. It is not a zero-public-IP or disconnected deployment.
+The dedicated VNet uses one public IPv4 for outbound NAT. Only the Ubuntu jump VM has a separate static public IPv4.
+The runner, loaders and internal viewer have no public IP.
+FHIR, storage, the workload registry, Key Vault and the Fabric data workspace use private endpoints.
+Storage keeps default-deny firewall rules with exceptions for trusted services and the data workspace identity.
+The data workspace denies public access. The separate `<name>-reporting` workspace uses Entra access without inbound Deny.
+Its DirectQuery models use a VNet data gateway. [Fabric workspace Private Link restrictions](https://learn.microsoft.com/fabric/security/security-workspace-level-private-links-support)
+exclude the existing streaming path. Use Public for telemetry, payer streaming, alerts, agents, ontology and add-ons.
+
+1. Choose new resource group and workspace names, an active F capacity and a region with [ACR agent pool support](https://learn.microsoft.com/azure/container-registry/tasks-agent-pools).
+   Reserve a dedicated RFC 1918 `/16`. Use the same internet connection for deployment and SSH.
+2. Stage an approved Linux x64 runner in a target-tenant registry reachable from the new subnet. Use clean, reviewed checkouts of this repo and its matching `FabricDicomCohortingToolkit` sibling. Use a dedicated pull-only managed identity in the deployment subscription.
+   Build locally with Docker BuildKit. The `runtime` stage excludes the hosted UI and WardFlow bundle.
+
+   ```bash
+   # Set REGISTRY to the target ACR login server and TAG to a unique release tag.
+   docker build --platform linux/amd64 --target runtime -f hosted/sandbox/Dockerfile -t hls-runner-runtime:local .
+   docker build --platform linux/amd64 -f hosted/sandbox/private-runner.Dockerfile \
+     -t "$REGISTRY/hls-private:$TAG" ../FabricDicomCohortingToolkit
+   docker push "$REGISTRY/hls-private:$TAG"
+   # Use the pushed digest, not a mutable tag. Set these on the orchestrator process before starting it.
+   export HLS_PRIVATE_RUNNER_IMAGE="$REGISTRY/hls-private@sha256:${DIGEST}"
+   export HLS_PRIVATE_PULL_IDENTITY="/subscriptions/$SUB/resourceGroups/$IDENTITY_RG/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$IDENTITY_NAME"
+   ```
+
+3. For hosted use, configure the two variables on the intended operator's idle sandbox, not the gateway. Reapply them if that sandbox is recreated.
+   Choose **Private (batch only)** in the wizard. Enter the VNet prefix and an OpenSSH public key.
+   Preflight detects the operator's public IPv4 from Azure Container Apps ingress (hosted) or `https://api.ipify.org` (local loopback).
+   Review the single `/32` before deploying. The API requires `expected_ssh_source_ip` on Private start to match the preflight `network_mode.ssh_source_ip`.
+   Detection failure or a changed address blocks deployment. You cannot specify an alternate address or range.
+4. Follow the monitor's `az container logs` command in a trusted terminal. Only trusted operators should have log access.
+   Sign in as the same deployment user. Allow 30 minutes for workspace Deny propagation.
+   For each gateway prompt, create the encrypted OAuth2 SQL connection with the exact server and database shown within 45 minutes.
+5. Start `vm-hls-jump` and use the monitor's `ssh hlsadmin@…` command. The VM uses `Standard_B2s` or `Standard_B2ls_v2` (2 vCPUs, 4 GiB), never a B1.
+   Only TCP 22 from the reviewed IPv4 is allowed. SSH requires the matching key. Machines behind the same NAT share that IPv4.
+   The rule stays fixed if your IP changes. The orchestrator deallocates the VM after provisioning. Daily shutdown is set for 23:00 UTC.
+   The static jump IP and disk remain billable while the VM is deallocated.
+
+The temporary runner has an eight-hour limit. Check for failed cleanup of the runner, build pool or jump VM if interrupted.
+NAT, private endpoints, the registry, gateway, disks and storage can still cost money. A failed attempt can leave both workspaces, gateway connections and Azure resources. Review them before retrying with new names. Do not assume public teardown removes the separate reporting workspace or gateway.
 
 ### 5. Start the deployment UI
 
@@ -158,6 +225,10 @@ the monitor's **Add-ons** panel can add or retry them without rerunning Deploy-A
   Catalog. Metastore assignment is attempted automatically. If account-admin
   action is needed, the panel explains the account-console assignment and offers
   **Continue**, which rechecks assignment; the pause expires after 24 hours.
+  Deployment runs the batch and stream gates on demand and leaves the five-minute
+  `hls-stream-to-gold` schedule paused. Use **Run now** for a one-time refresh.
+  Resume the schedule only for live demos and pause it again afterward. This does
+  not stop the emulators or change existing workspaces until you redeploy.
 - **Rayfin:** each app gets its own deployment working copy and rewritten Fabric
   item IDs. Node/npm install, build and `rayfin up` run without login prompts.
   Management commands receive a Fabric-audience token; semantic-model/DB probes

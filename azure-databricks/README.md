@@ -70,6 +70,7 @@ Account-level Unity Catalog metastore creation/assignment and the initial manage
 
 - Auto Loader incrementally ingests FHIR NDJSON and a DICOM file inventory from Unity Catalog external locations.
 - The Structured Streaming Kafka connector reads the existing Event Hubs through dedicated Databricks consumer groups.
+- Deployment runs `hls-stream-to-gold` on demand for acceptance. Its five-minute schedule stays **paused**. [Refresh for a demo or revalidation](implementation/README.md#refresh-for-a-demo-or-revalidation) before presenting time-sensitive data.
 - Bronze preserves source payloads, Event Hubs offsets, ingestion timestamps, paths, and provenance.
 - Silver normalizes FHIR resources, indexes DICOM metadata, enforces references, and deduplicates streaming events.
 - Gold materializes OMOP, quality, risk, utilization, cohort, clinical-alert, and payer-worklist products.

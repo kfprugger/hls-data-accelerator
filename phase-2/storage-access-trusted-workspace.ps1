@@ -73,8 +73,33 @@ $InformationPreference = 'Continue'
 $hlsRepoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $hlsRepoRoot 'utilities/python-runtime.ps1')
 
-$FabricManagementEndpoint = 'https://api.fabric.microsoft.com'
+function Assert-PrivateFabricDns {
+    param([Parameter(Mandatory)][string]$Server)
+    $addresses = [Net.Dns]::GetHostAddresses($Server)
+    $expected = $env:HLS_PRIVATE_FABRIC_PE_IPS -split ','
+    if (-not $addresses -or ($addresses | Where-Object { $_.ToString() -notin $expected })) {
+        throw "$Server does not resolve exclusively to the verified Fabric private endpoint."
+    }
+}
+
+$FabricResource = 'https://api.fabric.microsoft.com'
+$FabricManagementEndpoint = $FabricResource
 $OneLakeEndpoint = 'https://onelake.dfs.fabric.microsoft.com'
+$privateDeployment = $env:HLS_PRIVATE_DEPLOYMENT -eq '1'
+$redirectOptions = if ($privateDeployment) { @{ MaximumRedirection = 0 } } else { @{} }
+if ($env:HLS_PRIVATE_DEPLOYMENT -and $env:HLS_PRIVATE_DEPLOYMENT -notin @('0', '1')) {
+    throw 'Invalid HLS_PRIVATE_DEPLOYMENT flag.'
+}
+if ($privateDeployment) {
+    $privateWorkspaceId = [guid]::ParseExact($env:HLS_PRIVATE_WORKSPACE_ID, 'D')
+    if ($privateWorkspaceId -eq [guid]::Empty) { throw 'Private data workspace ID is required.' }
+    $workspaceHex = $privateWorkspaceId.ToString('N')
+    $workspaceZone = 'z' + $workspaceHex.Substring(0, 2)
+    $FabricManagementEndpoint = "https://$workspaceHex.$workspaceZone.w.api.fabric.microsoft.com"
+    $OneLakeEndpoint = "https://$workspaceHex.$workspaceZone.dfs.fabric.microsoft.com"
+    Assert-PrivateFabricDns ([uri]$FabricManagementEndpoint).Host
+    Assert-PrivateFabricDns ([uri]$OneLakeEndpoint).Host
+}
 
 # ═══════════════════════════════════════════════════════════════════════
 # LOGGING
@@ -179,14 +204,14 @@ function Get-OneLakeAccessToken {
 
 function Get-FabricApiAccessToken {
     Write-Log 'Acquiring Fabric API access token...' 'INFO'
-    $token = Get-CachedTokenValue -Key 'fabric' -ResourceUrl $FabricManagementEndpoint
+    $token = Get-CachedTokenValue -Key 'fabric' -ResourceUrl $FabricResource
     Write-Log 'Fabric API access token acquired.' 'INFO'
     return $token
 }
 
 function Get-FabricApiHeaders {
     param([Parameter(Mandatory)][string]$AccessToken)
-    return @{ Authorization = "Bearer $AccessToken"; 'Content-Type' = 'application/json' }
+    return @{ Authorization = "Bearer $AccessToken"; 'Content-Type' = 'application/json'; 'x-ms-fabric-skill' = 'e2e-medallion-architecture' }
 }
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -201,11 +226,30 @@ function Invoke-FabricApiRequest {
         [object]$Body,
         [string]$Description = ''
     )
+    if ($privateDeployment) {
+        # Never send a private job poll to the regional or global host in Location.
+        if ($Uri -match '^https://[a-z0-9.-]+\.analysis\.windows\.net(/v1/(?:operations|workspaces)/.*)$') {
+            $Uri = $FabricManagementEndpoint + $Matches[1]
+        }
+        if ($Uri.StartsWith('/v1/')) { $Uri = "$FabricResource$Uri" }
+        if ($Uri.StartsWith("$FabricResource/v1/") -and -not $Uri.StartsWith("$FabricResource/v1/connections")) {
+            $Uri = $FabricManagementEndpoint + $Uri.Substring($FabricResource.Length)
+        }
+        $requestPath = ([uri]$Uri).GetLeftPart([System.UriPartial]::Path)
+        if ($requestPath -ne "$FabricResource/v1/connections" -and
+            -not $requestPath.StartsWith("$FabricResource/v1/connections/") -and
+            $requestPath -ne "$FabricManagementEndpoint/v1/workspaces/$privateWorkspaceId" -and
+            -not $requestPath.StartsWith("$FabricManagementEndpoint/v1/workspaces/$privateWorkspaceId/") -and
+            -not $requestPath.StartsWith("$FabricManagementEndpoint/v1/operations/")) {
+            throw 'Unexpected endpoint in private Fabric operation URL.'
+        }
+    }
     Write-Log "FABRIC API: $Method $Uri ($Description)" 'INFO'
 
     $attempts = 8
     for ($attempt = 1; $attempt -le $attempts; $attempt++) {
         $invokeParams = @{ Method = $Method; Uri = $Uri; Headers = $Headers; ErrorAction = 'Stop' }
+        if ($privateDeployment) { $invokeParams.MaximumRedirection = 0 }
         if ($null -ne $Body) {
             $json = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 10 }
             $invokeParams['Body'] = $json
@@ -545,6 +589,14 @@ function Invoke-CmaSemanticModelFinalization {
         [Parameter(Mandatory)][hashtable]$FabricHeaders
     )
 
+    if ($privateDeployment) {
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
+        & $demoPython (Join-Path $hlsRepoRoot 'orchestrator/activities/private_reporting.py') cma
+        if ($LASTEXITCODE -ne 0) { throw 'Private CMA model publication or gateway binding failed.' }
+        Record-Step -Name 'CMA Semantic Model' -Status 'OVERWRITTEN/BOUND' -Seconds $timer.Elapsed.TotalSeconds
+        return
+    }
+
     $semanticModelName = 'healthcare1_msft_cma_semantic_model'
     $reportName = 'healthcare1_msft_cma_report'
     $artifactRoot = Join-Path $PSScriptRoot 'cma-report'
@@ -660,6 +712,13 @@ function Invoke-LakehouseScalarQuery {
         [Parameter(Mandatory)][string]$Query
     )
 
+    if ($privateDeployment) {
+        if ($Server -notmatch "^([a-z0-9-]+)(?:\.$workspaceZone)?\.datawarehouse\.fabric\.microsoft\.com$") {
+            throw 'Unexpected SQL endpoint for the private workspace.'
+        }
+        $Server = "$($Matches[1]).$workspaceZone.datawarehouse.fabric.microsoft.com"
+        Assert-PrivateFabricDns $Server
+    }
     $env:_HDS_SQL_SERVER = $Server
     $env:_HDS_SQL_DATABASE = $Database
     $env:_HDS_SQL_TOKEN = $Token
@@ -951,7 +1010,7 @@ function Test-OneLakeDirectoryExists {
     $uri = "$OneLakeEndpoint/$WorkspaceId/$LakehouseId/Files/$rel"
     $headers = @{ Authorization = "Bearer $AccessToken"; 'x-ms-version' = '2021-06-08'; 'x-ms-date' = (Get-Date -Format 'R') }
     try {
-        Invoke-RestMethod -Method Head -Uri $uri -Headers $headers -TimeoutSec 30 -ErrorAction Stop | Out-Null
+        Invoke-RestMethod -Method Head -Uri $uri -Headers $headers -TimeoutSec 30 -ErrorAction Stop @redirectOptions | Out-Null
         Write-Log "  Directory exists: /$rel" 'DEBUG'
         return $true
     } catch {
@@ -980,7 +1039,7 @@ function New-OneLakeDirectory {
     }
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
-            Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -TimeoutSec 60 -ErrorAction Stop
+            Invoke-RestMethod -Method Put -Uri $uri -Headers $headers -TimeoutSec 60 -ErrorAction Stop @redirectOptions
             Write-Log "  Created directory: /$rel" 'INFO'
             return
         } catch {
@@ -1084,16 +1143,21 @@ function Get-FabricConnectionByDisplayName {
         [Parameter(Mandatory)][string]$DisplayName
     )
     $headers = Get-FabricApiHeaders -AccessToken $AccessToken
-    $uri = "$FabricManagementEndpoint/v1/connections"
+    $uri = "$FabricResource/v1/connections"
     try {
-        $result = Invoke-FabricApiRequest -Method Get -Uri $uri -Headers $headers -Description 'List connections'
+        do {
+            $result = Invoke-FabricApiRequest -Method Get -Uri $uri -Headers $headers -Description 'List connections'
+            $match = $result.Response.value | Where-Object { $_.displayName -eq $DisplayName } | Select-Object -First 1
+            if ($match) { return $match }
+            $continuation = $result.Response.PSObject.Properties['continuationToken']
+            if (-not $continuation -or -not $continuation.Value) { break }
+            $uri = "$FabricResource/v1/connections?continuationToken=$([uri]::EscapeDataString([uri]::UnescapeDataString($continuation.Value)))"
+        } while ($true)
     } catch {
+        if ($privateDeployment) { throw }
         Write-Log "  Could not list connections: $($_.Exception.Message)" 'WARN'
-        return $null
     }
-    $items = @()
-    if ($result.Response.PSObject.Properties['value']) { $items = @($result.Response.value) }
-    return $items | Where-Object { $_.displayName -eq $DisplayName } | Select-Object -First 1
+    return $null
 }
 
 function Test-FabricAdlsConnectionMatch {
@@ -1142,13 +1206,14 @@ function New-FabricAdlsConnection {
         [string]$AccountKey
     )
 
+    if ($privateDeployment -and $AccountKey) { throw 'Private ADLS connections require WorkspaceIdentity.' }
     $dfsHost = "$StorageAccountName.dfs.core.windows.net"
     $dfsUrl  = "https://$dfsHost"
     $credentialType = if ($AccountKey) { 'Key' } else { 'WorkspaceIdentity' }
     $credentials = if ($AccountKey) { @{ credentialType = 'Key'; key = $AccountKey } } else { @{ credentialType = 'WorkspaceIdentity' } }
     # A Key connection from an earlier run without an identity still works once the workspace has one,
     # so reuse it. Without an identity, only a Key connection can authenticate.
-    $allowedCredentialTypes = if ($AccountKey) { @('Key') } else { @('WorkspaceIdentity', 'Key') }
+    $allowedCredentialTypes = if ($privateDeployment) { @('WorkspaceIdentity') } elseif ($AccountKey) { @('Key') } else { @('WorkspaceIdentity', 'Key') }
     $allowedLabel = $allowedCredentialTypes -join ' or '
 
     # Reuse only an exact account/container connection with an allowed credential type.
@@ -1164,7 +1229,7 @@ function New-FabricAdlsConnection {
 
     # Discover supported ADLS connection type
     $headers = Get-FabricApiHeaders -AccessToken $AccessToken
-    $typesResult = Invoke-FabricApiRequest -Method Get -Uri "$FabricManagementEndpoint/v1/connections/supportedConnectionTypes" -Headers $headers -Description 'List supported connection types'
+    $typesResult = Invoke-FabricApiRequest -Method Get -Uri "$FabricResource/v1/connections/supportedConnectionTypes" -Headers $headers -Description 'List supported connection types'
     $entries = @()
     if ($typesResult.Response.PSObject.Properties['value']) { $entries = @($typesResult.Response.value) }
 
@@ -1236,7 +1301,7 @@ function New-FabricAdlsConnection {
 
     Write-Log "  Creating ADLS connection '$DisplayName' (type=$connType, method=$methodName, credential=$credentialType)..." 'INFO'
 
-    $uri = "$FabricManagementEndpoint/v1/connections"
+    $uri = "$FabricResource/v1/connections"
     try {
         $result = Invoke-FabricApiRequest -Method Post -Uri $uri -Headers $headers -Body $body -Description "Create ADLS connection '$DisplayName'"
     } catch {
@@ -1278,6 +1343,7 @@ function Get-FabricShortcutByName {
     try {
         $result = Invoke-FabricApiRequest -Method Get -Uri $uri -Headers $headers -Description "List shortcuts"
     } catch {
+        if ($privateDeployment) { throw }
         Write-Log "  Could not list shortcuts: $($_.Exception.Message)" 'WARN'
         return $null
     }
@@ -1338,6 +1404,40 @@ function Ensure-FabricAdlsShortcut {
         throw "Shortcut '$ShortcutName' was not found with the expected ADLS target after creation or conflict recovery."
     }
     return $shortcut
+}
+
+function Grant-PrivateWorkspaceIdentityAccess {
+    param([guid]$PrincipalId, [hashtable]$FabricHeaders)
+
+    $uri = "$FabricManagementEndpoint/v1/workspaces/$privateWorkspaceId/roleAssignments"
+    $roles = Invoke-FabricApiRequest -Method Get -Uri $uri -Headers $FabricHeaders -Description 'Check workspace identity access'
+    $existing = $roles.Response.value | Where-Object { $_.principal.id -eq $PrincipalId } | Select-Object -First 1
+    if ($existing) {
+        if ($existing.role -notin @('Contributor', 'Member', 'Admin')) {
+            throw 'Trusted storage access requires Contributor access for the workspace identity.'
+        }
+        return
+    }
+    $body = @{ principal = @{ id = $PrincipalId.ToString(); type = 'ServicePrincipal' }; role = 'Contributor' }
+    $grant = Invoke-FabricApiRequest -Method Post -Uri $uri -Headers $FabricHeaders -Body $body -Description 'Grant trusted workspace identity access'
+    if ($grant.Response.principal.id -ne $PrincipalId -or $grant.Response.role -ne 'Contributor') {
+        throw 'Fabric did not confirm workspace identity Contributor access.'
+    }
+}
+
+function Set-PrivateClinicalShortcut {
+    param(
+        [string]$StorageAccountName, [string]$WorkspaceId, [string]$LakehouseId,
+        [string]$AccessToken, [hashtable]$FabricHeaders
+    )
+    New-LakehouseDirectoryPath -WorkspaceId $WorkspaceId -LakehouseId $LakehouseId `
+        -PathSegments @('Ingest','Clinical','FHIR-NDJSON') -AccessToken (Get-OneLakeAccessToken)
+    $connection = New-FabricAdlsConnection -AccessToken $AccessToken `
+        -DisplayName "fhir-export-$StorageAccountName" -StorageAccountName $StorageAccountName -ContainerName 'fhir-export'
+    $null = Ensure-FabricAdlsShortcut -AccessToken $AccessToken -WorkspaceId $WorkspaceId -LakehouseId $LakehouseId `
+        -ShortcutName 'FHIR-HDS' -ShortcutPath 'Files/Ingest/Clinical/FHIR-NDJSON' `
+        -ExpectedLocation "https://$StorageAccountName.dfs.core.windows.net" -ExpectedSubpath '/fhir-export' `
+        -ExpectedConnectionId $connection -FabricHeaders $FabricHeaders
 }
 
 function Invoke-CustomerInsightsTableRegistration {
@@ -1612,14 +1712,21 @@ try {
     $earlyFabHeaders = Get-FabricApiHeaders -AccessToken $earlyFabToken
 
     # Step 1a provisions the identity; read it from the workspace details.
-    $wsListResult = Invoke-FabricApiRequest -Method Get `
-        -Uri "$FabricManagementEndpoint/v1/workspaces" `
-        -Headers $earlyFabHeaders -Description 'List workspaces'
-    $targetWs = $wsListResult.Response.value | Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
+    if ($privateDeployment) {
+        $targetWs = @{ id = $privateWorkspaceId }
+    } else {
+        $wsListResult = Invoke-FabricApiRequest -Method Get `
+            -Uri "$FabricManagementEndpoint/v1/workspaces" `
+            -Headers $earlyFabHeaders -Description 'List workspaces'
+        $targetWs = $wsListResult.Response.value | Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
+    }
     if ($targetWs) {
         $wsDetailResult = Invoke-FabricApiRequest -Method Get `
             -Uri "$FabricManagementEndpoint/v1/workspaces/$($targetWs.id)" `
             -Headers $earlyFabHeaders -Description 'Get workspace details'
+        if ($privateDeployment -and ($wsDetailResult.Response.id -ne $privateWorkspaceId -or $wsDetailResult.Response.displayName -ne $FabricWorkspaceName)) {
+            throw 'Private data workspace does not match the requested name and ID.'
+        }
         $fabricIdentityChecked = $true
         $identityProperty = $wsDetailResult.Response.PSObject.Properties['workspaceIdentity']
         $workspaceIdentity = if ($identityProperty) { $identityProperty.Value } else { $null }
@@ -1629,9 +1736,16 @@ try {
         }
     }
 } catch {
+    if ($privateDeployment) { throw }
     Write-Log "  Could not query Fabric API for workspace identity: $($_.Exception.Message)" 'DEBUG'
 }
 
+if ($privateDeployment -and -not $workspacePrincipalId) {
+    throw 'Private storage access requires the Fabric workspace identity. No account key or display-name lookup is allowed.'
+}
+if ($privateDeployment) {
+    Grant-PrivateWorkspaceIdentityAccess -PrincipalId $workspacePrincipalId -FabricHeaders $earlyFabHeaders
+}
 if (-not $workspacePrincipalId -and -not $fabricIdentityChecked) {
     Write-Log "  Falling back to az ad sp lookup..." 'INFO'
     $spRaw = az ad sp list --display-name $FabricWorkspaceName --query "[0].{id:id, appId:appId}" -o json 2>$null
@@ -1749,8 +1863,12 @@ $fabricToken = Get-FabricApiAccessToken
 $fabHeaders = Get-FabricApiHeaders -AccessToken $fabricToken
 
 # Resolve workspace ID from name
-$wsResult = Invoke-FabricApiRequest -Method Get -Uri "$FabricManagementEndpoint/v1/workspaces" -Headers $fabHeaders -Description 'List workspaces'
-$workspace = $wsResult.Response.value | Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
+if ($privateDeployment) {
+    $workspace = $wsDetailResult.Response
+} else {
+    $wsResult = Invoke-FabricApiRequest -Method Get -Uri "$FabricManagementEndpoint/v1/workspaces" -Headers $fabHeaders -Description 'List workspaces'
+    $workspace = $wsResult.Response.value | Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
+}
 if (-not $workspace) {
     throw "Fabric workspace '$FabricWorkspaceName' not found."
 }
@@ -1767,6 +1885,11 @@ $lakehouseId = $lakehouse.id
 Write-Log "  Lakehouse ID: $lakehouseId" 'INFO'
 $step5Timer.Stop()
 Record-Step -Name 'Resolve Workspace/Lakehouse' -Status 'OK' -Seconds $step5Timer.Elapsed.TotalSeconds
+
+if ($privateDeployment) {
+    Set-PrivateClinicalShortcut -StorageAccountName $storageAccountName -WorkspaceId $workspaceId `
+        -LakehouseId $lakehouseId -AccessToken $fabricToken -FabricHeaders $fabHeaders
+}
 
 if ($SkipImagingPipeline) {
     Write-Log '─── Steps 6-8: Skipping DICOM folder, connection, and shortcut ───' 'INFO'
@@ -1811,6 +1934,13 @@ Record-Step -Name 'Create ADLS Connection' -Status 'OK' -Seconds $step7Timer.Ela
 $step8Timer = [System.Diagnostics.Stopwatch]::StartNew()
 Write-Log '─── Step 8: Creating Fabric lakehouse shortcut ───' 'INFO'
 
+if ($privateDeployment) {
+    $null = Ensure-FabricAdlsShortcut -AccessToken $fabricToken -WorkspaceId $workspaceId -LakehouseId $lakehouseId `
+        -ShortcutName $ShortcutName -ShortcutPath $ShortcutFolderPath `
+        -ExpectedLocation "https://$storageAccountName.dfs.core.windows.net" -ExpectedSubpath "/$DicomContainerName" `
+        -ExpectedConnectionId $connectionId -FabricHeaders $fabHeaders
+    $shortcutStatus = 'OK'
+} else {
 # Refresh OneLake token (may have expired during RBAC/ACL steps)
 $oneLakeToken = Get-OneLakeAccessToken
 
@@ -1893,8 +2023,9 @@ if ($existingShortcut) {
         } else { throw }
     }
 }
-$step8Timer.Stop()
 $shortcutStatus = if ($existingShortcut) { 'EXISTS' } else { 'OK' }
+}
+$step8Timer.Stop()
 Record-Step -Name 'Create Lakehouse Shortcut' -Status $shortcutStatus -Seconds $step8Timer.Elapsed.TotalSeconds
 }
 
@@ -1956,7 +2087,7 @@ try {
             # Export current external libraries YAML (to preserve existing)
             $existingYml = ""
             try {
-                $existingYml = Invoke-RestMethod -Method GET `
+                $existingYml = Invoke-RestMethod -Method GET @redirectOptions `
                     -Uri "$FabricManagementEndpoint/v1/workspaces/$workspaceId/environments/$envId/staging/libraries/exportExternalLibraries" `
                     -Headers $fabHeaders
             } catch {
@@ -1985,9 +2116,10 @@ dependencies:
                 $importHeaders = @{
                     "Authorization" = "Bearer $fabricToken"
                     "Content-Type"  = "application/octet-stream"
+                    "x-ms-fabric-skill" = "e2e-medallion-architecture"
                 }
                 $ymlBytes = [System.Text.Encoding]::UTF8.GetBytes($newYml)
-                $null = Invoke-RestMethod -Method POST `
+                $null = Invoke-RestMethod -Method POST @redirectOptions `
                     -Uri "$FabricManagementEndpoint/v1/workspaces/$workspaceId/environments/$envId/staging/libraries/importExternalLibraries" `
                     -Headers $importHeaders `
                     -Body $ymlBytes
@@ -1996,7 +2128,7 @@ dependencies:
 
             # Publish the environment
             Write-Log "  Publishing environment (this takes 3-10 min)..." 'INFO'
-            $pubResp = Invoke-WebRequest -Method POST `
+            $pubResp = Invoke-WebRequest -Method POST @redirectOptions `
                 -Uri "$FabricManagementEndpoint/v1/workspaces/$workspaceId/environments/$envId/staging/publish?beta=False" `
                 -Headers $fabHeaders `
                 -UseBasicParsing
@@ -2095,6 +2227,7 @@ $ciId = if ($ciPipeline) { [string]$ciPipeline.id } else { $null }
 if ($cmaPipeline) {
     Write-Log "  Detected optional CMA pipeline '$CmaPipelineName' (ID: $cmaId). It will be invoked after Clinical/Silver readiness, before Imaging and OMOP." 'INFO'
 } else {
+    if ($privateDeployment) { throw "Required private CMA pipeline '$CmaPipelineName' was not deployed." }
     Write-Log "  Optional CMA pipeline '$CmaPipelineName' not found; no CMA follow-up action will run." 'INFO'
 }
 if ($ciPipeline) {

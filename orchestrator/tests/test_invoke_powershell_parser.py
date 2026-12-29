@@ -290,6 +290,27 @@ class InvokePowershellParserTests(unittest.TestCase):
         self.assertIn(("step_warning", "Customer Insights Pipeline", line.strip(), "10.1 min"), events)
         self.assertEqual([r.levelname for r in logs.records if r.getMessage() == line], ["WARNING"])
 
+    def test_preflight_requires_a_network_decision_and_pins_the_group(self):
+        blocked = {"requested": "auto", "resolved": "private", "allowed": False, "reason": "policy"}
+        approved = {**blocked, "resolved": "public", "allowed": True}
+        for decision in (None, blocked, {**blocked, "allowed": True},
+                         {**approved, "requested": "public"}, {**approved, "allowed": "false"}, approved):
+            result = {"passed": True, "network_mode": decision}
+            with self.subTest(decision=decision), patch.object(
+                self.invoke_powershell.subprocess, "Popen",
+                return_value=FakePowerShellProcess(["Checking prerequisites", json.dumps(result)]),
+            ) as launch:
+                response = self.invoke_powershell.run_preflight({
+                    "resource_group_name": "rg-demo", "network_mode": "auto",
+                    "deploy_cardiology": True, "fabric_workspace_name": "demo",
+                })
+                args = launch.call_args.args[0]
+                self.assertEqual(args[args.index("-NetworkMode") + 1], "auto")
+                self.assertEqual(args[args.index("-ResourceGroupName") + 1], "rg-demo")
+                self.assertEqual(args[args.index("-CardiologyResourceGroup") + 1], "rg-demo-cardio")
+                self.assertEqual(response["passed"], decision == approved)
+                self.assertEqual(response["network_mode"], decision)
+
     def test_reuse_fabric_rti_does_not_emit_skip_fabric(self) -> None:
         args = self.invoke_powershell._build_deploy_args({
             "expected_tenant_id": "11111111-1111-1111-1111-111111111111",

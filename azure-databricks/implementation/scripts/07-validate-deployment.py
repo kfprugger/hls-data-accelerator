@@ -185,7 +185,11 @@ def main() -> int:
             if bronze_rows == 0:
                 record(f"stream_{name}", "fail", "no Bronze events")
             elif age > args.max_stream_age_minutes:
-                record(f"stream_{name}", "fail", f"newest event is {age} minutes old")
+                record(
+                    f"stream_{name}", "fail",
+                    f"newest Bronze ingestion is {age} minutes old. Use Run now on hls-stream-to-gold "
+                    "with the schedule paused, then retry validation.",
+                )
             elif silver_rows == 0:
                 record(f"stream_{name}", "fail", "Bronze has rows but Silver is empty")
             elif silver_rows != distinct_keys:
@@ -222,7 +226,7 @@ def main() -> int:
             valid = (
                 settings.get("max_concurrent_runs") == 1
                 and settings.get("queue", {}).get("enabled") is False
-                and settings.get("schedule", {}).get("pause_status") == "UNPAUSED"
+                and settings.get("schedule", {}).get("pause_status") == "PAUSED"
                 and not queued
             )
             record(

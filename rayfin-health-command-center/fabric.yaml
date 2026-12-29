@@ -3,12 +3,12 @@ profiles:
   default:
     semanticModels:
       popHealthGold:
-        workspaceId: f0cc171b-9683-40ee-83a1-14505cae2a3d
-        itemId: e87b8c60-557b-4737-a7ae-889fb3191866
+        workspaceId: 181f3070-81b9-423f-b785-b737bb59b8cd
+        itemId: ac6bc6dc-057a-4f42-a475-277624c35564
       imagingGold:
-        workspaceId: f0cc171b-9683-40ee-83a1-14505cae2a3d
-        itemId: c679750a-53e2-419f-b6b0-ce43eb7b2246
+        workspaceId: 181f3070-81b9-423f-b785-b737bb59b8cd
+        itemId: da1df1d0-f49a-4e06-adea-668060bd6377
     lakehouses:
       reportingGold:
-        workspaceId: f0cc171b-9683-40ee-83a1-14505cae2a3d
-        itemId: 6bd1ba73-9cbe-491e-b0ee-8f6d166f8e2d
+        workspaceId: 181f3070-81b9-423f-b785-b737bb59b8cd
+        itemId: 88047278-d1c6-4b75-8193-032c9b60852a

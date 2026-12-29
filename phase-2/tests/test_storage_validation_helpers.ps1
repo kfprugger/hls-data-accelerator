@@ -24,6 +24,8 @@ foreach ($functionName in @(
     "Invoke-OptionalDataPipelineSerialized",
     "Get-FabricShortcutByName",
     "Ensure-FabricAdlsShortcut",
+    "Set-PrivateClinicalShortcut",
+    "Grant-PrivateWorkspaceIdentityAccess",
     "Invoke-CustomerInsightsTableRegistration",
     "New-FabricAdlsConnection",
     "Test-FabricAdlsConnectionMatch",
@@ -43,6 +45,9 @@ foreach ($functionName in @(
 . (Join-Path $PSScriptRoot '../../utilities/python-runtime.ps1')
 $ProductionInvokeFabricApiRequest = ${function:Invoke-FabricApiRequest}
 # Script-level constants the extracted functions read (storage-access-trusted-workspace.ps1).
+$privateDeployment = $false
+$redirectOptions = @{}
+$FabricResource = 'https://api.fabric.microsoft.com'
 $FabricManagementEndpoint = 'https://api.fabric.microsoft.com'
 $OneLakeEndpoint = 'https://onelake.dfs.fabric.microsoft.com'
 
@@ -332,6 +337,20 @@ $reusedAfterIdentityId = New-FabricAdlsConnection -AccessToken 'token' -DisplayN
 Assert-Equal -Expected 'existing-key-connection-id' -Actual $reusedAfterIdentityId `
     -Message 'A workspace that gains an identity must keep its working Key connection.'
 
+$privateDeployment = $true
+Assert-ThrowsLike `
+    -ScriptBlock { New-FabricAdlsConnection -AccessToken 'token' -DisplayName 'dicom' -StorageAccountName 'storage' -ContainerName 'dicom-output' } `
+    -ExpectedText 'with WorkspaceIdentity credentials' -Message 'Private rerun must not reuse an account key.'
+Assert-ThrowsLike `
+    -ScriptBlock { New-FabricAdlsConnection -AccessToken 'token' -DisplayName 'dicom' -StorageAccountName 'storage' -ContainerName 'dicom-output' -AccountKey 'test' } `
+    -ExpectedText 'require WorkspaceIdentity' -Message 'Private deployment must not create a key connection.'
+$script:ConnectionLookupCount = 0
+$script:PostConflict = $true
+Assert-ThrowsLike `
+    -ScriptBlock { New-FabricAdlsConnection -AccessToken 'token' -DisplayName 'dicom' -StorageAccountName 'storage' -ContainerName 'dicom-output' } `
+    -ExpectedText 'with WorkspaceIdentity credentials' -Message 'Private duplicate-name race must reject an account key.'
+$privateDeployment = $false
+
 # Duplicate-name race without an identity: the retry lookup must still enforce Key credentials.
 $script:ConnectionLookupCount = 0
 $script:PostConflict = $true
@@ -383,6 +402,50 @@ Assert-Equal -Expected 2 -Actual $script:ShortcutLookups `
     -Message 'Shortcut duplicate-name race should perform a readback after the 409 conflict.'
 
 $FabricManagementEndpoint = 'https://api.fabric.microsoft.com'
+$privateDeployment = $true
+function Get-OneLakeAccessToken { return 'test' }
+function New-LakehouseDirectoryPath {
+    param($WorkspaceId, $LakehouseId, $PathSegments, $AccessToken)
+    Assert-Equal 'Ingest/Clinical/FHIR-NDJSON' ($PathSegments -join '/') 'Only the FHIR shortcut parent should be created.'
+}
+$script:DuplicateConnection = [pscustomobject]@{
+    id = 'clinical-identity'
+    connectionDetails = [pscustomobject]@{ path = 'https://storage.dfs.core.windows.net/fhir-export'; type = 'AzureDataLakeStorage' }
+    credentialDetails = [pscustomobject]@{ credentialType = 'WorkspaceIdentity' }
+}
+function Get-FabricShortcutByName {
+    param($AccessToken, $WorkspaceId, $LakehouseId, $ShortcutName, $ShortcutPath)
+    Assert-Equal 'FHIR-HDS' $ShortcutName 'Private clinical ingestion must use FHIR-HDS.'
+    Assert-Equal 'Files/Ingest/Clinical/FHIR-NDJSON' $ShortcutPath 'Private clinical shortcut must be in the Bronze ingestion path.'
+    return [pscustomobject]@{ target = [pscustomobject]@{ adlsGen2 = [pscustomobject]@{
+        location = 'https://storage.dfs.core.windows.net'; subpath = '/fhir-export'; connectionId = $script:ClinicalConnection
+    } } }
+}
+$script:ClinicalConnection = 'clinical-identity'
+Set-PrivateClinicalShortcut 'storage' 'data' 'bronze' 'test' @{}
+$script:ClinicalConnection = 'other-key'
+Assert-ThrowsLike -ScriptBlock { Set-PrivateClinicalShortcut 'storage' 'data' 'bronze' 'test' @{} } `
+    -ExpectedText 'does not match' -Message 'Existing clinical shortcuts must reference the verified connection.'
+$privateWorkspaceId = 'bb000000-0000-0000-0000-000000000001'
+$identityId = 'ab000000-0000-0000-0000-000000000002'
+$script:roles = @()
+function Invoke-FabricApiRequest {
+    param($Method, $Uri, $Headers, $Body, $Description)
+    Assert-Equal "$FabricManagementEndpoint/v1/workspaces/$privateWorkspaceId/roleAssignments" $Uri 'Grant must target the data workspace.'
+    if ($Method -eq 'Get') { return @{ Response = @{ value = $script:roles } } }
+    Assert-Equal 'ServicePrincipal' $Body.principal.type 'Grant must target a service principal.'
+    Assert-Equal $identityId $Body.principal.id 'Grant must target the workspace identity only.'
+    Assert-Equal 'Contributor' $Body.role 'Grant must only assign Contributor.'
+    $script:roles += $Body
+    return @{ Response = $Body }
+}
+Grant-PrivateWorkspaceIdentityAccess $identityId @{}
+Grant-PrivateWorkspaceIdentityAccess $identityId @{}
+Assert-Equal 1 $script:roles.Count 'Workspace identity access must be idempotent.'
+$script:roles[0].role = 'Viewer'
+Assert-ThrowsLike -ScriptBlock { Grant-PrivateWorkspaceIdentityAccess $identityId @{} } `
+    -ExpectedText 'requires Contributor' -Message 'Do not silently elevate an existing workspace role.'
+$privateDeployment = $false
 $script:RegistrationDefinitionChecked = $false
 $script:RegistrationRunChecked = $false
 function Wait-FabricOperation { param($OperationResult, [hashtable]$Headers, [string]$Description, [int]$TimeoutSeconds = 600) }
@@ -653,8 +716,10 @@ function Invoke-WebRequest {
         [string]$ErrorAction,
         [string]$Body,
         [string]$ContentType,
+        [int]$MaximumRedirection,
         [switch]$SkipHttpErrorCheck
     )
+    $script:LastUrl = $Uri
     $script:FabricRequestAttempts++
     $script:LastRequestBody = $Body
     if ($script:FabricRequestAttempts -eq 1) {
@@ -682,4 +747,12 @@ if (($script:Logs -join "`n") -match 'account-key-value') {
 if ($script:LastRequestBody -notmatch 'account-key-value') {
     throw "Redaction must apply to logs only; the request sent to Fabric must carry the storage account key."
 }
+$privateDeployment = $true
+$FabricManagementEndpoint = 'https://private.example.test'
+foreach ($path in @("workspaces/$privateWorkspaceId/items/one/jobs/instances/two", 'operations/three')) {
+    $null = Invoke-FabricApiRequest -Method Get -Uri "$FabricResource/v1/$path" -Headers $refreshHeaders
+    Assert-Equal "$FabricManagementEndpoint/v1/$path" $script:LastUrl 'Private polls must stay on the data workspace endpoint.'
+}
+Assert-ThrowsLike -ScriptBlock { Invoke-FabricApiRequest -Method Get -Uri "$FabricResource/v1/workspaces/other/items" -Headers @{} } `
+    -ExpectedText 'Unexpected endpoint' -Message 'Do not follow a job location outside the selected private workspace.'
 Write-Host "Storage validation helper tests passed."

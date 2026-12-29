@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import time
 import os
 import shutil
+import socket
 import subprocess
+import time
 from pathlib import Path
 from urllib.parse import quote
+from uuid import UUID
 
 import requests
 from azure.identity import DefaultAzureCredential
@@ -17,12 +19,39 @@ STORAGE_SCOPE = "https://storage.azure.com/.default"
 CHUNK_SIZE = 4 * 1024 * 1024
 
 
+def private_workspace_id() -> str:
+    """Only the isolated runner can opt in. Never infer mode from a resource ID."""
+    mode = os.getenv("HLS_PRIVATE_DEPLOYMENT", "")
+    if mode in ("", "0"):
+        return ""
+    if mode != "1":
+        raise ValueError("Invalid HLS_PRIVATE_DEPLOYMENT flag")
+    workspace = UUID(os.getenv("HLS_PRIVATE_WORKSPACE_ID", ""))
+    if not workspace.int:
+        raise ValueError("HLS_PRIVATE_WORKSPACE_ID must be a nonempty workspace UUID")
+    return str(workspace)
+
+
+def require_private_fabric_dns(host: str) -> None:
+    """A zoned Fabric hostname can resolve publicly when the private DNS link is absent."""
+    expected = set(os.getenv("HLS_PRIVATE_FABRIC_PE_IPS", "").split(","))
+    resolved = {row[4][0] for row in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)}
+    if not resolved or not resolved <= expected:
+        raise RuntimeError(f"{host} does not resolve exclusively to the verified Fabric private endpoint")
+
+
 class OneLakeClient:
     """Upload local trees to OneLake without buffering complete files in memory."""
 
     def __init__(self, credential=None, base_url: str = ONELAKE_DFS_BASE) -> None:
         self.credential = credential or DefaultAzureCredential(exclude_managed_identity_credential=True)
         self.base_url = base_url.rstrip("/")
+        self.workspace_id = private_workspace_id()
+        if self.workspace_id:
+            prefix = self.workspace_id.replace("-", "")
+            host = f"{prefix}.z{prefix[:2]}.dfs.fabric.microsoft.com"
+            require_private_fabric_dns(host)
+            self.base_url = f"https://{host}"
 
     def _headers(self, content_type: str | None = None) -> dict[str, str]:
         headers = {
@@ -42,6 +71,8 @@ class OneLakeClient:
         acceptable: set[int] | None = None,
         max_retries: int = 4,
     ) -> requests.Response:
+        if self.workspace_id and not url.startswith(f"{self.base_url}/{self.workspace_id}/"):
+            raise ValueError("Private OneLake upload must use the runner's workspace endpoint")
         allowed = acceptable or {200, 201, 202}
         for attempt in range(1, max_retries + 1):
             response = requests.request(
@@ -50,9 +81,12 @@ class OneLakeClient:
                 headers=self._headers("application/octet-stream" if data is not None else None),
                 data=data,
                 timeout=120,
+                **({"allow_redirects": False} if self.workspace_id else {}),
             )
             if response.status_code in allowed:
                 return response
+            if self.workspace_id and 300 <= response.status_code < 400:
+                raise RuntimeError("Unexpected redirect from private OneLake endpoint")
             retryable = response.status_code == 429 or response.status_code >= 500
             if retryable and attempt < max_retries:
                 delay = int(response.headers.get("Retry-After", "0") or "0")
@@ -62,6 +96,10 @@ class OneLakeClient:
         raise RuntimeError(f"OneLake request exhausted retries: {method} {url}")
 
     def _base_path(self, workspace_name: str, lakehouse_name: str) -> str:
+        if self.workspace_id:
+            if workspace_name != self.workspace_id:
+                raise ValueError("Private OneLake upload must target HLS_PRIVATE_WORKSPACE_ID")
+            return f"{self.base_url}/{self.workspace_id}/{UUID(lakehouse_name)}"
         workspace = quote(workspace_name, safe="")
         lakehouse = quote(f"{lakehouse_name}.Lakehouse", safe="")
         return f"{self.base_url}/{workspace}/{lakehouse}"
@@ -146,6 +184,7 @@ class OneLakeClient:
                 source,
                 destination,
                 "--recursive=true",
+                *(["--from-to=LocalBlobFS"] if self.workspace_id else []),
                 "--overwrite=ifSourceNewer",
                 "--trusted-microsoft-suffixes=fabric.microsoft.com",
                 "--output-level=essential",

@@ -4,11 +4,12 @@ from contextlib import redirect_stdout
 from datetime import date
 import importlib.util
 import io
+import os
 from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 SYNTHEA_DIR = Path(__file__).resolve().parents[1]
@@ -40,6 +41,38 @@ class DemoEnrichmentTests(unittest.TestCase):
             spec = importlib.util.spec_from_file_location("apply_demo_enrichment_under_test", SYNTHEA_DIR / "apply_demo_enrichment.py")
             cls.runner = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(cls.runner)
+
+    @patch.dict(os.environ, {"HLS_PRIVATE_DEPLOYMENT": "1",
+                             "HLS_PRIVATE_WORKSPACE_ID": "ab000000-0000-0000-0000-000000000001",
+                             "HLS_REPORTING_WORKSPACE_ID": "bc000000-0000-0000-0000-000000000002",
+                             "HLS_PRIVATE_FABRIC_PE_IPS": "10.1.2.3"})
+    def test_fabric_pages_and_regional_polls_stay_private_but_capacity_is_global(self):
+        workspace = os.environ["HLS_PRIVATE_WORKSPACE_ID"]
+        root = f"/v1/workspaces/{workspace}"
+        base = f"https://{workspace.replace('-', '')}.zab.w.api.fabric.microsoft.com"
+        with (patch.object(sys, "path", sys.path.copy()),
+              patch.object(self.runner.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("10.1.2.3", 443))]),
+              patch.object(self.runner, "azure_json", return_value={"accessToken": "test"}) as signin):
+            client = self.runner.Client(self.runner.FABRIC, "sub")
+            client._open = MagicMock()
+            client._open.return_value.__enter__.return_value.read.return_value = b'{}'
+            client.request("GET", root + "/lakehouses")
+            client.request("GET", self.runner.FABRIC + root + "/items?continuationToken=one")
+            client.request("GET", "https://wabi-region.analysis.windows.net/v1/operations/op")
+            client.request("GET", "/v1/capacities")
+            with self.assertRaises(ValueError):
+                client.request("GET", f"/v1/workspaces/{os.environ['HLS_REPORTING_WORKSPACE_ID']}/items")
+            self.assertEqual([call.args[0].full_url for call in client._open.call_args_list], [
+                base + root + "/lakehouses", base + root + "/items?continuationToken=one",
+                base + "/v1/operations/op", self.runner.FABRIC + "/v1/capacities"])
+            signin.assert_called_once_with("sub", "account", "get-access-token", "--resource", self.runner.FABRIC)
+
+    @patch.dict(os.environ, {"HLS_PRIVATE_DEPLOYMENT": "1"})
+    def test_private_fhir_rejects_public_dns_before_signin(self):
+        with (patch.object(self.runner.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]),
+              patch.object(self.runner, "azure_json") as signin, self.assertRaisesRegex(RuntimeError, "private address")):
+            self.runner.Client("https://example.fhir.azurehealthcareapis.com", "sub")
+        signin.assert_not_called()
 
     def test_all_patient_pages_receive_coverage_with_stable_ids_on_rerun(self):
         # Different page sizes/order must not change deterministic patient scenarios.

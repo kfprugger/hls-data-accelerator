@@ -7,11 +7,16 @@ Handles 429 rate-limiting, 202 long-running operations, and token refresh.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
+from uuid import UUID
 
 import requests
 from azure.identity import DefaultAzureCredential
+
+from .onelake_client import private_workspace_id, require_private_fabric_dns
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +65,20 @@ def _retry_network_error(
 class FabricClient:
     """Wrapper for Fabric REST API calls with retry and LRO support."""
 
+    _private_base = ""
+
     def __init__(self, api_base: str = FABRIC_API_BASE) -> None:
         self.api_base = api_base
+        self._data = private_workspace_id()
+        if self._data:
+            reporting = UUID(os.getenv("HLS_REPORTING_WORKSPACE_ID", ""))
+            self._reporting = str(reporting)
+            if api_base != FABRIC_API_BASE or self._reporting == self._data or not reporting.int:
+                raise ValueError("Private deployment requires distinct data and reporting workspaces and the standard API base")
+            prefix = self._data.replace("-", "")
+            host = f"{prefix}.z{prefix[:2]}.w.api.fabric.microsoft.com"
+            require_private_fabric_dns(host)
+            self._private_base = f"https://{host}/v1"
         self.credential = DefaultAzureCredential(exclude_managed_identity_credential=True)
         self._token: str | None = None
         self._token_expires: float = 0
@@ -88,6 +105,50 @@ class FabricClient:
 
     # ── Core API call ──────────────────────────────────────────────────
 
+    def _url(self, endpoint: str, origin: str = "") -> str:
+        """Route data workspace paths and their operation URLs through the private link only."""
+        if not self._private_base:
+            return endpoint if endpoint.startswith("http") else self.api_base + endpoint
+        url = urlsplit(endpoint)
+        if url.scheme or url.netloc:
+            regional_poll = origin and url.scheme == "https" and url.netloc.endswith(".analysis.windows.net")
+            if not url.path.startswith("/v1/") or (
+                not regional_poll and f"{url.scheme}://{url.netloc}/v1" not in (self.api_base, self._private_base)
+            ):
+                raise ValueError("Unexpected Fabric endpoint")
+        path = url.path.removeprefix("/v1/")
+        if path == url.path:
+            path = path.removeprefix("/")
+        if any(part in (".", "..") or "/" in part or "\\" in part for part in map(unquote, path.split("/"))):
+            raise ValueError("Invalid Fabric operation path")
+        scope, _, relative = path.partition("/")
+        if scope == "workspaces":
+            workspace = relative.partition("/")[0].lower()
+            if workspace not in (self._data, self._reporting):
+                raise ValueError("Unexpected workspace in private Fabric operation")
+            base = self._private_base if workspace == self._data else self.api_base
+        elif scope == "operations" and (origin or endpoint).startswith(self._private_base + "/"):
+            base = self._private_base
+        elif scope in ("connections", "operations"):
+            base = self.api_base
+        else:
+            raise ValueError("Unexpected private Fabric operation")
+        if origin and not origin.startswith(base + "/"):
+            raise ValueError("Fabric operation changed workspace scope")
+        return f"{base}/{path}" + ("?" + url.query if url.query else "")
+
+    def _accept_response(self, response: requests.Response, url: str) -> None:
+        if not self._private_base:
+            return
+        if 300 <= response.status_code < 400:
+            raise RuntimeError("Unexpected redirect in private Fabric deployment")
+        if response.status_code == 202:
+            location = response.headers.get("Location")
+            if not location and response.headers.get("x-ms-operation-id"):
+                location = f"/operations/{UUID(response.headers['x-ms-operation-id'])}"
+            if location:
+                response.headers["Location"] = self._url(location, origin=url)
+
     def call(
         self,
         method: str,
@@ -106,7 +167,7 @@ class FabricClient:
         Returns:
             Parsed JSON response, or None for 204 No Content.
         """
-        url = f"{self.api_base}{endpoint}"
+        url = self._url(endpoint)
 
         for attempt in range(1, max_retries + 1):
             try:
@@ -116,7 +177,9 @@ class FabricClient:
                     headers=self._headers(),
                     json=body if body and method != "GET" else None,
                     timeout=120,
+                    allow_redirects=not self._private_base,
                 )
+                self._accept_response(resp, url)
             except _TRANSIENT_NETWORK_ERRORS as exc:
                 if not _retry_network_error(method, endpoint, exc, attempt, max_retries):
                     raise
@@ -172,9 +235,11 @@ class FabricClient:
         retry_after = int(initial_response.headers.get("Retry-After", "5"))
 
         if not location and not operation_id:
+            if self._private_base:
+                raise RuntimeError("Missing Fabric operation location")
             return initial_response.json() if initial_response.content else None
 
-        poll_url = location or f"{self.api_base}/operations/{operation_id}"
+        poll_url = self._url(location or f"/operations/{operation_id}", origin=initial_response.url)
         deadline = time.monotonic() + timeout_seconds
 
         while time.monotonic() < deadline:
@@ -184,8 +249,10 @@ class FabricClient:
                 break
             try:
                 resp = requests.get(
-                    poll_url, headers=self._headers(), timeout=min(60, remaining)
+                    poll_url, headers=self._headers(), timeout=min(60, remaining),
+                    allow_redirects=not self._private_base,
                 )
+                self._accept_response(resp, poll_url)
             except _TRANSIENT_NETWORK_ERRORS as exc:
                 if isinstance(exc, requests.exceptions.SSLError):
                     raise
@@ -226,7 +293,7 @@ class FabricClient:
         timeout_seconds: float | None = None,
     ) -> requests.Response:
         """Preserve the response, optionally bounding all attempts by one budget."""
-        url = endpoint if endpoint.startswith("http") else f"{self.api_base}{endpoint}"
+        url = self._url(endpoint)
         deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
         for attempt in range(1, max_retries + 1):
             remaining = 120 if deadline is None else deadline - time.monotonic()
@@ -239,7 +306,9 @@ class FabricClient:
                     headers=self._headers(),
                     json=body if body is not None else None,
                     timeout=min(120, remaining),
+                    allow_redirects=not self._private_base,
                 )
+                self._accept_response(response, url)
             except _TRANSIENT_NETWORK_ERRORS as exc:
                 if not _retry_network_error(method, endpoint, exc, attempt, max_retries, deadline):
                     raise
@@ -274,7 +343,7 @@ class FabricClient:
         max_retries: int = 3,
     ) -> requests.Response:
         """Issue a Fabric request with an opaque payload instead of JSON."""
-        url = endpoint if endpoint.startswith("http") else f"{self.api_base}{endpoint}"
+        url = self._url(endpoint)
         for attempt in range(1, max_retries + 1):
             headers = self._headers()
             headers["Content-Type"] = content_type
@@ -285,7 +354,9 @@ class FabricClient:
                     headers=headers,
                     data=content,
                     timeout=120,
+                    allow_redirects=not self._private_base,
                 )
+                self._accept_response(response, url)
             except _TRANSIENT_NETWORK_ERRORS as exc:
                 if not _retry_network_error(method, endpoint, exc, attempt, max_retries):
                     raise
@@ -342,9 +413,8 @@ class FabricClient:
         instance_id = payload.get("id")
         if not instance_id:
             raise RuntimeError("RunNotebook response omitted Location and job id")
-        return (
-            f"{self.api_base}/workspaces/{workspace_id}/items/{item_id}"
-            f"/jobs/instances/{instance_id}"
+        return self._url(
+            f"/workspaces/{workspace_id}/items/{item_id}/jobs/instances/{instance_id}"
         )
 
     def wait_for_item_job(
@@ -455,16 +525,15 @@ class FabricClient:
         item_id: str,
     ) -> dict[str, Any]:
         """Fetch a Fabric item definition, including getDefinition LRO result payloads."""
-        url = f"{self.api_base}/workspaces/{workspace_id}/items/{item_id}/getDefinition"
-        resp = requests.post(url, headers=self._headers(), json={}, timeout=120)
+        endpoint = f"/workspaces/{workspace_id}/items/{item_id}/getDefinition"
+        resp = self.request_raw("POST", endpoint, {}, max_retries=1)
         if resp.status_code == 200:
             data = resp.json() if resp.content else {}
             return data["definition"]
         if resp.status_code == 202:
             self._poll_lro(resp)
             result_url = f"{resp.headers['Location']}/result"
-            result_resp = requests.get(result_url, headers=self._headers(), timeout=120)
-            result_resp.raise_for_status()
+            result_resp = self.request_raw("GET", result_url, max_retries=1)
             return result_resp.json()["definition"]
 
         resp.raise_for_status()

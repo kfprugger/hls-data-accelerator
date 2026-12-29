@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any
 
 import re
-from shared.policy_tags import normalize_policy_tags
+from shared.network_mode import cardiology_group, permits_public
+from shared.policy_tags import user_tags
 
 logger = logging.getLogger(__name__)
 
@@ -222,16 +223,20 @@ def run_preflight(config: dict[str, Any]) -> dict[str, Any]:
     args = [
         "pwsh", "-NoProfile", "-NonInteractive", "-File",
         str(PREFLIGHT_SCRIPT),
+        "-NetworkMode", config.get("network_mode", "public"),
     ]
     if config.get("fabric_workspace_name"):
         args += ["-FabricWorkspaceName", config["fabric_workspace_name"]]
+    if config.get("deploy_cardiology"):
+        args += ["-CardiologyResourceGroup", cardiology_group(config)]
     if config.get("location"):
         args += ["-Location", config.get("location", "eastus")]
     if config.get("admin_security_group"):
         args += ["-AdminSecurityGroup", config["admin_security_group"]]
     if config.get("dicom_toolkit_path"):
         args += ["-DicomToolkitPath", config["dicom_toolkit_path"]]
-    for key, parameter in (("expected_tenant_id", "-ExpectedTenantId"),
+    for key, parameter in (("resource_group_name", "-ResourceGroupName"),
+                           ("expected_tenant_id", "-ExpectedTenantId"),
                            ("expected_subscription_id", "-ExpectedSubscriptionId"),
                            ("capacity_subscription_id", "-CapacitySubscriptionId"),
                            ("capacity_resource_group", "-CapacityResourceGroup"),
@@ -288,9 +293,14 @@ def run_preflight(config: dict[str, Any]) -> dict[str, Any]:
             result["checks"] = parsed.get("checks", [])
             result["failures"] = parsed.get("failures", [])
             result["warnings"] = parsed.get("warnings", [])
-            result["passed"] = parsed.get("passed", process.returncode == 0)
-        except Exception:
-            pass
+            result["network_mode"] = parsed.get("network_mode")
+            result["passed"] = process.returncode == 0 and parsed.get("passed") is True
+        except json.JSONDecodeError:
+            result["failures"].append("Invalid PowerShell preflight response.")
+    if not permits_public(config.get("network_mode", "public"), result.get("network_mode")):
+        result["passed"] = False
+        if not result["failures"]:
+            result["failures"].append("Preflight returned no matching public network approval.")
 
     return result
 
@@ -299,7 +309,9 @@ def _build_deploy_args(config: dict[str, Any]) -> list[str]:
     """Build the pwsh command line for Deploy-All.ps1."""
     if config.get("reuse_patients") and config.get("reseed_data"):
         raise ValueError("reuse_patients and reseed_data are mutually exclusive")
-    tags = normalize_policy_tags(config.get("tags", {}))
+    # Deploy-All rechecks policy before adding the legacy public-mode tag.
+    tags = user_tags(config.get("tags"))
+    mode = config.get("network_mode", "public")
 
     # Tags require a PowerShell hashtable. Use -Command mode and quote every
     # string literal explicitly so policy-tag injection does not make apostrophes
@@ -307,6 +319,7 @@ def _build_deploy_args(config: dict[str, Any]) -> list[str]:
     if tags:
         params = [
             f"-FabricWorkspaceName {_ps_single_quoted(config['fabric_workspace_name'])}",
+            f"-NetworkMode {_ps_single_quoted(mode)}",
             f"-Location {_ps_single_quoted(config.get('location', 'eastus'))}",
             f"-ExpectedTenantId {_ps_single_quoted(config['expected_tenant_id'])}",
             f"-ExpectedSubscriptionId {_ps_single_quoted(config['expected_subscription_id'])}",
@@ -407,6 +420,7 @@ def _build_deploy_args(config: dict[str, Any]) -> list[str]:
     args = [
         "pwsh", "-NoProfile", "-NonInteractive", "-File",
         str(DEPLOY_SCRIPT),
+        "-NetworkMode", mode,
         "-FabricWorkspaceName", config["fabric_workspace_name"],
         "-ExpectedTenantId", config["expected_tenant_id"],
         "-ExpectedSubscriptionId", config["expected_subscription_id"],

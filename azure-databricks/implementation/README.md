@@ -183,6 +183,8 @@ write/delete rights merely to satisfy Unity Catalog's create-time validation pro
 
 Runs `bundle validate`, then `bundle plan`, asks for confirmation, then
 `bundle deploy --fail-on-active-runs`, then prints the summary.
+Before deployment it pauses any existing `hls-stream-to-gold` schedule and waits for active
+runs and pipelines to finish. The bundle deploys the five-minute schedule **paused** on all targets.
 
 **Teaching note on why there are five pipelines, not one.** A Lakeflow pipeline publishes into
 a single catalog schema. Fabric let one workspace hold Bronze, Silver, and Gold lakehouses
@@ -196,8 +198,8 @@ together, so schema boundaries were free. Here the schema boundary is the pipeli
 | `hls-silver-streams` | `silver` | enriched KQL alert functions |
 | `hls-gold-products` | `gold` | OMOP analytics, quality/payer materialization |
 
-If `ALERT_EMAIL` is empty, the clinical alert deploys paused with no recipient. That is
-deliberate: no default address is ever invented.
+The clinical SQL alert has its own schedule. It deploys paused even with a reviewed
+`ALERT_EMAIL`. An empty address leaves it without a recipient.
 
 The same release creates five curated Genie Agents that preserve the Fabric Data Agent domains:
 Patient 360, Clinical Triage, Multi-Layer Imaging Cohort, Payer Ops Triage, and Healthcare
@@ -220,14 +222,13 @@ authorized and attributed as the end user's Unity Catalog identity.
 ./scripts/06-run-and-gate.sh
 ```
 
-Runs the batch path (Bronze files → Silver files → Silver gate), then the scheduled serverless
-path (Bronze streams → Silver streams → freshness gate → Gold → Gold gate). The latter runs
-every five minutes to stay inside the ten-minute freshness gate and scales to zero between
-triggered updates. `max_concurrent_runs: 1` plus disabled run queueing drops overlapping ticks
-instead of accumulating stale five-minute runs behind a slow serverless startup.
+Runs the batch job (Bronze files → Silver files → Silver gate), then triggers
+`hls-stream-to-gold` on demand (Bronze streams → Silver streams → ten-minute freshness
+gate → Gold → Gold gate). If the first run only established checkpoints and ingested no
+events, the script waits 30 seconds and retries once.
 
-After both gates pass it redeploys the bundle, which creates the Genie spaces on a fresh
-workspace and leaves existing ones unchanged.
+After the gates pass, the script redeploys the bundle to create any pending Genie spaces.
+The stream schedule stays paused throughout. Run Step 7 promptly, while both feeds are fresh.
 
 **Teaching note on why gates are jobs, not notes.** The Fabric deployment learned this the
 hard way: a created Eventstream with `Running` nodes and zero fresh rows is a failure, and a
@@ -257,6 +258,23 @@ freshness, pipelines, and the clinical alert. The second requires all five Genie
 their exact governed sources, at least five curated SQL examples each, nonempty direct SQL
 baselines, and one grounded live conversation per agent. A skipped or failed check is not a pass.
 Curation is deployed code; changes belong in `resources/genie.yml`, not an untracked portal draft.
+
+### Refresh for a demo or revalidation
+
+While the schedule is paused, dashboards and Genie use the last refresh. The validator
+requires `PAUSED` and checks that the newest Bronze ingestion for each feed is no more
+than 15 minutes old by default. It does not refresh data or accept stale rows.
+
+1. Check that both Event Hubs producers are sending events. Open **Jobs & Pipelines**
+   in the target workspace and select **hls-stream-to-gold** (the name may have a target prefix).
+2. For one refresh, select **Run now**. Leave the schedule paused. Wait for the Gold
+   gate to pass, then rerun Step 7 or refresh the dashboards.
+3. Only if a live demo needs repeated refreshes, resume the existing five-minute schedule
+   under **Schedules & Triggers**. Each run incurs compute charges. `max_concurrent_runs: 1`
+   and disabled queueing drop overlapping ticks.
+4. After the demo, select **Pause** on the same schedule. Verify **Paused** and let any
+   active run finish. Pausing does not cancel a run or stop the source producers.
+   A redeploy also returns the schedule to **Paused**.
 
 ## Step 8 — Demonstrate governed MCP access through APIM
 

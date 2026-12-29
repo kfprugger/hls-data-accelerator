@@ -25,16 +25,17 @@ import uuid
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, model_validator
+from pydantic import AliasChoices, BaseModel, Field, model_validator
 import uvicorn
 
 # Add orchestrator to path so activity imports work
 sys.path.insert(0, str(Path(__file__).parent))
-from shared.policy_tags import normalize_policy_tags
+from shared.network_mode import deployment_groups, local_operator_ip, permits_public, public_ipv4, resolve_network_mode, validate_private_batch
+from shared.policy_tags import normalize_policy_tags, user_tags
 from shared.teardown_scan import live_fabric_workspaces_for_teardown
 from shared.runtime_paths import DATA_DIR, state_dir
 from shared.hosted import HOSTED, install_hosted_routes, shutdown_auth, restore_azure_auth_cache, seal_azure_auth_cache, touch_hosted_activity
@@ -691,6 +692,20 @@ def _validate_safe_name(v: str, field_name: str) -> str:
     return v
 
 class DeployRequest(BaseModel):
+    network_mode: Literal["auto", "public", "private"] = Field(
+        default="public", validation_alias=AliasChoices("network_mode", "networkMode")
+    )
+    private_vnet_prefix: str = ""
+    expected_ssh_source_ip: str = Field(default="", exclude=True, max_length=15)
+    private_ssh_public_key: str = Field(default="", max_length=4096)
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_network_mode(cls, data):
+        if isinstance(data, dict) and "networkMode" in data and "network_mode" in data and data["networkMode"] != data["network_mode"]:
+            raise ValueError("Conflicting network modes")
+        return data
+
     resource_group_name: str = ""
     location: str = "eastus"
     admin_security_group: str = ""
@@ -844,9 +859,47 @@ def _apply_reseed_data(req: DeployRequest) -> None:
     req.skip_hds_pipelines = False
 
 
-def _ensure_deployment_policy_tags(req: DeployRequest) -> None:
-    """Mutate a deploy request so stored config and launched process carry required policy tags."""
-    req.tags = normalize_policy_tags(req.tags)
+def _private_preflight(req: DeployRequest, request: Request, *, starting: bool = False) -> dict:
+    config = req.model_dump()
+    try:
+        validate_private_batch(config)
+        if HOSTED:
+            # Only the authenticated gateway can supply this header. Never use sandbox egress.
+            peers = request.headers.getlist("x-hls-operator-ip") if request else []
+            if len(peers) != 1:
+                raise ValueError("The hosted gateway could not identify one operator IPv4 for SSH.")
+            source = public_ipv4(peers[0])
+        else:
+            if not request or not request.client or request.client.host not in ("127.0.0.1", "::1"):
+                raise ValueError("Open the local orchestrator on localhost to detect your public SSH source.")
+            source = local_operator_ip()
+        if starting and req.expected_ssh_source_ip != source:
+            raise ValueError("SSH source missing or changed. Run preflight again and review the detected IPv4.")
+        from activities.private_runner import check_target
+        from activities.private_batch import check_fabric_target
+        check_target(config)
+        check_fabric_target(config)
+    except (ValueError, RuntimeError) as exc:
+        reason = str(exc)
+        allowed = False
+    else:
+        reason = "New private batch deployment. Use the runner logs for sign-in and gateway setup."
+        allowed = True
+    decision = {"requested": "private", "resolved": "private", "allowed": allowed, "reason": reason}
+    if allowed:
+        decision["ssh_source_ip"] = source
+    return decision
+
+
+async def _require_public_deployment(config: dict) -> dict:
+    """Never trust a saved preflight result: add-on checks can register providers."""
+    decision = await asyncio.to_thread(
+        resolve_network_mode, config["network_mode"], config["expected_subscription_id"],
+        config["expected_tenant_id"], deployment_groups(config),
+    )
+    if not permits_public(config["network_mode"], decision):
+        raise HTTPException(422, f"Network mode: {decision['requested']} -> {decision['resolved']}. {decision['reason']}")
+    return decision
 
 
 def now_iso():
@@ -1370,11 +1423,22 @@ async def _run_teardown(instance_id: str, req: TeardownRequest):
 
 
 @app.post("/api/deploy/preflight")
-async def run_preflight(req: DeployRequest):
+async def run_preflight(req: DeployRequest, request: Request = None):
     """Run prerequisite checks without starting a deployment."""
+    if req.network_mode == "private":
+        decision = await asyncio.to_thread(_private_preflight, req, request)
+        passed = decision["allowed"]
+        return func_response({
+            "passed": passed, "network_mode": decision,
+            "checks": [{"name": "Private batch", "status": "pass" if passed else "fail", "detail": decision["reason"]}],
+            "failures": [] if passed else [decision["reason"]], "warnings": [],
+        }, 200 if passed else 422)
     from activities.invoke_powershell import run_preflight as _run_preflight
     loop = asyncio.get_event_loop()
     result = await loop.run_in_executor(None, _run_preflight, req.model_dump())
+    if not permits_public(req.network_mode, result.get("network_mode")):
+        result["passed"] = False
+        return func_response(result, 422)
     from activities.addons import preflight as addon_preflight
     checks = await asyncio.to_thread(addon_preflight, req.model_dump())
     result["checks"].extend(checks)
@@ -1487,6 +1551,8 @@ async def start_addons(instance_id: str, body: dict):
     deployment["runtimeStatus"] = "Pending"
     save_state()
     try:
+        await _require_public_deployment(config)
+        config["tags"] = normalize_policy_tags(config["tags"])
         checks = await asyncio.to_thread(addon_preflight, config)
         failures = [c["message"] for c in checks if c["status"] == "fail"]
         if failures:
@@ -1927,18 +1993,31 @@ def _apply_prior_success_skips(req: DeployRequest):
 
 
 @app.post("/api/deploy/start")
-async def start_deploy(req: DeployRequest):
+async def start_deploy(req: DeployRequest, request: Request = None):
     from activities.addons import preflight as addon_preflight
-    checks = await asyncio.to_thread(addon_preflight, req.model_dump())
-    failures = [c["message"] for c in checks if c["status"] == "fail"]
-    if failures:
-        raise HTTPException(422, "; ".join(failures))
+    private = req.network_mode == "private"
+    estate = {req.resource_group_name.lower(), req.fabric_workspace_name.lower()} - {""}
+    for previous in deployments.values():
+        cs = previous.get("customStatus") or {}
+        prior = cs.get("deployConfig") or {}
+        if prior.get("network_mode") == "private" and _estate_names(cs) & estate and not private:
+            raise HTTPException(409, "Do not reuse a private deployment for a public run. Choose new names.")
+    if private:
+        network = await asyncio.to_thread(_private_preflight, req, request, starting=True)
+        if not network["allowed"]:
+            raise HTTPException(422, network["reason"])
+    else:
+        network = await _require_public_deployment(req.model_dump())
+        checks = await asyncio.to_thread(addon_preflight, req.model_dump())
+        failures = [c["message"] for c in checks if c["status"] == "fail"]
+        if failures:
+            raise HTTPException(422, "; ".join(failures))
     _apply_scaffolding_only(req)
     _apply_reseed_data(req)
     # Continue-from-failure uses the exact failed source run. Default starts keep
     # the older auto-resume behavior: skip safe successes from the latest failed
     # deployment with the same workspace or resource group.
-    if not req.phase7_only:
+    if not private and not req.phase7_only:
         if req.continue_from_instance_id:
             source_deploy = deployments.get(req.continue_from_instance_id)
             if not source_deploy:
@@ -1953,7 +2032,7 @@ async def start_deploy(req: DeployRequest):
     # Auto-resume may update reuse/skip fields; explicit zero-data or reseed mode wins.
     _apply_scaffolding_only(req)
     _apply_reseed_data(req)
-    _ensure_deployment_policy_tags(req)
+    req.tags = user_tags(req.tags) if private else normalize_policy_tags(req.tags)
     if req.skip_fhir and not req.skip_dicom:
         req.skip_dicom = True
         logger.warning("SkipFhir implies SkipDicom because DICOM loading requires a FHIR endpoint")
@@ -2005,6 +2084,8 @@ async def start_deploy(req: DeployRequest):
     phase_label = "P" + "".join(str(m) for m in milestones)
 
     instance_id = f"{phase_label}-{timestamp}"
+    if private:
+        instance_id += "-" + uuid.uuid4().hex[:8]
     deployment = {
         "instanceId": instance_id,
         "name": "deploy_all_orchestrator",
@@ -2026,6 +2107,7 @@ async def start_deploy(req: DeployRequest):
             "capacityResourceGroup": req.capacity_resource_group,
             "capacitySubscriptionId": req.capacity_subscription_id,
             "pauseCapacityAfterDeploy": req.pause_capacity_after_deploy,
+            "networkMode": network,
             "continuedFrom": req.continue_from_instance_id,
             "links": {
                 "azurePortal": f"https://portal.azure.com/#@/resource/subscriptions//resourceGroups/{req.resource_group_name}" if req.resource_group_name else "",
@@ -2038,11 +2120,17 @@ async def start_deploy(req: DeployRequest):
         },
         "output": None,
     }
+    for previous in deployments.values():
+        cs = previous.get("customStatus") or {}
+        if (previous.get("runtimeStatus") in {"Running", "Pending"} and _estate_names(cs) & estate
+                and (private or (cs.get("deployConfig") or {}).get("network_mode") == "private")):
+            raise HTTPException(409, "Another deployment is active for this private target.")
     deployments[instance_id] = deployment
     save_state()
     record_deployment_form_history(deployment)
     # Run deployment in background
-    _create_logged_task(_run_deploy(instance_id, req), name=f"deploy:{instance_id}")
+    run = _run_private_deploy if private else _run_deploy
+    _create_logged_task(run(instance_id, req), name=f"deploy:{instance_id}")
 
     logger.info("Deployment started: %s (workspace=%s, rg=%s)",
                 instance_id, req.fabric_workspace_name, req.resource_group_name)
@@ -2207,6 +2295,64 @@ async def get_health(deep: bool = False):
         "deployments": live["deployments"],
         "checkedAt": now_iso(),
     }
+
+
+async def _run_private_deploy(instance_id: str, req: DeployRequest):
+    """Only the connected runner can validate the restricted data workspace."""
+    from activities.private_runner import run_private
+
+    deployment = deployments[instance_id]
+    status = deployment["customStatus"]
+    loop = asyncio.get_running_loop()
+    started = time.monotonic()
+
+    def cancelled():
+        return deployment["runtimeStatus"] == "Terminated"
+
+    def progress(detail):
+        if deployment["runtimeStatus"] != "Running":
+            return
+        status.update(currentPhase="Private batch", detail=detail)
+        status["logs"].append({"timestamp": now_iso(), "level": "info", "phase": "Private batch", "message": detail})
+        deployment["lastUpdatedTime"] = now_iso()
+        touch_hosted_activity()
+        save_state()
+
+    status["totalPhases"] = 1
+    progress("Preparing the dedicated network and private jump box.")
+    try:
+        resources = await asyncio.to_thread(
+            run_private, {**req.model_dump(), "instance_id": instance_id},
+            lambda detail: loop.call_soon_threadsafe(progress, detail), cancelled,
+            operator_ip=status["networkMode"]["ssh_source_ip"],
+        )
+        if cancelled():
+            return
+        deployment["runtimeStatus"] = "Completed"
+        status.update(status="succeeded", currentPhase="Deployment Complete", completedPhases=1,
+                      resources=resources, validatedAt=now_iso(), detail="Private batch validation passed in the runner.")
+        deployment["output"] = {"status": "succeeded", "phases": [{"phase": "Private batch", "status": "succeeded"}],
+                                "resources": resources}
+    except Exception as exc:
+        if cancelled():
+            status["detail"] = f"Cancellation cleanup: {exc}"
+        else:
+            message = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else "Private runner failed. Check Azure deployment operations."
+            deployment["runtimeStatus"] = "Failed"
+            status.update(status="failed", detail=message)
+            deployment["output"] = {"status": "failed", "phases": [{"phase": "Private batch", "status": "failed",
+                                     "detail": message}], "resources": {}}
+    finally:
+        if req.pause_capacity_after_deploy:
+            try:
+                await asyncio.to_thread(_pause_capacity_sync, req.capacity_subscription_id,
+                                        req.capacity_resource_group, req.capacity_name)
+                status["capacityPaused"] = True
+            except Exception as exc:
+                status["capacityPauseError"] = str(exc)
+        status["durationSeconds"] = round(time.monotonic() - started, 1)
+        deployment["lastUpdatedTime"] = now_iso()
+        save_state()
 
 
 async def _run_deploy(instance_id: str, req: DeployRequest):
@@ -2579,6 +2725,8 @@ async def _run_deploy(instance_id: str, req: DeployRequest):
 async def get_status(instance_id: str):
     if instance_id not in deployments:
         raise HTTPException(404, "Instance not found")
+    if ((deployments[instance_id].get("customStatus") or {}).get("deployConfig") or {}).get("network_mode") == "private":
+        return deployments[instance_id]
     _backfill_links_from_logs(instance_id, deployments[instance_id])
     _backfill_successful_steps_from_state_tracking(instance_id, deployments[instance_id])
     if _normalize_successful_deployment_progress(instance_id, deployments[instance_id]):
@@ -2671,6 +2819,8 @@ async def validate_deployment(instance_id: str):
     if instance_id not in deployments:
         raise HTTPException(404, "Instance not found")
     cs = deployments[instance_id].get("customStatus", {})
+    if (cs.get("deployConfig") or {}).get("network_mode") == "private":
+        raise HTTPException(409, "Private validation runs only inside the deployment VNet.")
     deploy_config = effective_validation_config(cs.get("deployConfig") or {})
     loop = asyncio.get_event_loop()
     resources = await loop.run_in_executor(None, _get_deployed_resources_sync, cs.get("workspaceName", ""), cs.get("resourceGroupName", ""))
@@ -4207,7 +4357,7 @@ if __name__ == "__main__":
     logger.info("Starting local dev server on http://localhost:7071")
     logger.info("This calls real Azure/Fabric APIs using your current az login credentials")
     try:
-        uvicorn.run(app, host="0.0.0.0", port=7071, log_level="info", timeout_graceful_shutdown=3)
+        uvicorn.run(app, host="0.0.0.0", port=7071, log_level="info", timeout_graceful_shutdown=3, proxy_headers=False)
     except KeyboardInterrupt:
         logger.info("Server stopped by user (Ctrl+C)")
     except SystemExit:

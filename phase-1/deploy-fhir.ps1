@@ -32,6 +32,8 @@ param (
     [switch]$ExportOnly,
     [ValidatePattern('^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$')][string]$ExportContainerName = "fhir-export",
     [string]$ExpectedSubscriptionId = "",
+    [string]$ExpectedTenantId = "",
+    [ValidateSet('auto','public','private')][string]$NetworkMode = 'public',
     [string]$DeploymentPython = ""
 )
 
@@ -71,8 +73,30 @@ $env:PYTHONIOENCODING = "utf-8"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-# Prevent interactive `az` extension-install prompts from hanging the orchestrator
-# (which runs pwsh with -NonInteractive — any prompt = infinite hang). See #fix-2.
+# Check the CLI target before any context changes, export or storage access.
+. (Join-Path $PSScriptRoot '../utilities/network-mode.ps1')
+if (-not $ExpectedSubscriptionId -and $NetworkMode -ne 'private') {
+    $ExpectedSubscriptionId = az account show --query id -o tsv 2>$null
+}
+$network = Resolve-HlsNetworkMode -NetworkMode $NetworkMode -SubscriptionId $ExpectedSubscriptionId `
+    -TenantId $ExpectedTenantId -ResourceGroupName $ResourceGroupName
+$privateMode = $NetworkMode -eq 'private'
+$privateVnetId = if ($privateMode) { $env:HLS_PRIVATE_VNET_ID } else { '' }
+if ($privateMode -ne ($env:HLS_PRIVATE_DEPLOYMENT -eq '1') -or $privateMode -ne ($network.resolved -eq 'private')) {
+    throw 'Private FHIR deployment requires explicit private mode in the authorized runner.'
+}
+if ($privateMode) {
+    if ([string]::IsNullOrWhiteSpace($privateVnetId) -or
+        -not $env:HLS_PRIVATE_WORKSPACE_ID -or [guid]$env:HLS_PRIVATE_WORKSPACE_ID -eq [guid]::Empty -or
+        -not $env:HLS_PRIVATE_WORKSPACE_PRINCIPAL_ID -or [guid]$env:HLS_PRIVATE_WORKSPACE_PRINCIPAL_ID -eq [guid]::Empty) {
+        throw 'Private FHIR deployment requires the runner VNet, data workspace and workspace identity.'
+    }
+    if ($Tags['SecurityControl'] -eq 'Ignore') { throw 'Private deployments cannot bypass security policy.' }
+    if ($SourceResourceGroup) { throw 'Private deployments cannot clone another resource group.' }
+}
+$Tags = Get-HlsDeploymentTags -Tags $Tags -ResolvedMode $network.resolved
+
+# Prevent interactive `az` extension-install prompts from hanging the orchestrator.
 $null = az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors 2>$null
 
 function ConvertTo-StrictIntFromCliOutput {
@@ -106,20 +130,9 @@ function ConvertTo-StrictIntFromCliOutput {
 
 
 $script:DeploymentSubscriptionId = $ExpectedSubscriptionId
-if ($script:DeploymentSubscriptionId) {
-    az account set --subscription $script:DeploymentSubscriptionId 2>$null
-    try { Set-AzContext -SubscriptionId $script:DeploymentSubscriptionId -ErrorAction SilentlyContinue | Out-Null } catch { }
-} else {
-    try {
-        $azContext = Get-AzContext -ErrorAction SilentlyContinue
-        if ($azContext -and $azContext.Subscription -and $azContext.Subscription.Id) {
-            $script:DeploymentSubscriptionId = $azContext.Subscription.Id
-        }
-    } catch { }
-    if (-not $script:DeploymentSubscriptionId) {
-        $script:DeploymentSubscriptionId = (az account show --query id -o tsv 2>$null)
-    }
-}
+az account set --subscription $script:DeploymentSubscriptionId 2>$null
+if ($LASTEXITCODE -ne 0) { throw "Cannot select the subscription checked by network policy." }
+try { Set-AzContext -SubscriptionId $script:DeploymentSubscriptionId -ErrorAction SilentlyContinue | Out-Null } catch { }
 
 function Use-DeploymentAzSubscription {
     if ($script:DeploymentSubscriptionId) {
@@ -384,6 +397,7 @@ function Invoke-AcrBuildWithTagVerification {
     $startedUtc = (Get-Date).ToUniversalTime()
 
     $buildArgs = @("acr", "build", "--registry", $Registry, "--image", "${Repository}:${Tag}", $ContextPath)
+    if ($privateMode) { $buildArgs += @('--agent-pool', 'hlsbuild') }
     if ($NoLogs) { $buildArgs += "--no-logs" }
     az @buildArgs 2>$ErrorLog
     $buildExitCode = $LASTEXITCODE
@@ -412,6 +426,29 @@ function Invoke-AcrBuildWithTagVerification {
 
     Write-Host "  ✗ Image ${Repository}:${Tag} was not published after ACR command failure" -ForegroundColor Red
     exit $buildExitCode
+}
+
+function Assert-FhirNetworkProfile {
+    param([Parameter(Mandatory)]$Outputs)
+
+    if ([string]$Outputs.privateVnetId.value -ne $privateVnetId) {
+        throw 'The existing FHIR infrastructure uses a different network. Use a new resource group.'
+    }
+    if (-not $privateMode) { return }
+    if ($Outputs.fabricWorkspaceId.value -ne $env:HLS_PRIVATE_WORKSPACE_ID -or
+        $Outputs.fabricWorkspacePrincipalId.value -ne $env:HLS_PRIVATE_WORKSPACE_PRINCIPAL_ID) {
+        throw 'The private FHIR infrastructure is bound to a different workspace identity.'
+    }
+    $state = az storage account show --resource-group $ResourceGroupName --name $Outputs.storageAccountName.value `
+        --query '{rules:networkRuleSet,sharedKey:allowSharedKeyAccess}' -o json | ConvertFrom-Json
+    $rules = $state.rules
+    $workspaceRule = "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/Fabric/providers/Microsoft.Fabric/workspaces/$env:HLS_PRIVATE_WORKSPACE_ID"
+    if ($LASTEXITCODE -ne 0 -or $state.sharedKey -ne $false -or $rules.defaultAction -ne 'Deny' -or
+        $rules.bypass -ne 'AzureServices' -or $rules.ipRules -or $rules.virtualNetworkRules -or
+        $rules.resourceAccessRules.Count -ne 1 -or $rules.resourceAccessRules[0].resourceId -ne $workspaceRule -or
+        $rules.resourceAccessRules[0].tenantId -ne $ExpectedTenantId) {
+        throw 'Storage must deny other networks and allow the trusted data workspace. Private deployment stopped.'
+    }
 }
 
 function Ensure-FhirStorageNetworkAccess {
@@ -493,6 +530,12 @@ function Invoke-FhirExport {
     # Covers POST-LOADER, POST-DICOM, InfraOnly catch-up, and Step 8 exports.
     Invoke-DemoFhirEnrichment -FhirServiceUrl $FhirServiceUrl
 
+    if ($privateMode) {
+        # The private template already sets the export target and grants the FHIR identity access.
+        $exportStorageName = $storageAccountName
+        $null = az storage container create --name $ExportContainerName --account-name $exportStorageName --auth-mode login
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot access the private FHIR export container.' }
+    } else {
     # Detect storage account
     Use-DeploymentAzSubscription
     Write-Host "  Detecting storage account in $ResourceGroupName..." -ForegroundColor Gray
@@ -551,6 +594,8 @@ function Invoke-FhirExport {
     } else {
         Write-Host "  ⚠ FHIR service has no managed identity — RBAC assignment skipped" -ForegroundColor Yellow
         Write-Host "    Export may fail if the FHIR service can't write to storage" -ForegroundColor DarkGray
+    }
+
     }
 
     # Trigger $export
@@ -665,9 +710,17 @@ function Invoke-FhirExport {
 if ($ExportOnly) {
     $ScriptDir = Split-Path -Parent $PSScriptRoot
     Use-DeploymentAzSubscription
-    $service = az resource list -g $ResourceGroupName --resource-type 'Microsoft.HealthcareApis/workspaces/fhirservices' --query '[0].id' -o tsv
-    if ($LASTEXITCODE -ne 0 -or -not $service) { throw 'Existing FHIR service not found for export-only operation.' }
-    $url = az resource show --ids $service --api-version 2022-06-01 --query properties.authenticationConfiguration.audience -o tsv
+    if ($privateMode) {
+        $existing = az deployment group show -g $ResourceGroupName -n fhir-infra --query properties.outputs -o json | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or -not $existing) { throw 'Private FHIR infrastructure missing for export.' }
+        Assert-FhirNetworkProfile -Outputs $existing
+        $storageAccountName = $existing.storageAccountName.value
+        $url = $existing.fhirServiceUrl.value
+    } else {
+        $service = az resource list -g $ResourceGroupName --resource-type 'Microsoft.HealthcareApis/workspaces/fhirservices' --query '[0].id' -o tsv
+        if ($LASTEXITCODE -ne 0 -or -not $service) { throw 'Existing FHIR service not found for export-only operation.' }
+        $url = az resource show --ids $service --api-version 2022-06-01 --query properties.authenticationConfiguration.audience -o tsv
+    }
     if ($LASTEXITCODE -ne 0 -or $url -notmatch '^https://[^/]+\.fhir\.azurehealthcareapis\.com/?$') { throw 'Existing AHDS FHIR service endpoint could not be resolved from authenticationConfiguration.audience.' }
     if (-not (Invoke-FhirExport -ResourceGroupName $ResourceGroupName -FhirServiceUrl $url -ExportContainerName $ExportContainerName)) {
         throw 'Export-only operation did not complete.'
@@ -683,6 +736,10 @@ $tagsParamContent = @{
     '`$schema' = 'https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#'
     contentVersion = '1.0.0.0'
     parameters = @{ resourceTags = @{ value = if ($Tags.Count -gt 0) { $Tags } else { @{} } } }
+}
+if ($privateMode) {
+    $tagsParamContent.parameters.privateVnetId = @{ value = $privateVnetId }
+    $tagsParamContent.parameters.location = @{ value = $Location }
 }
 $tagsParamContent | ConvertTo-Json -Depth 5 | Set-Content $tagsParamFile -Encoding utf8
 $tagsParamRef = "@$tagsParamFile"
@@ -736,6 +793,7 @@ $fhirDeployment = az deployment group show `
 
 if ($LASTEXITCODE -eq 0 -and $fhirDeployment) {
     $fhirJson = $fhirDeployment | ConvertFrom-Json
+    Assert-FhirNetworkProfile -Outputs $fhirJson
     $fhirServiceUrl = $fhirJson.fhirServiceUrl.value
     $storageAccountName = $fhirJson.storageAccountName.value
     $containerName = $fhirJson.containerName.value
@@ -817,6 +875,10 @@ if (-not $infraExists) {
     }
 
     $bicepParams = @("--parameters", "adminGroupObjectId=$adminGroupObjectId", "--parameters", "location=$Location", "--parameters", $tagsParamRef)
+    if ($privateMode) {
+        $bicepParams += @("--parameters", "fabricWorkspaceId=$env:HLS_PRIVATE_WORKSPACE_ID",
+            "fabricWorkspacePrincipalId=$env:HLS_PRIVATE_WORKSPACE_PRINCIPAL_ID")
+    }
     if ($SkipFhir) {
         $bicepParams += @("--parameters", "deployFhirService=false")
     }
@@ -833,7 +895,7 @@ if (-not $infraExists) {
         $fhirInfraStr = $fhirInfra -join "`n"
 
         # RoleAssignmentExists is non-fatal — the resources were created, just the RBAC already existed
-        if ($fhirInfraStr -match 'RoleAssignmentExists') {
+        if (-not $privateMode -and $fhirInfraStr -match 'RoleAssignmentExists') {
             Write-Host "  ⚠ Bicep reported RoleAssignmentExists (non-fatal — role already assigned)" -ForegroundColor Yellow
             Write-Host "  Fetching deployment outputs..." -ForegroundColor Gray
             $fhirInfra = az deployment group show `
@@ -877,6 +939,7 @@ if (-not $infraExists) {
     }
 
     $fhirJson = $fhirInfra | ConvertFrom-Json
+    Assert-FhirNetworkProfile -Outputs $fhirJson
     $fhirServiceUrl = $fhirJson.fhirServiceUrl.value
     $storageAccountName = $fhirJson.storageAccountName.value
     $containerName = $fhirJson.containerName.value
@@ -891,7 +954,9 @@ if (-not $infraExists) {
     Write-Host "  Blob Container: $containerName"
 }
 
-Ensure-FhirStorageNetworkAccess -ResourceGroup $ResourceGroupName -StorageAccountName $storageAccountName
+if (-not $privateMode -and $network.resolved -eq 'public') {
+    Ensure-FhirStorageNetworkAccess -ResourceGroup $ResourceGroupName -StorageAccountName $storageAccountName
+}
 
 if ($InfraOnly) {
     Write-Host ""
@@ -921,6 +986,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $existingJson = $existingInfra | ConvertFrom-Json
+if ([string]$existingJson.privateVnetId.value -ne $privateVnetId) {
+    throw 'The container registry deployment uses a different network.'
+}
 $acrName = $existingJson.acrName.value
 $acrLoginServer = $existingJson.acrLoginServer.value
 $containerName = "synthea-output"
@@ -1078,6 +1146,7 @@ if ($UseCachedSynthea) {
     if ($LASTEXITCODE -ne 0) { throw "Could not upload canonical fixture manifest." }
     Write-Host "  ✓ Canonical fixture bundles and manifest uploaded" -ForegroundColor Green
 } else {
+    if (-not $privateMode) {
     # Pre-flight: Verify the Masimo emulator is running (new patients need active device telemetry)
     Write-Host "  Checking Masimo emulator status..." -ForegroundColor DarkGray
     $emulatorState = az container show --resource-group $ResourceGroupName --name masimo-emulator-grp `
@@ -1094,6 +1163,7 @@ if ($UseCachedSynthea) {
         Write-Host "    Run phase-1/deploy.ps1 first to create the emulator container" -ForegroundColor Yellow
     }
     Write-Host ""
+    }
 
     Write-Host "Generating $PatientCount synthetic patients for Atlanta, GA..."
     Write-Host "This may take 15-30 minutes..." -ForegroundColor Yellow
@@ -1652,8 +1722,9 @@ if ($SkipFhirExport) {
     $stAcct = $null
     try {
         Use-DeploymentAzSubscription
-        $stAcct = az storage account list -g $ResourceGroupName `
-            --query "[?kind=='StorageV2'].name | [0]" -o tsv 2>$null
+        $stAcct = if ($privateMode) { $storageAccountName } else {
+            az storage account list -g $ResourceGroupName --query "[?kind=='StorageV2'].name | [0]" -o tsv 2>$null
+        }
         Write-Host "  Storage account: $stAcct" -ForegroundColor DarkGray
         if ($stAcct) {
             $existingExport = az storage blob list --container-name "fhir-export" `

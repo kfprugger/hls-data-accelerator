@@ -2,6 +2,8 @@ import { Alert, Box, Button, Card, CardHeader, Chip, Typography } from "@mui/mat
 import { CancelOutlined, CheckCircleOutlined, ContentPaste, OpenInNew, Sync, WarningAmber } from "@mui/icons-material";
 import { makeStyles } from "@griffel/react";
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import { useDeploymentDraft } from "../DeploymentDraft";
 
 
 import { useAppState } from "../AppState";
@@ -99,6 +101,7 @@ function copy(text: string) {
 
 export function Preflight() {
     const styles = useStyles();
+    const { draft } = useDeploymentDraft();
     const { authContext, authContextLoading, refreshAuthContext, subscriptions, capacities, selectedSubscription, } = useAppState();
     const [refreshing, setRefreshing] = useState(false);
     const cliOk = !!authContext?.cli.installed && !!authContext?.cli.loggedIn;
@@ -135,6 +138,8 @@ export function Preflight() {
           <Typography component="div" variant="h5">Deployment Preflight</Typography>
           <Typography style={{ color: "var(--m3-colorNeutralForeground2)", marginTop: "8px" }} component="div" variant="body2">
             Validate Azure CLI, Az PowerShell, tenant/subscription alignment, and Fabric discovery before starting a deployment.
+            {" "}This page checks your Azure context only. To check the network prerequisites for {draft?.config.network_mode ?? "public"},
+            go to <Link to="/deploy">Deploy</Link> and select Validate.
           </Typography>
         </div>
         <div className={styles.actionRow}>

@@ -11,6 +11,11 @@ param storageAccountName string = 'stfhir${uniqueString(resourceGroup().id)}'
 param adminGroupObjectId string = ''
 param resourceTags object = {}
 param deployFhirService bool = true
+param privateVnetId string = ''
+param fabricWorkspaceId string = ''
+param fabricWorkspacePrincipalId string = ''
+
+var privateMode = !empty(privateVnetId)
 
 // Storage Account for Synthea output (ADLS Gen 2 with Hierarchical Namespace)
 resource storageAccount 'Microsoft.Storage/storageAccounts@2023-01-01' = {
@@ -26,10 +31,18 @@ resource storageAccount 'Microsoft.Storage/storageAccounts@2023-01-01' = {
     supportsHttpsTrafficOnly: true
     minimumTlsVersion: 'TLS1_2'
     isHnsEnabled: true  // Enables ADLS Gen 2 (Hierarchical Namespace)
-    allowSharedKeyAccess: true  // Required for some operations
+    allowSharedKeyAccess: !privateMode
+    // AHDS $export requires selected networks with the trusted-service exception.
+    publicNetworkAccess: privateMode ? 'Enabled' : null
     networkAcls: {
-      defaultAction: 'Allow'
+      defaultAction: privateMode ? 'Deny' : 'Allow'
       bypass: 'AzureServices'
+      resourceAccessRules: privateMode ? [
+        {
+          tenantId: subscription().tenantId
+          resourceId: '/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/Fabric/providers/Microsoft.Fabric/workspaces/${fabricWorkspaceId}'
+        }
+      ] : null
     }
   }
 }
@@ -72,7 +85,9 @@ resource healthWorkspace 'Microsoft.HealthcareApis/workspaces@2023-11-01' = {
   name: workspaceName
   location: location
   tags: resourceTags
-  properties: {}
+  properties: {
+    publicNetworkAccess: privateMode ? 'Disabled' : null
+  }
 }
 
 // FHIR Service (R4)
@@ -86,6 +101,7 @@ resource fhirService 'Microsoft.HealthcareApis/workspaces/fhirservices@2023-11-0
     type: 'SystemAssigned'
   }
   properties: {
+    publicNetworkAccess: privateMode ? 'Disabled' : null
     authenticationConfiguration: {
       authority: '${environment().authentication.loginEndpoint}${subscription().tenantId}'
       audience: 'https://${workspaceName}-${fhirServiceName}.fhir.azurehealthcareapis.com'
@@ -101,6 +117,37 @@ resource fhirService 'Microsoft.HealthcareApis/workspaces/fhirservices@2023-11-0
       storageAccountName: storageAccountName
     }
   }
+}
+
+module storageEndpoints 'private-endpoint.bicep' = [for service in ['blob', 'dfs']: if (privateMode) {
+  name: 'pe-fhir-${service}'
+  params: {
+    name: 'pe-fhir-${service}'
+    location: location
+    privateVnetId: privateVnetId
+    targetId: storageAccount.id
+    groupId: service
+    zones: ['privatelink.${service}.core.windows.net']
+    resourceTags: resourceTags
+  }
+}]
+
+// Create the endpoint after the service so AHDS registers its DNS record.
+module healthEndpoint 'private-endpoint.bicep' = if (privateMode) {
+  name: 'pe-ahds'
+  params: {
+    name: 'pe-ahds'
+    location: location
+    privateVnetId: privateVnetId
+    targetId: healthWorkspace.id
+    groupId: 'healthcareworkspace'
+    zones: [
+      'privatelink.azurehealthcareapis.com'
+      'privatelink.dicom.azurehealthcareapis.com'
+    ]
+    resourceTags: resourceTags
+  }
+  dependsOn: [fhirService]
 }
 
 // ============================================
@@ -137,6 +184,17 @@ resource storageBlobContributorRole 'Microsoft.Authorization/roleAssignments@202
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe') // Storage Blob Data Contributor
     principalId: adminGroupObjectId
     principalType: 'Group'
+  }
+}
+
+// Trusted workspace access grants a network path. The workspace identity also needs data-plane RBAC.
+resource workspaceBlobContributor 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (privateMode) {
+  name: guid(storageAccount.id, fabricWorkspacePrincipalId, 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
+  scope: storageAccount
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
+    principalId: fabricWorkspacePrincipalId
+    principalType: 'ServicePrincipal'
   }
 }
 
@@ -218,7 +276,7 @@ resource fhirMiStorageBlobContributor 'Microsoft.Authorization/roleAssignments@2
   scope: storageAccount
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe') // Storage Blob Data Contributor
-    principalId: deployFhirService ? fhirService.identity.principalId : 'fhirServicePlaceholderPrincipal'
+    principalId: deployFhirService ? fhirService!.identity.principalId : 'fhirServicePlaceholderPrincipal'
     principalType: 'ServicePrincipal'
   }
 }
@@ -233,3 +291,6 @@ output exportContainerName string = fhirExportContainer.name
 output aciIdentityId string = aciIdentity.id
 output aciIdentityPrincipalId string = aciIdentity.properties.principalId
 output aciIdentityClientId string = aciIdentity.properties.clientId
+output privateVnetId string = privateVnetId
+output fabricWorkspaceId string = fabricWorkspaceId
+output fabricWorkspacePrincipalId string = fabricWorkspacePrincipalId

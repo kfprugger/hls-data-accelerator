@@ -1,26 +1,33 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Alert, Box, Button, Card, Chip, CircularProgress, LinearProgress, Stack, Step, StepButton, Stepper, Typography } from '@mui/material';
-import { errorMessageFromBody, type DeploymentConfig } from '../api';
+import { canDeployNetwork, errorMessageFromBody, type DeploymentConfig, type NetworkDecision } from '../api';
 import { useAppState } from '../AppState';
 
 interface Check { name: string; status: string; message?: string; detail?: string; suggestedRegion?: string }
-interface Result { passed: boolean; checks: Check[]; failures: string[] }
+interface Result { passed: boolean; checks: Check[]; failures: string[]; network_mode?: NetworkDecision }
 const steps = ['Connect', 'Configure', 'Validate', 'Review', 'Deploy'];
 const connect = () => window.dispatchEvent(new Event('hls-open-authentication'));
 
-function TargetReview({ config }: { config: DeploymentConfig }) {
+function TargetReview({ config, decision }: { config: DeploymentConfig; decision?: NetworkDecision }) {
   const target = {
     Tenant: config.expected_tenant_id,
     Subscription: config.expected_subscription_id,
     'Resource group': config.resource_group_name,
     Region: config.location,
+    'Requested network mode': config.network_mode,
+    ...(config.network_mode === 'private' ? {
+      'Dedicated VNet': config.private_vnet_prefix,
+      'Only allowed SSH source (TCP 22)': decision?.ssh_source_ip ? `${decision.ssh_source_ip}/32` : 'Run preflight',
+      'Data path': 'Clinical and imaging batch only. Separate reporting workspace and VNet gateway.',
+    } : {}),
+    'Network validation': decision ? `${decision.resolved} — ${decision.reason}` : 'Not validated',
     'Fabric workspace': config.fabric_workspace_name,
     'Fabric capacity': config.capacity_name,
     'Capacity subscription': config.capacity_subscription_id,
     Patients: config.patient_count,
   };
   return <>
-    <Alert severity="info">Changes will be made in the target below, not in the hosting tenant.</Alert>
+    <Alert severity="info">Deployment targets the subscription below, not the hosting tenant.</Alert>
     {Object.entries(target).map(([label, value]) => <Box key={label}>
       <Typography variant="overline">{label}</Typography>
       <Typography sx={{ overflowWrap: 'anywhere' }}>{String(value || 'Not selected')}</Typography>
@@ -34,12 +41,13 @@ function TargetReview({ config }: { config: DeploymentConfig }) {
   </>;
 }
 
-export function GuidedDeployment({ children, config, errors, starting, onStart, onUpdateConfig }: {
+export function GuidedDeployment({ children, config, errors, starting, startError, onStart, onUpdateConfig }: {
   children: ReactNode;
   config: DeploymentConfig;
   errors: string[];
   starting: boolean;
-  onStart: () => Promise<void>;
+  startError: string;
+  onStart: (expectedSshSourceIp?: string) => Promise<void>;
   onUpdateConfig?: (patch: Partial<DeploymentConfig>) => void;
 }) {
   const { authContext } = useAppState();
@@ -59,7 +67,9 @@ export function GuidedDeployment({ children, config, errors, starting, onStart, 
   const controller = useRef<AbortController | null>(null);
   const ready = Boolean(authContext?.ready);
   const configureCompleted = step >= 2 && errors.length === 0;
-  const canDeploy = Boolean(ready && errors.length === 0 && result?.passed && validated === validationKey);
+  const decision = validated === validationKey ? result?.network_mode : undefined;
+  const networkAllowed = canDeployNetwork(config.network_mode, decision);
+  const canDeploy = Boolean(ready && errors.length === 0 && result?.passed && networkAllowed);
 
   useEffect(() => () => controller.current?.abort(), []);
   useEffect(() => {
@@ -172,12 +182,15 @@ export function GuidedDeployment({ children, config, errors, starting, onStart, 
             Checking Azure, Fabric, capacity, and add-on prerequisites…
           </Typography>
           <Typography variant="caption" sx={{ color: 'var(--m3-colorNeutralForeground2)' }}>
-            Verifying subscription access, resource providers, Entra security group, and regional model quotas.
+            {config.network_mode === 'private'
+              ? 'Checking the new resource group, private runner, jump VM size, capacity and workspace names.'
+              : 'Checking Azure Policy, subscription access, resource providers, Entra security group, and regional model quotas.'}
           </Typography>
           <LinearProgress sx={{ width: '100%', maxWidth: 420, mt: 0.5, borderRadius: 4 }} />
         </Box>
       )}
       {error && <Alert severity="error">{error}</Alert>}
+      {result?.passed && !networkAllowed && <Alert severity="error">Preflight did not approve the selected network mode. Deployment is blocked.</Alert>}
       {result?.checks.map((check, index) => {
         const msg = check.message || check.detail || '';
         const isModelQuotaFail = check.status === 'fail' && (check.name === 'Cardiology model quota' || msg.includes('DataZoneStandard'));
@@ -213,7 +226,8 @@ export function GuidedDeployment({ children, config, errors, starting, onStart, 
 
     {(step === 3 || step === 4) && <Card><Stack spacing={2}>
       <Typography variant="h6">{step === 3 ? 'Review deployment target' : 'Deploy reviewed configuration'}</Typography>
-      <TargetReview config={config} />
+      <TargetReview config={config} decision={decision} />
+      {step === 4 && startError && <Alert severity="error">{startError}</Alert>}
       {!canDeploy && <Alert severity="warning">
         Validate this exact configuration and its credentials before deploying.
         <Button onClick={() => setStep(2)}>Go to validation</Button>
@@ -226,7 +240,7 @@ export function GuidedDeployment({ children, config, errors, starting, onStart, 
             onClick={() => {
               setConfirmed(validationKey);
               setStep(4);
-              void onStart();
+              void onStart(decision?.ssh_source_ip);
             }}
           >
             {starting ? 'Starting deployment…' : 'Confirm review & deploy'}
@@ -235,7 +249,7 @@ export function GuidedDeployment({ children, config, errors, starting, onStart, 
             variant="contained"
             disabled={!canDeploy || confirmed !== validationKey || starting}
             startIcon={starting ? <CircularProgress size={18} color="inherit" /> : undefined}
-            onClick={() => void onStart()}
+            onClick={() => void onStart(decision?.ssh_source_ip)}
           >
             {starting ? 'Starting deployment…' : 'Deploy to this subscription'}
           </Button>}

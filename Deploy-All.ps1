@@ -82,7 +82,8 @@ param (
     [switch]$ReusePatients,          # Reuse existing patients — skip Synthea/Loader, keep emulator
     [switch]$ReseedData,            # Authoritatively replace FHIR data with a freshly loaded patient set
     [switch]$UseCachedSynthea,       # Generate the canonical 100-patient fixture locally
-    [hashtable]$Tags = @{},            # Resource tags (e.g. @{SecurityControl='Ignore'})
+    [hashtable]$Tags = @{},
+    [ValidateSet('auto','public','private')][string]$NetworkMode = 'public',
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][guid]$ExpectedTenantId,
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][guid]$ExpectedSubscriptionId,
     [switch]$SkipFhirExport,         # Skip FHIR $export step in Fabric Phase 1
@@ -139,11 +140,27 @@ if ($UseCachedSynthea -and $PatientCount -ne 100) {
     Write-Host "  [MODE] Cached canonical fixture fixes PatientCount at 100." -ForegroundColor Cyan
     $PatientCount = 100
 }
-# Direct PowerShell runs must enforce the same Azure Policy exemption as the orchestrator.
-$normalizedTags = @{}
-foreach ($entry in $Tags.GetEnumerator()) { $normalizedTags[$entry.Key] = $entry.Value }
-$normalizedTags["SecurityControl"] = "Ignore"
-$Tags = $normalizedTags
+if (-not $Teardown) {
+    . (Join-Path $PSScriptRoot 'utilities/network-mode.ps1')
+    $network = Resolve-HlsNetworkMode -NetworkMode $NetworkMode -SubscriptionId $ExpectedSubscriptionId `
+        -TenantId $ExpectedTenantId -ResourceGroupName $ResourceGroupName
+    $privateBatch = $network.resolved -eq 'private'
+    if ($privateBatch) {
+        if (-not ($SkipFabric -and $SkipPhase7 -and $SkipDataAgents -and $SkipOntology -and $SkipActivator -and
+            $SkipRtiPhase2 -and $RequireBronzeClinicalFhir -and $RequireBronzeImagingDicom) -or
+            $Phase2 -or $Phase3 -or $Phase4 -or $Phase5 -or $Phase7 -or $ReuseFabricRti -or $SnapshotFhirExportForDatabricks -or
+            $ScaffoldingOnly -or $ReusePatients -or $ReseedData -or $SourceResourceGroup -or $SkipHdsSource -or
+            $SkipHdsPipelines -or $SkipImaging -or $SkipDicom -or $SkipFhir -or $SkipBaseInfra -or $SkipFhirExport -or
+            $SkipQualityMeasures -or $SkipSynthea -or -not $SkipDeviceAssoc -or $RunEval) {
+            throw 'Private mode requires a fresh, batch-only deployment with clinical and imaging row checks.'
+        }
+        $script:fabricWorkspaceId = ([guid]$env:HLS_PRIVATE_WORKSPACE_ID).ToString()
+        $compact = $script:fabricWorkspaceId.Replace('-', '')
+        $script:privateApi = "https://$compact.z$($compact.Substring(0,2)).w.api.fabric.microsoft.com/v1"
+        $privateReport = Join-Path $PSScriptRoot 'orchestrator/activities/private_reporting.py'
+    }
+    $Tags = Get-HlsDeploymentTags -Tags $Tags -ResolvedMode $network.resolved
+}
 $requestedSummaryTitle = if ($Phase7) { "PHASE 7 DEPLOYMENT SUMMARY" } elseif ($Phase5) { "PHASE 5 DEPLOYMENT SUMMARY" } elseif ($Phase4) { "PHASE 4 DEPLOYMENT SUMMARY" } elseif ($Phase3) { "PHASE 3 DEPLOYMENT SUMMARY" } elseif ($Phase2) { "PHASE 2 DEPLOYMENT SUMMARY" } else { "FULL DEPLOYMENT SUMMARY" }
 $requestedSummaryPhase = if ($Phase7) { "Phase7" } elseif ($Phase5) { "Phase5" } elseif ($Phase4) { "Phase4" } elseif ($Phase3) { "Phase3" } elseif ($Phase2) { "Phase2" } else { "Phase1+2+3+4+5+6+7" }
 
@@ -556,7 +573,7 @@ function Test-Prerequisites {
             try { $fabToken = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
             finally { [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
         }
-        $fabHeaders = @{ "Authorization" = "Bearer $fabToken" }
+        $fabHeaders = @{ "Authorization" = "Bearer $fabToken"; "x-ms-fabric-skill" = "e2e-medallion-architecture" }
         $caps = Invoke-RestMethod -Uri "https://api.fabric.microsoft.com/v1/capacities" -Headers $fabHeaders
 
         if (-not [string]::IsNullOrWhiteSpace($CapacityName)) {
@@ -603,7 +620,8 @@ function Test-Prerequisites {
             $wsResp = Invoke-RestMethod -Uri "https://api.fabric.microsoft.com/v1/workspaces" -Headers $fabHeaders
             $existingWs = $wsResp.value | Where-Object { $_.displayName -eq $FabricWorkspaceName } | Select-Object -First 1
             if ($existingWs) {
-                $wsDetail = Invoke-RestMethod -Uri "https://api.fabric.microsoft.com/v1/workspaces/$($existingWs.id)" -Headers $fabHeaders
+                $detailBase = if ($privateBatch) { $script:privateApi } else { "https://api.fabric.microsoft.com/v1" }
+                $wsDetail = Invoke-RestMethod -Uri "$detailBase/workspaces/$($existingWs.id)" -Headers $fabHeaders
                 $workspaceCapacityId = $wsDetail.capacityId
             }
         } catch {}
@@ -1133,8 +1151,12 @@ function Move-FabricItemsToFolder {
 
     try {
         Write-Host "  Organizing items of type ($($ItemTypes -join ', ')) into folder '$FolderName'..." -ForegroundColor White
+        if ($privateBatch) {
+            $WorkspaceId = $script:fabricWorkspaceId
+            $FabricApiBase = $script:privateApi
+        }
         $token = Get-CachedAccessToken "https://api.fabric.microsoft.com"
-        $headers = @{ Authorization = "Bearer $token"; "Content-Type" = "application/json" }
+        $headers = @{ Authorization = "Bearer $token"; "Content-Type" = "application/json"; "x-ms-fabric-skill" = "e2e-medallion-architecture" }
 
         if (-not $WorkspaceId) {
             $ws = (Invoke-RestMethod -Uri "$FabricApiBase/workspaces" -Headers $headers -Method Get).value |
@@ -1528,13 +1550,20 @@ function Write-Phase3Diagnostics {
         }
 
         # Discover lakehouses via Fabric API
-        $fabH = @{ Authorization = "Bearer $fabToken"; "Content-Type" = "application/json" }
+        if ($privateBatch) { $FabricApiBase = $script:privateApi }
+        $fabH = @{ Authorization = "Bearer $fabToken"; "Content-Type" = "application/json"; "x-ms-fabric-skill" = "e2e-medallion-architecture" }
         $lakehouses = (Invoke-RestMethod -Uri "$FabricApiBase/workspaces/$WorkspaceId/lakehouses" -Headers $fabH).value
 
         # Helper: run a diagnostic query via python using the PS-acquired token
         function Invoke-DiagQuery {
             param([string]$Server, [string]$Database, [string]$Token, [string]$Query)
             if (-not $script:deploymentPython) { throw "Python diagnostics require orchestrator/.venv. Run .\setup-prereqs.ps1." }
+            if ($privateBatch) {
+                if ($Server -notmatch '^([a-z0-9-]+)(?:\.z[0-9a-f]{2})?\.datawarehouse\.fabric\.microsoft\.com$') {
+                    throw 'Invalid private SQL endpoint.'
+                }
+                $Server = "$($Matches[1]).z$($WorkspaceId.Substring(0,2)).datawarehouse.fabric.microsoft.com"
+            }
             # Pass the token and query via env vars so Python doesn't need to re-authenticate
             # and we avoid any string escaping issues between PS and Python
             $env:_DIAG_SQL_TOKEN = $Token
@@ -1848,6 +1877,10 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
     Invoke-Step -StepName "Phase 1: Fabric Workspace" `
         -Description "Create workspace '$FabricWorkspaceName' + assign capacity + provision identity" -Action {
 
+        if ($privateBatch) {
+            Write-Host "  Using the private workspace and identity verified by the deployment runner."
+            return
+        }
         function Get-FabricToken {
             $t = Get-CachedAccessToken "https://api.fabric.microsoft.com"
             if ($t -is [System.Security.SecureString]) {
@@ -2009,7 +2042,7 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
     }
 }
 
-if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7 -and -not $SkipHdsSource) {
+if (-not $privateBatch -and -not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7 -and -not $SkipHdsSource) {
     Start-HdsSourceDeployment -WorkspaceName $FabricWorkspaceName -WorkspaceId $script:fabricWorkspaceId
 }
 
@@ -2029,6 +2062,12 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7 -and -not
         FabricWorkspaceName = $FabricWorkspaceName
     }
     if ($SkipFabric) { $deployArgs['SkipTelemetry'] = $true }
+    if ($privateBatch) {
+        $deployArgs['NetworkMode'] = 'private'
+        $deployArgs['ExpectedTenantId'] = $ExpectedTenantId
+        $deployArgs['ExpectedSubscriptionId'] = $ExpectedSubscriptionId
+        $deployArgs['SkipEmulator'] = $true
+    }
     if ($ScaffoldingOnly) { $deployArgs['SkipEmulator'] = $true }
     if ($ScaffoldingOnly) {
         foreach ($producerName in @("masimo-emulator-grp", "synthea-generator-job", "fhir-loader-job", "dicom-loader-job", "claim-emulator-grp")) {
@@ -2065,7 +2104,7 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7 -and -not
         Write-Host "  No existing deployment found in '$ResourceGroupName'" -ForegroundColor DarkGray
     }
 
-    if ($baseInfraExists) {
+    if ($baseInfraExists -and -not $privateBatch) {
         $script:stepNumber++
         Write-Host ""
         Write-Host "  Base Azure infrastructure already exists -- skipping deployment" -ForegroundColor Green
@@ -2179,6 +2218,8 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7 -and (-no
             Write-Host ""
 
             $fhirArgs = @{
+                NetworkMode        = $network.resolved
+                ExpectedTenantId   = $ExpectedTenantId
                 ResourceGroupName  = $ResourceGroupName
                 Location           = $Location
                 AdminSecurityGroup = $AdminSecurityGroup
@@ -2225,6 +2266,8 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7 -and -not
         Write-Host ""
 
         $dicomArgs = @{
+            NetworkMode        = $network.resolved
+            ExpectedTenantId   = $ExpectedTenantId
             ResourceGroupName  = $ResourceGroupName
             Location           = $Location
             AdminSecurityGroup = $AdminSecurityGroup
@@ -2261,6 +2304,8 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7 -and -not
             return
         }
         $exportArgs = @{
+            NetworkMode        = $network.resolved
+            ExpectedTenantId   = $ExpectedTenantId
             ResourceGroupName  = $ResourceGroupName
             Location           = $Location
             AdminSecurityGroup = $AdminSecurityGroup
@@ -2355,6 +2400,9 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
     if ($SkipHdsSource) {
         Write-Host "  >>  Skipping Microsoft HDS source deployment (verified successful in continuation source)" -ForegroundColor DarkGray
     } else {
+        if ($privateBatch) {
+            Start-HdsSourceDeployment -WorkspaceName $FabricWorkspaceName -WorkspaceId $script:fabricWorkspaceId
+        }
         Emit-PhaseTransition -Phase 3 -Label "HDS Source Deployment" -StepCount 2
         Write-StepHeader -Title "Phase 3: HDS Source Deployment" `
             -Description "Await parallel Microsoft HDS/DTT v1.4.0 source deployment"
@@ -2407,7 +2455,12 @@ if (-not $Phase3 -and -not $Phase4 -and -not $Phase5 -and -not $Phase7) {
             $global:LASTEXITCODE = 0
             & "$ScriptDir/phase-2/storage-access-trusted-workspace.ps1" @hdsPipelineArgs
             Assert-LastExternalCommandSucceeded "storage-access-trusted-workspace.ps1"
-            Invoke-PostHdsRtiRefresh -WorkspaceName $FabricWorkspaceName -ResourceGroup $ResourceGroupName -DeploymentLocation $Location -ResourceTags $Tags
+            if ($privateBatch) {
+                & $script:deploymentPython $privateReport omop
+                Assert-LastExternalCommandSucceeded 'Publish private OMOP report'
+            } else {
+                Invoke-PostHdsRtiRefresh -WorkspaceName $FabricWorkspaceName -ResourceGroup $ResourceGroupName -DeploymentLocation $Location -ResourceTags $Tags
+            }
             Move-FabricNotebooksToFolder -FabricWorkspaceName $FabricWorkspaceName
 
             $omopReportDir = Join-Path $ScriptDir "phase-2\omop-research-report"
@@ -2530,7 +2583,7 @@ if (($Phase2 -or $Phase3) -and -not $SkipImaging) {
                     for ($attempt = 1; $attempt -le 8; $attempt++) {
                         try {
                             $p3Token = Get-FabricTokenLocal
-                            $headers = @{ Authorization = "Bearer $p3Token"; "Content-Type" = "application/json" }
+                            $headers = @{ Authorization = "Bearer $p3Token"; "Content-Type" = "application/json"; "x-ms-fabric-skill" = "e2e-medallion-architecture" }
                             if ($Body -ne $null) {
                                 return Invoke-RestMethod -Uri $Uri -Headers $headers -Method $Method -Body $Body -ErrorAction Stop
                             }
@@ -2552,9 +2605,14 @@ if (($Phase2 -or $Phase3) -and -not $SkipImaging) {
                     }
                 }
 
-                $p3Ws = (Invoke-P3FabricRest -Uri "$p3Base/workspaces" -Label 'List workspaces').value |
-                    Where-Object { $_.displayName -eq $FabricWorkspaceName }
-                $p3WsId = $p3Ws.id
+                if ($privateBatch) {
+                    $p3WsId = $script:fabricWorkspaceId
+                    $p3Base = $script:privateApi
+                } else {
+                    $p3Ws = (Invoke-P3FabricRest -Uri "$p3Base/workspaces" -Label 'List workspaces').value |
+                        Where-Object { $_.displayName -eq $FabricWorkspaceName }
+                    $p3WsId = $p3Ws.id
+                }
 
                 $p3Items = (Invoke-P3FabricRest -Uri "$p3Base/workspaces/$p3WsId/items?type=Lakehouse" -Label 'List Phase 3 lakehouses').value
                 $goldLh = $p3Items | Where-Object { $_.displayName -match 'gold_omop' } | Select-Object -First 1
@@ -2568,6 +2626,7 @@ if (($Phase2 -or $Phase3) -and -not $SkipImaging) {
                 throw "Phase 3 requires the Gold OMOP pipeline to have completed. Run the OMOP pipeline first."
             }
 
+            if (-not $privateBatch) {
             # The imaging agent selects agent_imaging_summary and the agent_Imaging* functions in
             # the Eventhouse. Phase 7 creates the other grounding assets; on a fresh workspace this
             # step runs first, so create the imaging ones here (idempotent).
@@ -2607,6 +2666,7 @@ if (($Phase2 -or $Phase3) -and -not $SkipImaging) {
                 -Body $cohortPublishBody `
                 -Label 'Publish imaging cohort Data Agent' | Out-Null
             Write-Host "  ✓ Imaging cohort Data Agent published" -ForegroundColor Green
+            }
 
             Write-Host ""
 
@@ -2683,8 +2743,13 @@ if (($Phase2 -or $Phase3) -and -not $SkipImaging) {
             $reportArgs = @{ FabricWorkspaceName = $FabricWorkspaceName }
             if ($ohifViewerBaseUrl) { $reportArgs['OhifViewerBaseUrl'] = $ohifViewerBaseUrl }
             $global:LASTEXITCODE = 0
-            & "$DicomToolkitPath\Deploy-ImagingReport.ps1" @reportArgs
-            Assert-LastExternalCommandSucceeded "Deploy-ImagingReport.ps1"
+            if ($privateBatch) {
+                & $script:deploymentPython $privateReport imaging --toolkit $DicomToolkitPath
+                Assert-LastExternalCommandSucceeded 'Publish private imaging report'
+            } else {
+                & "$DicomToolkitPath\Deploy-ImagingReport.ps1" @reportArgs
+                Assert-LastExternalCommandSucceeded "Deploy-ImagingReport.ps1"
+            }
             Write-Host ""
 
             # ── DIAGNOSTIC CHECKPOINT: After PBI report, before final checks ──
@@ -2717,6 +2782,7 @@ if (($Phase2 -or $Phase3) -and -not $SkipImaging) {
                         Write-Host "  ✓ Added proxy MI as Contributor on workspace (required for OneLake DFS reads)" -ForegroundColor Green
                     }
                 } else {
+                    if ($privateBatch) { throw 'Private viewer managed identity is missing.' }
                     Write-Host "  ⚠ Could not find proxy MI — viewer may not have OneLake access" -ForegroundColor Yellow
                 }
 
@@ -3676,7 +3742,7 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
             for ($attempt = 1; $attempt -le 8; $attempt++) {
                 try {
                     $token = Get-FabricTokenLocal
-                    $headers = @{ Authorization = "Bearer $token"; "Content-Type" = "application/json" }
+                    $headers = @{ Authorization = "Bearer $token"; "Content-Type" = "application/json"; "x-ms-fabric-skill" = "e2e-medallion-architecture" }
                     if ($Body -ne $null) {
                         return Invoke-RestMethod -Uri $Uri -Headers $headers -Method $Method -Body $Body -ErrorAction Stop
                     }
@@ -3708,7 +3774,7 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
             for ($attempt = 1; $attempt -le 8; $attempt++) {
                 try {
                     $token = Get-FabricTokenLocal
-                    $headers = @{ Authorization = "Bearer $token"; "Content-Type" = "application/json" }
+                    $headers = @{ Authorization = "Bearer $token"; "Content-Type" = "application/json"; "x-ms-fabric-skill" = "e2e-medallion-architecture" }
                     if ($Body -ne $null) {
                         return Invoke-WebRequest -Uri $Uri -Headers $headers -Method $Method -Body $Body -UseBasicParsing -ErrorAction Stop
                     }
@@ -3772,6 +3838,11 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
                 if (-not [string]::IsNullOrWhiteSpace($opId)) { $location = "$p5Base/operations/$opId" }
             }
             if ([string]::IsNullOrWhiteSpace($location)) { throw "$Label returned HTTP 202 without a Location or x-ms-operation-id header." }
+            if ($privateBatch) {
+                $operationUri = [uri]$location
+                if ($operationUri.AbsolutePath -notmatch '^/v1/operations/[a-z0-9-]+$') { throw "Invalid Fabric operation path." }
+                $location = "$p5Base/$($operationUri.PathAndQuery.Substring(4))"
+            }
             for ($attempt = 1; $attempt -le 60; $attempt++) {
                 Start-Sleep -Seconds 5
                 $operation = Invoke-P5FabricRest -Uri $location -Label "$Label operation"
@@ -3844,10 +3915,15 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
         $p5Base = "https://api.fabric.microsoft.com/v1"
 
         # Resolve workspace
-        $p5Ws = (Invoke-P5FabricRest -Uri "$p5Base/workspaces" -Label 'List workspaces').value |
-            Where-Object { $_.displayName -eq $FabricWorkspaceName }
-        if (-not $p5Ws) { throw "Workspace '$FabricWorkspaceName' not found" }
-        $p5WsId = $p5Ws.id
+        if ($privateBatch) {
+            $p5WsId = $script:fabricWorkspaceId
+            $p5Base = $script:privateApi
+        } else {
+            $p5Ws = (Invoke-P5FabricRest -Uri "$p5Base/workspaces" -Label 'List workspaces').value |
+                Where-Object { $_.displayName -eq $FabricWorkspaceName }
+            if (-not $p5Ws) { throw "Workspace '$FabricWorkspaceName' not found" }
+            $p5WsId = $p5Ws.id
+        }
         Write-Host "  Workspace: $FabricWorkspaceName ($p5WsId)" -ForegroundColor Green
 
         # ── Step 10a: Upload and run materialization notebook ──
@@ -3858,6 +3934,16 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
         $qualityNotebookCompleted = $false
         if (Test-Path $qualityNotebookPath) {
             $pyContent = Get-Content $qualityNotebookPath -Raw
+            if ($privateBatch) {
+                $binding = 'PRIVATE_CONFIG = None'
+                if (-not $pyContent.Contains($binding)) { throw 'Missing private quality notebook configuration.' }
+                $privateConfig = @{
+                    workspace_id = $p5WsId
+                    silver_id = ([guid](Wait-P5ItemByName 'Lakehouse' 'healthcare1_msft_silver').id).ToString()
+                    gold_id = ([guid](Wait-P5ItemByName 'Lakehouse' 'healthcare1_reporting_gold').id).ToString()
+                } | ConvertTo-Json -Compress
+                $pyContent = $pyContent.Replace($binding, "PRIVATE_CONFIG = $privateConfig")
+            }
 
             # Build a minimal ipynb from the Python source
             $cellSource = ($pyContent -split "`n") | ForEach-Object { "$_`n" }
@@ -4053,6 +4139,11 @@ Emit-PhaseTransition -Phase 6 -Label "CMS Quality & Performance" -StepCount 1
             Write-Host ""
         }
 
+        if ($privateBatch) {
+            & $script:deploymentPython $privateReport quality
+            Assert-LastExternalCommandSucceeded 'Publish private quality report'
+            return
+        }
         # ── Step 10b: Deploy Population Health & Quality Dashboard report ──
         Write-Host ""
         Write-Host "  --- Step 10b: Population Health & Quality Dashboard ---" -ForegroundColor Cyan
@@ -4375,7 +4466,7 @@ if ((-not $SkipPhase7 -and -not $Teardown) -or $Phase7) {
     }
 }
 
-if (-not $Teardown) {
+if (-not $Teardown -and -not $privateBatch) {
     Write-Host ""
     Write-Host "=============================================================" -ForegroundColor Cyan
     Write-Host "  ORGANIZING FABRIC WORKSPACE RESOURCES INTO FOLDERS          " -ForegroundColor Cyan

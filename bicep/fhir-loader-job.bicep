@@ -12,6 +12,10 @@ param aciIdentityId string
 param aciIdentityClientId string
 param resourceTags object = {}
 param reseedData bool = false
+param privateVnetId string = ''
+
+var privateMode = !empty(privateVnetId)
+var pullIdentity = resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-aci-acr-pull')
 
 // Get reference to ACR for credentials
 resource acr 'Microsoft.ContainerRegistry/registries@2023-01-01-preview' existing = {
@@ -25,11 +29,10 @@ resource fhirLoaderJob 'Microsoft.ContainerInstance/containerGroups@2023-05-01' 
   tags: resourceTags
   identity: {
     type: 'UserAssigned'
-    userAssignedIdentities: {
-      '${aciIdentityId}': {}
-    }
+    userAssignedIdentities: union({ '${aciIdentityId}': {} }, privateMode ? { '${pullIdentity}': {} } : {})
   }
   properties: {
+    subnetIds: privateMode ? [{ id: '${privateVnetId}/subnets/snet-aci' }] : null
     containers: [
       {
         name: 'fhir-loader'
@@ -73,7 +76,10 @@ resource fhirLoaderJob 'Microsoft.ContainerInstance/containerGroups@2023-05-01' 
     osType: 'Linux'
     restartPolicy: 'Never'
     imageRegistryCredentials: [
-      {
+      privateMode ? {
+        server: acr.properties.loginServer
+        identity: pullIdentity
+      } : {
         server: acr.properties.loginServer
         username: acr.listCredentials().username
         password: acr.listCredentials().passwords[0].value

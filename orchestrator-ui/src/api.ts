@@ -140,6 +140,9 @@ export interface DeploymentConfig extends Partial<AddonOptions> {
   expected_subscription_id: string;
   resource_group_name: string;
   location: string;
+  network_mode?: "auto" | "public" | "private";
+  private_vnet_prefix?: string;
+  private_ssh_public_key?: string;
   admin_security_group: string;
   fabric_workspace_name: string;
   patient_count: number;
@@ -223,6 +226,8 @@ export interface DeploymentStatus {
     logs?: Array<{ timestamp: string; level: string; message: string; phase?: string | number }>;
     subStepsByPhase?: Record<string, PhaseSubStep[]>;
     durationSeconds?: number;
+    networkMode?: NetworkDecision;
+    capacityPauseError?: string;
     addons?: Record<string, AddonStatus>;
   } | null;
   createdTime: string | null;
@@ -288,14 +293,53 @@ export interface Subscription {
   tenantId?: string;
 }
 
+export interface NetworkDecision {
+  requested: NonNullable<DeploymentConfig["network_mode"]>;
+  ssh_source_ip?: string;
+  resolved: "public" | "private" | "unknown";
+  reason: string;
+  allowed: boolean;
+}
+
+export function canDeployNetwork(mode: DeploymentConfig["network_mode"], decision?: NetworkDecision) {
+  return (mode === "auto" || mode === "public" || (mode === "private" && !!decision?.ssh_source_ip)) && decision?.requested === mode
+    && decision.allowed === true && decision.resolved === (mode === "private" ? "private" : "public");
+}
+
+// The backend owns SecurityControl. Saved runs and tag history can still contain it.
+export function deploymentTags(tags: DeploymentConfig["tags"] = {}) {
+  const reserved = Object.keys(tags).filter(key => key.trim().toLowerCase() === "securitycontrol");
+  if (!reserved.length) return tags;
+  const clean = { ...tags };
+  for (const key of reserved) delete clean[key];
+  return clean;
+}
+
+export function normalizeDeploymentConfig(config: DeploymentConfig): DeploymentConfig {
+  if ("networkMode" in config) {
+    const { networkMode, ...other } = config;
+    if (other.network_mode !== undefined && other.network_mode !== networkMode) {
+      throw new Error("Network mode conflicts with network_mode.");
+    }
+    config = { ...other, network_mode: networkMode as DeploymentConfig["network_mode"] };
+  }
+  const { network_mode = "public" } = config;
+  if (network_mode !== "auto" && network_mode !== "public" && network_mode !== "private") {
+    throw new Error("Network mode must be auto, public, or private.");
+  }
+  const tags = deploymentTags(config.tags);
+  return network_mode === config.network_mode && tags === config.tags ? config : { ...config, network_mode, tags };
+}
+
 export async function startDeployment(
-  config: DeploymentConfig
+  config: DeploymentConfig,
+  expectedSshSourceIp?: string
 ): Promise<{ instanceId: string; statusUrl: string }> {
   return requestJson(`${API_BASE}/deploy/start`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(config),
-    timeoutMs: 30000,
+    body: JSON.stringify({ ...normalizeDeploymentConfig(config), expected_ssh_source_ip: expectedSshSourceIp }),
+    timeoutMs: 300000,
   });
 }
 
@@ -304,7 +348,7 @@ export async function startAddons(instanceId: string, options: AddonRequest): Pr
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(options),
-    timeoutMs: 30000,
+    timeoutMs: 300000,
   });
 }
 
@@ -327,7 +371,7 @@ export async function continueFailedDeployment(
   return requestJson(`${API_BASE}/deploy/${encodeURIComponent(instanceId)}/continue-failed`, {
     method: "POST",
     ...(target ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(target) } : {}),
-    timeoutMs: 30000,
+    timeoutMs: 300000,
   });
 }
 
@@ -429,7 +473,7 @@ export async function validateRun(instanceId: string, teardown = false): Promise
 }
 
 export async function continuePhase7(instanceId: string): Promise<{ instanceId: string; statusUrl: string }> {
-  return requestJson(`${API_BASE}/deploy/${encodeURIComponent(instanceId)}/continue-phase7`, { method: "POST", timeoutMs: 30000 });
+  return requestJson(`${API_BASE}/deploy/${encodeURIComponent(instanceId)}/continue-phase7`, { method: "POST", timeoutMs: 300000 });
 }
 
 export async function getLive(): Promise<LiveStatus> {

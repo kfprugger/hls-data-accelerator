@@ -280,10 +280,25 @@ class FreshDatabricksExportTests(unittest.IsolatedAsyncioTestCase):
         assignment = next(c.args[1] for c in runner.command.await_args_list if c.args[1][:3] == ["databricks", "metastores", "assign"])
         self.assertEqual(assignment[:5], ["databricks", "metastores", "assign", "111", "metastore-westus2"])
 
+    async def test_delayed_addon_rechecks_policy_before_running(self):
+        runner = object.__new__(addons.AddonRunner)
+        runner.config = {"expected_subscription_id": "sub", "expected_tenant_id": "tenant",
+                         "resource_group_name": "rg", "network_mode": "auto"}
+        runner.deployment = {"customStatus": {"networkMode": {"allowed": True}}}
+        runner.discover, runner.persist, runner.log = AsyncMock(), Mock(), Mock()
+        runner.databricks = AsyncMock()
+        with patch.object(addons, "resolve_network_mode", return_value={
+            "requested": "auto", "resolved": "private", "allowed": False, "reason": "policy changed"
+        }) as resolve, self.assertRaisesRegex(RuntimeError, "policy changed"):
+            await runner.run(["databricks"])
+        resolve.assert_called_once_with("auto", "sub", "tenant", ["rg"])
+        runner.databricks.assert_not_awaited()
+
     async def test_a_failing_addon_does_not_prevent_the_others_from_running(self):
         runner = object.__new__(addons.AddonRunner)
         runner.deployment = {"customStatus": {}, "output": {"phases": [], "resources": {}}}
         runner.discover, runner.persist, runner.log = AsyncMock(), Mock(), Mock()
+        runner.check_network = AsyncMock()
         ran = []
         async def databricks(fresh_export=False): raise RuntimeError("bundle invalid")
         async def rayfin(fresh_export=False): ran.append("rayfin"); return {"ok": 1}
@@ -329,6 +344,7 @@ class FreshDatabricksExportTests(unittest.IsolatedAsyncioTestCase):
         runner = object.__new__(addons.AddonRunner)
         runner.deployment = {"customStatus": {}, "output": {"phases": [], "resources": {}}, "runtimeStatus": "Terminated"}
         runner.discover, runner.persist, runner.log = AsyncMock(), Mock(), Mock()
+        runner.check_network = AsyncMock()
         async def databricks(fresh_export=False): raise RuntimeError("Add-on cancelled")
         runner.databricks, runner.rayfin = databricks, AsyncMock()
         with self.assertRaisesRegex(RuntimeError, "cancelled"):

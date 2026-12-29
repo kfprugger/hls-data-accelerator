@@ -2,6 +2,11 @@
 
 ## [Unreleased] — May 28, 2026
 
+### Deployment controls (2026-12-15)
+
+- **Changed** Databricks deployment to leave `hls-stream-to-gold` paused after acceptance. Use **Run now** to refresh data without starting recurring compute.
+- **Added** network mode selection. Public is the default. Public and Auto stop on a policy conflict or incomplete inventory. Only explicit Private provisions the batch network, temporary runner and Ubuntu B2 jump box. The jump box has a static public IPv4 and accepts SSH only from the operator's detected public IPv4. The data workspace denies public access; DirectQuery reports use a second workspace and VNet gateway. Private requires outbound NAT and does not run streaming or add-ons.
+
 ### Hosted add-on reruns (2026-11-26)
 
 - **Fixed** Databricks bundle deploys failing with `error downloading Terraform: unable to verify checksums signature: openpgp: key expired`. Databricks CLI 0.278.0 does not know the bundle's `engine: direct`, so it fell back to Terraform and its expired embedded HashiCorp key. The sandbox now pins CLI 1.17.0 (port of `9d61f3a`).

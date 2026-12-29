@@ -48,8 +48,9 @@ Legend:
 
 | Fabric asset/capability | Decision | Azure Databricks target | Proof required |
 |---|---|---|---|
-| `MasimoTelemetryStream` Eventstream | Replace | continuous Lakeflow streaming table from Event Hubs Kafka endpoint | current offsets, bounded lag, fresh Bronze rows |
-| `ClaimsRTIStream` Eventstream | Replace | independent Lakeflow stream/consumer group | no shared checkpoints or schema collision |
+| `MasimoTelemetryStream` Eventstream | Replace | triggered Lakeflow streaming table from Event Hubs Kafka endpoint | current offsets, bounded lag, fresh Bronze rows after refresh |
+| `ClaimsRTIStream` Eventstream | Replace | triggered Lakeflow stream with a separate consumer group | no shared checkpoints or schema collision |
+| Stream refresh | On demand | `hls-stream-to-gold` runs both streams; deployment leaves its five-minute schedule paused | `PAUSED`, one concurrent run, queue disabled, no queued runs |
 | Eventhouse/KQL database | Replace | Delta streaming tables and Databricks SQL | typed current state and query latency meet demo target |
 | `TelemetryRaw` | Replace | `bronze.telemetry_raw` then `silver.telemetry` | source metadata and deterministic event key retained |
 | `claims_events` | Replace | `bronze.claim_events` then `silver.claim_events` | claim schema, payer identity, and deduplication proven |

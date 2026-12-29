@@ -435,6 +435,40 @@ class Chunks(httpx.AsyncByteStream):
         self.closed = True
 
 
+def test_deployment_uses_only_the_aca_peer_for_ssh(settings):
+    captured = []
+
+    async def handler(request):
+        if request.url.path == "/api/health":
+            return httpx.Response(200, json={"status": "ok"})
+        captured.append(request.headers)
+        return httpx.Response(200, stream=Chunks())
+
+    manager = services(settings, handler)
+    row = {"PartitionKey": "sbx", "RowKey": USER.key, "email": USER.email, "oid": USER.oid, "tid": USER.tid,
+           "app_name": USER.app_name, "gateway_key": "private-key", "state": "ready",
+           "created": NOW.isoformat(), "last_seen": NOW.isoformat()}
+    manager.registry.create(row)
+    manager.records[USER.key] = copy.deepcopy(row)
+    manager.checked.add(USER.key)
+    with TestClient(create_app(settings, manager, Login()), base_url=settings.public_base_url) as client:
+        sign_in(client)
+        for path, forwarded, expected in [
+            ("deploy/preflight", ["1.1.1.1, 8.8.8.8"], "8.8.8.8"),
+            ("deploy/start", ["8.8.4.4"], "8.8.4.4"),
+            ("deploy/start", [], None),
+            ("deploy/start", ["1.1.1.1, ::1"], None),
+            ("deploy/start", ["1.1.1.1", "8.8.8.8"], None),
+            ("other", ["8.8.8.8"], None),
+        ]:
+            headers = [("Origin", settings.public_base_url), ("X-HLS-Operator-IP", "9.9.9.9")]
+            headers.extend(("X-Forwarded-For", value) for value in forwarded)
+            assert client.post("/api/" + path, headers=headers).status_code == 200
+            assert captured[-1].get("x-hls-operator-ip") == expected
+            assert "x-forwarded-for" not in captured[-1]
+    asyncio.run(manager.http.aclose())
+
+
 def test_proxy_streams_and_preserves_encoded_url_and_headers(settings):
     captured, chunks = [], Chunks()
 

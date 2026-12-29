@@ -264,8 +264,16 @@ def create_app(settings=None, manager=None, msal_client=None):
             raw_path=request.scope.get("raw_path", request.url.path.encode()) +
             (b"?" + request.scope["query_string"] if request.scope["query_string"] else b""),
         )
+        headers = proxy_headers(list(request.headers.raw), user, row["gateway_key"])
+        if request.method == "POST" and path in {"api/deploy/preflight", "api/deploy/start"}:
+            # ACA appends the peer on the right. Client-provided X-HLS-* headers were stripped above.
+            forwarded = request.headers.getlist("x-forwarded-for")
+            if len(forwarded) == 1:
+                peer = forwarded[0].rsplit(",", 1)[-1].strip()
+                if peer and peer.isascii() and all(c in "0123456789." for c in peer):
+                    headers.append((b"x-hls-operator-ip", peer.encode("ascii")))
         upstream_request = app.state.http.build_request(
-            request.method, url, headers=proxy_headers(list(request.headers.raw), user, row["gateway_key"]),
+            request.method, url, headers=headers,
             content=request.stream(),
         )
         try:

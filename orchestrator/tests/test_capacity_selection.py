@@ -47,10 +47,6 @@ class DeployCapacitySelectionTests(unittest.TestCase):
         self.assertEqual(args[args.index(name) + 1], value)
 
     def test_deploy_arg_builder_passes_selected_capacity_in_file_mode_without_tags(self) -> None:
-        original_normalizer = self.invoke_powershell.normalize_policy_tags
-        self.invoke_powershell.normalize_policy_tags = lambda _tags: {}
-        self.addCleanup(setattr, self.invoke_powershell, "normalize_policy_tags", original_normalizer)
-
         args = self.invoke_powershell._build_deploy_args(self.base_deploy_config(tags={}))
 
         self.assertEqual(args[:4], ["pwsh", "-NoProfile", "-NonInteractive", "-File"])
@@ -71,56 +67,76 @@ class DeployCapacitySelectionTests(unittest.TestCase):
         self.assertIn("-Tags ", command)
         self.assertNotIn(" -File ", command)
 
-    @unittest.skipIf(shutil.which("pwsh") is None, "PowerShell is required to parse Deploy-All.ps1")
+    @unittest.skipIf(shutil.which("pwsh") is None, "PowerShell is required to test Deploy-All.ps1")
     def test_deploy_all_script_accepts_and_assigns_the_selected_capacity_contract(self) -> None:
         script_path = self._repo_root / "Deploy-All.ps1"
         ast_probe = r'''
+$ErrorActionPreference = 'Stop'
 $Path = $env:DEPLOY_ALL_PS1
 $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
-$paramNames = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
-$variableNames = @(
-    $ast.FindAll({
-        param($node)
-        $node -is [System.Management.Automation.Language.VariableExpressionAst]
-    }, $true) | ForEach-Object { $_.VariablePath.UserPath } | Sort-Object -Unique
-)
-$assignCommands = @(
-    $ast.FindAll({
-        param($node)
-        if ($node -isnot [System.Management.Automation.Language.CommandAst]) { return $false }
-        if ($node.GetCommandName() -ne 'Invoke-RestMethod') { return $false }
-        @($node.CommandElements | Where-Object { $_.Extent.Text -like '*assignToCapacity*' }).Count -gt 0
-    }, $true)
-)
-$assignmentCommandsUsingTargetCapacity = @(
-    $assignCommands | Where-Object {
-        @($_.FindAll({
-            param($node)
-            if ($node -isnot [System.Management.Automation.Language.MemberExpressionAst]) { return $false }
-            if ($node.Expression -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
-            $node.Expression.VariablePath.UserPath -eq 'targetCap' -and $node.Member.Extent.Text -eq 'id'
-        }, $true)).Count -gt 0
+if ($errors.Count) { throw $errors[0].Message }
+
+# Run only the capacity block, never the deployment entry point.
+$start = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left.VariablePath.UserPath -eq 'selectedCapacitySpecified'
+}, $true)
+$statements = $start.Parent.Statements
+$first = $statements.IndexOf($start)
+$end = $statements.Where({
+    $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $_.Left.VariablePath.UserPath -eq 'existingIdentity'
+}, 'First')[0]
+$last = $statements.IndexOf($end) - 1
+if ($first -lt 0 -or $last -le $first) { throw 'Cannot isolate workspace capacity selection' }
+$assign = [scriptblock]::Create(($statements[$first..$last].Extent.Text -join "`n"))
+
+$fabBase = 'https://fabric.invalid/v1'
+$fabHeaders = @{}
+$script:fabricWorkspaceId = 'workspace'
+$FabricWorkspaceName = 'demo'
+$CapacitySubscriptionId = 'sub'
+$CapacityResourceGroup = 'rg'
+$workspaceUri = "$fabBase/workspaces/$script:fabricWorkspaceId"
+
+function Invoke-RestMethod($Uri, $Headers) {
+    if ($Uri -eq "$fabBase/capacities") {
+        return @{ value = @(
+            @{ id = 'other'; displayName = 'first'; state = 'Active'; sku = 'F2' }
+            @{ id = 'wanted'; displayName = 'selected'; state = 'Active'; sku = 'F64' }
+        ) }
     }
-)
-$assignmentCommandsUsingFormerFallback = @(
-    $assignCommands | Where-Object {
-        @($_.FindAll({
-            param($node)
-            if ($node -isnot [System.Management.Automation.Language.MemberExpressionAst]) { return $false }
-            if ($node.Expression -isnot [System.Management.Automation.Language.VariableExpressionAst]) { return $false }
-            $node.Expression.VariablePath.UserPath -eq 'activeCap' -and $node.Member.Extent.Text -eq 'id'
-        }, $true)).Count -gt 0
-    }
-)
-[ordered]@{
-    errors = @($errors | ForEach-Object { $_.Message })
-    paramNames = $paramNames
-    variableNames = $variableNames
-    assignToCapacityCommandCount = $assignCommands.Count
-    assignmentCommandsUsingTargetCapacity = $assignmentCommandsUsingTargetCapacity.Count
-    assignmentCommandsUsingFormerFallback = $assignmentCommandsUsingFormerFallback.Count
+    if ($Uri -ne $workspaceUri) { throw "Unexpected GET $Uri" }
+    if (!$result.posted) { return @{ capacityId = $initial } }
+    $result.reads++
+    if ($scenario -eq 'failed') { return @{ capacityAssignmentProgress = 'Failed' } }
+    if ($result.reads -eq 1) { return @{ capacityId = 'other'; capacityAssignmentProgress = 'Completed' } }
+    $progress = if ($scenario -eq 'timeout' -or $result.reads -eq 2) { 'InProgress' } else { 'Completed' }
+    return @{ capacityId = 'wanted'; capacityAssignmentProgress = $progress }
+}
+function Invoke-WebRequest($Uri, $Method, $Body, $Headers, $ContentType, [switch]$UseBasicParsing) {
+    if ($Uri -ne "$workspaceUri/assignToCapacity" -or $Method -ne 'POST') { throw "Unexpected $Method $Uri" }
+    $result.posted += ($Body | ConvertFrom-Json).capacityId
+    return @{ StatusCode = 202; Headers = @{} }
+}
+function Start-Sleep($Seconds) { $result.waits++ }
+
+function Test-Assignment($scenario, $CapacityName = 'selected', $initial = 'other') {
+    $result = @{ posted = @(); reads = 0; waits = 0; error = $null }
+    try { & $assign 6>$null }
+    catch { $result.error = $_.Exception.Message }
+    return $result
+}
+@{
+    paramNames = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
+    selected = Test-Assignment 'selected'
+    missing = Test-Assignment 'missing' 'unavailable'
+    assigned = Test-Assignment 'assigned' 'selected' 'wanted'
+    failed = Test-Assignment 'failed'
+    timeout = Test-Assignment 'timeout'
 } | ConvertTo-Json -Depth 5
 '''
 
@@ -141,21 +157,22 @@ $assignmentCommandsUsingFormerFallback = @(
 
         self.assertEqual(proc.returncode, 0, proc.stderr)
         contract = json.loads(proc.stdout)
-        self.assertEqual(contract["errors"], [])
-        self.assertGreater(contract["assignToCapacityCommandCount"], 0)
-        self.assertEqual(
-            contract["assignmentCommandsUsingTargetCapacity"],
-            contract["assignToCapacityCommandCount"],
-        )
-        self.assertEqual(contract["assignmentCommandsUsingFormerFallback"], 0)
-        for parameter_name in (
-            "CapacitySubscriptionId",
-            "CapacityResourceGroup",
-            "CapacityName",
-        ):
-            with self.subTest(parameter_name=parameter_name):
-                self.assertIn(parameter_name, contract["paramNames"])
-                self.assertIn(parameter_name, contract["variableNames"])
+        for parameter_name in ("CapacitySubscriptionId", "CapacityResourceGroup", "CapacityName"):
+            self.assertIn(parameter_name, contract["paramNames"])
+
+        selected = contract["selected"]
+        self.assertIsNone(selected["error"])
+        self.assertEqual(selected["posted"], ["wanted"])
+        self.assertEqual(selected["reads"], 3, "Require both the selected ID and Completed")
+        self.assertIsNone(contract["assigned"]["error"])
+        self.assertEqual(contract["assigned"]["posted"], [])
+        self.assertEqual(contract["missing"]["posted"], [])
+        self.assertIn("sub/rg/unavailable", contract["missing"]["error"])
+        self.assertIn("failed to assign", contract["failed"]["error"])
+        self.assertEqual(contract["failed"]["reads"], 1)
+        self.assertIn("did not complete", contract["timeout"]["error"])
+        self.assertGreater(contract["timeout"]["reads"], 1)
+        self.assertGreater(contract["timeout"]["waits"], 0)
 
 
 if __name__ == "__main__":

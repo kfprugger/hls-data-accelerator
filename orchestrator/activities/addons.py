@@ -18,6 +18,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from shared.full_teardown import AzureCliTokens, ARM, FABRIC, GRAPH, DATABRICKS
+from shared.network_mode import cardiology_group, deployment_groups, permits_public, resolve_network_mode
 from shared.runtime_paths import DATA_DIR
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -404,6 +405,17 @@ class AddonRunner:
             await asyncio.sleep(10)
 
 
+    async def check_network(self):
+        # Base deployment and metastore assignment can each take hours.
+        cfg = self.config
+        mode = cfg.get("network_mode", "public")
+        decision = await asyncio.to_thread(
+            resolve_network_mode, mode, cfg["expected_subscription_id"],
+            cfg["expected_tenant_id"], deployment_groups(cfg),
+        )
+        if not permits_public(mode, decision):
+            raise RuntimeError(decision["reason"])
+
     async def run(self, addons, fresh_export=False, _reloaded=False):
         """Run each add-on independently: one failing add-on never prevents the others from running."""
         cs = self.deployment["customStatus"]
@@ -434,6 +446,7 @@ class AddonRunner:
             self.persist()
             start = time.monotonic()
             try:
+                await self.check_network()
                 result = await getattr(self, name)(fresh_export=fresh_export)
                 state.update(status="succeeded", detail="Deployment completed", resources=result, finishedAt=now())
                 self.phase.update(status="succeeded", duration=f"{(time.monotonic()-start)/60:.1f} min")
@@ -473,6 +486,7 @@ class AddonRunner:
                 "ResourceGroupName": cfg["resource_group_name"], "SubscriptionId": cfg["expected_subscription_id"],
                 "ClearSnapshotOnly": True})
             await self.ps("Fresh FHIR export for Databricks", ROOT / "phase-1/deploy-fhir.ps1", {
+                "NetworkMode": cfg.get("network_mode", "public"), "ExpectedTenantId": cfg["expected_tenant_id"],
                 "ResourceGroupName": cfg["resource_group_name"], "ExpectedSubscriptionId": cfg["expected_subscription_id"],
                 "ExportOnly": True, "ExportContainerName": "fhir-export-databricks", "DeploymentPython": sys.executable})
         group = cfg.get("databricks_admin_group") or cfg["admin_security_group"]
@@ -750,6 +764,7 @@ class AddonRunner:
                 if state.get("status") == "cancelled":
                     raise RuntimeError("Add-on cancelled while awaiting metastore assignment")
                 if await assigned():
+                    await self.check_network()
                     state.update(status="running", detail="Metastore assigned; continuing")
                     self.substep("Unity Catalog metastore assignment", "succeeded")
                     return
@@ -1023,7 +1038,7 @@ class AddonRunner:
         self.substep("Wait for HDS ingestion", "succeeded")
         await self.command("Refresh cardiology Gold", [sys.executable, backend / "cardiology-api/fabric/refresh_cardiology_gold.py", "--since", since])
         prefix = cfg.get("cardiology_prefix") or "cardio" + re.sub("[^a-z0-9]", "", cfg["fabric_workspace_name"].lower())[-6:]
-        group = f"rg-{cfg['fabric_workspace_name']}-cardio"
+        group = cardiology_group(cfg)
         rayfin_res = ((self.deployment.get("customStatus") or {}).get("addons") or {}).get("rayfin", {}).get("resources") or {}
         await self.ps("Deploy cardiology app", backend / "phase-8/deploy-cardiology-app.ps1", {
             **shared, "ResourceGroupName": group, "Location": cfg["cardiology_location"], "Prefix": prefix,

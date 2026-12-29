@@ -39,6 +39,9 @@ import json
 # ============================================================================
 
 import notebookutils
+from uuid import UUID
+
+PRIVATE_CONFIG = None
 
 try:
     WORKSPACE_ID = notebookutils.fabric.resolve_workspace_id()
@@ -49,23 +52,34 @@ except AttributeError:
     )
 
 def resolve_lakehouse_id(name):
-    token = notebookutils.credentials.getToken("https://api.fabric.microsoft.com")
+    token = notebookutils.credentials.getToken("pbi")
     import requests
     resp = requests.get(
         f"https://api.fabric.microsoft.com/v1/workspaces/{WORKSPACE_ID}/lakehouses",
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {token}", "x-ms-fabric-skill": "spark-cli"},
+        timeout=60,
     )
     resp.raise_for_status()
-    for lakehouse in resp.json().get("value", []):
-        if lakehouse.get("displayName") == name:
-            return lakehouse["id"]
-    raise ValueError(f"Lakehouse '{name}' not found in workspace {WORKSPACE_ID}")
+    matches = [lakehouse["id"] for lakehouse in resp.json()["value"] if lakehouse["displayName"] == name]
+    if len(matches) != 1:
+        raise ValueError(f"Expected exactly one lakehouse '{name}' in workspace {WORKSPACE_ID}")
+    return matches[0]
 
-SILVER_ID = resolve_lakehouse_id("healthcare1_msft_silver")
-GOLD_ID = resolve_lakehouse_id("healthcare1_reporting_gold")
+if PRIVATE_CONFIG is None:
+    SILVER_ID = resolve_lakehouse_id("healthcare1_msft_silver")
+    GOLD_ID = resolve_lakehouse_id("healthcare1_reporting_gold")
+else:
+    # The VNet runner resolves both IDs before packaging this notebook.
+    workspace, silver, gold = (UUID(PRIVATE_CONFIG[key]) for key in ("workspace_id", "silver_id", "gold_id"))
+    if workspace != UUID(str(notebookutils.runtime.context["currentWorkspaceId"])) or workspace != UUID(str(WORKSPACE_ID)):
+        raise ValueError("Claims materialization is not running in the requested private workspace")
+    if not all(item.int for item in (workspace, silver, gold)) or len({workspace, silver, gold}) != 3:
+        raise ValueError("Private claims materialization requires distinct workspace and lakehouse IDs")
+    SILVER_ID, GOLD_ID = str(silver), str(gold)
 
-SILVER_BASE = f"abfss://{WORKSPACE_ID}@onelake.dfs.fabric.microsoft.com/{SILVER_ID}/Tables"
-GOLD_BASE = f"abfss://{WORKSPACE_ID}@onelake.dfs.fabric.microsoft.com/{GOLD_ID}/Tables"
+endpoint = notebookutils.conf.get("trident.onelake.endpoint").removeprefix("https://").rstrip("/")
+SILVER_BASE = f"abfss://{WORKSPACE_ID}@{endpoint}/{SILVER_ID}/Tables"
+GOLD_BASE = f"abfss://{WORKSPACE_ID}@{endpoint}/{GOLD_ID}/Tables"
 print(f"Resolved lakehouses: silver={SILVER_ID}, reporting_gold={GOLD_ID}")
 
 def patched_read_table(table_name):

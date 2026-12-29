@@ -6,7 +6,7 @@
 // as fhir-loader-job.bicep. The identity must have:
 //   - FHIR Data Contributor on the FHIR service (to query patients + create ImagingStudy)
 //   - Storage Blob Data Contributor on the storage account (to write .dcm blobs)
-//   - AcrPull on the container registry (to pull the dicom-loader image)
+// In private mode id-aci-acr-pull handles registry access separately.
 //
 // This is a run-once job (restartPolicy: Never). Delete and re-create to re-run.
 
@@ -20,6 +20,10 @@ param aciIdentityClientId string        // Client ID of the User-Assigned Manage
 param tciaCollection string = 'LIDC-IDRI'  // TCIA collection to download (default: chest CT)
 param studyCount string = '100'         // Max number of studies to process
 param resourceTags object = {}
+param privateVnetId string = ''
+
+var privateMode = !empty(privateVnetId)
+var pullIdentity = resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', 'id-aci-acr-pull')
 
 // Get reference to ACR for credentials
 resource acr 'Microsoft.ContainerRegistry/registries@2023-01-01-preview' existing = {
@@ -33,11 +37,10 @@ resource dicomLoaderJob 'Microsoft.ContainerInstance/containerGroups@2023-05-01'
   tags: resourceTags
   identity: {
     type: 'UserAssigned'
-    userAssignedIdentities: {
-      '${aciIdentityId}': {}
-    }
+    userAssignedIdentities: union({ '${aciIdentityId}': {} }, privateMode ? { '${pullIdentity}': {} } : {})
   }
   properties: {
+    subnetIds: privateMode ? [{ id: '${privateVnetId}/subnets/snet-aci' }] : null
     containers: [
       {
         name: 'dicom-loader'
@@ -81,9 +84,11 @@ resource dicomLoaderJob 'Microsoft.ContainerInstance/containerGroups@2023-05-01'
     ]
     osType: 'Linux'
     restartPolicy: 'Never'    // Run-once job: container exits after processing
-    // Pull image from private ACR using admin credentials
     imageRegistryCredentials: [
-      {
+      privateMode ? {
+        server: acr.properties.loginServer
+        identity: pullIdentity
+      } : {
         server: acr.properties.loginServer
         username: acr.listCredentials().username
         password: acr.listCredentials().passwords[0].value

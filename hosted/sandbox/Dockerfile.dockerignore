@@ -67,6 +67,14 @@
 **/*.pyc
 **/*.tsbuildinfo
 **/.orchestrator-*
+**/local.settings.json
+**/.state
+**/.databricks
+**/env.sh
+**/.generated
+synthea/prepackaged
+synthea/output
+orchestrator/addons
 **/.deployment-state*
 **/.graph_backup_*
 **/state-tracking

@@ -586,6 +586,7 @@ export function PhaseMonitor() {
         }, isMock ? 500 : 5000);
         return () => clearInterval(interval);
     }, [poll, isMock, statusIsTerminalForPolling]);
+    const privateBatch = status?.customStatus?.networkMode?.requested === "private";
     const isRunning = status?.runtimeStatus === "Running";
     const isCancelled = status?.runtimeStatus === "Terminated";
     const isFailed = status?.runtimeStatus === "Failed";
@@ -596,7 +597,7 @@ export function PhaseMonitor() {
     const isTeardown = (status?.customStatus as Record<string, unknown>)?.runType === "teardown"
         || (instanceId ?? "").toLowerCase().startsWith("teardown");
     useEffect(() => {
-        if (!instanceId || isMock)
+        if (!instanceId || isMock || status?.instanceId !== instanceId || privateBatch)
             return;
         let cancelled = false;
         const refreshCloudState = () => {
@@ -613,7 +614,7 @@ export function PhaseMonitor() {
             cancelled = true;
             window.clearInterval(interval);
         };
-    }, [instanceId, isMock, isTeardown, isRunning]);
+    }, [instanceId, isMock, isTeardown, isRunning, status?.instanceId, privateBatch]);
     const runValidation = async () => {
         if (!instanceId)
             return;
@@ -647,7 +648,7 @@ export function PhaseMonitor() {
     };
     // Track completion of a new active deployment and auto-open report if auto-export is selected
     useEffect(() => {
-        if (isComplete && !isTeardown && status?.runtimeStatus === "Completed" && !hasAutoExported) {
+        if (!privateBatch && isComplete && !isTeardown && status?.runtimeStatus === "Completed" && !hasAutoExported) {
             const autoXlsx = localStorage.getItem("autoExportXlsx") === "true";
             const autoCsv = localStorage.getItem("autoExportCsv") === "true";
             if (autoXlsx || autoCsv) {
@@ -655,7 +656,7 @@ export function PhaseMonitor() {
                 setShowAfterActionReport(true);
             }
         }
-    }, [isComplete, isTeardown, status, hasAutoExported]);
+    }, [isComplete, isTeardown, status, hasAutoExported, privateBatch]);
     // Handle auto-export download triggering when data is loaded
     useEffect(() => {
         if (afterActionReport && showAfterActionReport) {
@@ -777,7 +778,7 @@ export function PhaseMonitor() {
     }, [isRunning, status, frozenElapsed, phases]);
     // Fetch deployed resources from Azure/Fabric APIs when phases complete
     useEffect(() => {
-        if (!instanceId || isMock)
+        if (!instanceId || isMock || privateBatch)
             return;
         const completedNow = phases.filter((p) => p.status === "succeeded" || p.status === "skipped").length;
         const shouldFetch = completedNow > 0 || isCancelled || isFailed;
@@ -801,10 +802,10 @@ export function PhaseMonitor() {
         })
             .finally(() => setResourcesLoading(false));
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [instanceId, isMock, phases.length, isCancelled, isFailed, isRunning, resourceErrorNotified]);
+    }, [instanceId, isMock, phases.length, isCancelled, isFailed, isRunning, resourceErrorNotified, privateBatch]);
     // Fetch After Action report when requested
     useEffect(() => {
-        if (!instanceId || !showAfterActionReport || afterActionReport)
+        if (!instanceId || privateBatch || !showAfterActionReport || afterActionReport)
             return;
         setAfterActionLoading(true);
         getAfterActionReport(instanceId)
@@ -817,7 +818,7 @@ export function PhaseMonitor() {
             .finally(() => {
             setAfterActionLoading(false);
         });
-    }, [instanceId, showAfterActionReport, afterActionReport]);
+    }, [instanceId, showAfterActionReport, afterActionReport, privateBatch]);
     const elapsedSeconds = frozenElapsed !== null
         ? frozenElapsed
         : status?.createdTime
@@ -1373,6 +1374,27 @@ export function PhaseMonitor() {
     const milestoneStatuses = activeMilestones.map((ms: MilestoneDef) => getMilestoneStatus(ms));
     const milestonesDone = milestoneStatuses.filter((s: string) => s === "done").length;
     const totalMilestones = activeMilestones.length;
+    if (privateBatch && status?.customStatus) {
+        const { resources, workspaceName, resourceGroupName, detail, capacityPauseError } = status.customStatus;
+        return <Box sx={{ display: "grid", gap: 2, overflowWrap: "anywhere" }}>
+          <Typography variant="h5">Private batch · {status.runtimeStatus}</Typography>
+          <Typography>{resourceGroupName} · {workspaceName} · {elapsedFormatted}</Typography>
+          <Alert severity={isFailed ? "error" : isCancelled ? "warning" : isComplete ? "success" : "info"}>{detail}</Alert>
+          {error && <Alert severity="error">{error}</Alert>}
+          {capacityPauseError && <Alert severity="warning">Could not pause the capacity: {capacityPauseError}</Alert>}
+          {resources?.jump_public_ip && <Typography>
+            Start {resources.jump_name}. From {status.customStatus.networkMode?.ssh_source_ip}, run <code>ssh hlsadmin@{resources.jump_public_ip}</code>.
+            Deallocate the VM when finished.
+          </Typography>}
+          {isRunning && <Button onClick={handleCancel} variant="outlined">Cancel deployment</Button>}
+          {(isFailed || isCancelled) && <Alert severity="warning">
+            Check the resource group, both workspaces and the gateway for remaining charges. A retry requires new names.
+          </Alert>}
+          <Typography variant="h6">Runner log</Typography>
+          {backendLogs?.map((line, i) => <Box key={i} component="code">{line.message}</Box>)}
+          <Button onClick={() => navigate("/history")}>Deployment history</Button>
+        </Box>;
+    }
     return (<div>
       <style>{MILESTONE_ANIMATION_CSS}</style>
       <div className={styles.header}>

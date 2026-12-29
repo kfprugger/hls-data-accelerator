@@ -71,15 +71,17 @@ If file events are enabled, independently verify the Access Connector's queue/st
 
 ### 4. Streaming ingestion
 
+Deployment runs `hls-stream-to-gold` on demand. `07-validate-deployment.py` requires a **paused** schedule, one concurrent run at most, queueing disabled, and no queued runs. It also requires fresh Bronze ingestion (15 minutes by default) and nonempty, deduplicated Silver data for each stream. Pausing the schedule does not waive freshness. For later checks, [run the job once before validation](implementation/README.md#refresh-for-a-demo-or-revalidation).
+
 For both telemetry and claims:
 
 1. Record Event Hubs incoming/outgoing metrics before the canary.
 2. Submit one controlled event with a unique correlation/business key.
-3. Observe the expected topic/partition/offset in Bronze.
+3. Run `hls-stream-to-gold` on demand and observe the expected topic/partition/offset in Bronze.
 4. Observe the typed, deduplicated row in Silver.
 5. Require `maxOffsetsBehindLatest` or the selected backlog metric to remain within the declared bound.
-6. Re-submit the same business event and prove that downstream business state is not duplicated.
-7. Stop/restart the pipeline from its checkpoint and prove no gap or uncontrolled replay.
+6. Re-submit the same business event and run the job again from its checkpoint.
+7. Prove there is no gap, uncontrolled replay, or duplicate business state.
 
 A running pipeline with no fresh row fails. A fresh row without a source offset/correlation trail fails.
 
@@ -147,7 +149,7 @@ Optional Power BI:
 
 ### 7. Alerts and controlled action
 
-Clinical and payer alerts require:
+The clinical SQL alert deploys paused. Resuming the stream job does not activate it. To validate active clinical or payer notifications separately, require:
 
 - explicit reviewed recipients/destinations
 - query text bound to the target catalog
@@ -246,7 +248,7 @@ Do not log raw FHIR/DICOM/claim payloads into general operational telemetry.
 ## Cost controls
 
 - Tag Azure and Databricks resources with environment, owner, workload, and expiration.
-- Use triggered pipelines for batch FHIR/DICOM work; continuous compute only for selected real-time streams.
+- Use triggered pipelines for files and streams. Resume the five-minute stream schedule only for a live demo. Pause it again immediately afterward.
 - Bound Event Hubs retention and partitions to the workload profile.
 - Apply SQL warehouse auto-stop and maximum-size policies.
 - Apply job/pipeline compute policies and serverless budget monitoring.

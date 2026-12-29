@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
 # 06-run-and-gate.sh
-# Runs Bronze files -> Silver files -> Silver gate, then the scheduled serverless
-# Bronze streams -> Silver streams -> freshness gate -> Gold -> Gold gate job.
-#
-# Every compute step is serverless and finishes. The stream ingestion job can be
-# scheduled without holding continuous compute open between updates.
+# Run batch and stream-to-Gold gates on demand. Leave the stream schedule paused.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -43,7 +39,7 @@ echo "== Batch medallion =="
 databricks bundle run -t "$ENVIRONMENT" "${common_vars[@]}" hls_batch_medallion
 
 echo
-echo "== Scheduled stream-to-Gold workflow =="
+echo "== On-demand stream-to-Gold workflow =="
 stream_log="$(mktemp)"
 trap 'rm -f "$stream_log"' EXIT
 if ! databricks bundle run -t "$ENVIRONMENT" "${common_vars[@]}" hls_stream_freshness_gate 2>&1 | tee "$stream_log"; then
@@ -58,14 +54,11 @@ if ! databricks bundle run -t "$ENVIRONMENT" "${common_vars[@]}" hls_stream_fres
   fi
 fi
 echo
-echo "== Genie spaces and stream schedule =="
-# Genie spaces query the Gold and Silver tables the gates just verified, so a fresh workspace can
-# only create them now. The 5-minute stream job schedule is also enabled only now: until the batch
-# medallion has run it fails on missing silver tables, burning serverless compute and blocking
-# deploys (--fail-on-active-runs). Idempotent when they already exist.
+echo "== Genie spaces =="
+# A fresh workspace can only create Genie spaces after their Gold and Silver tables exist.
 deploy_flags=()
 [[ "${HLS_NONINTERACTIVE:-0}" != "1" ]] || deploy_flags+=(--auto-approve)
-databricks bundle deploy -t "$ENVIRONMENT" "${common_vars[@]}" --var "stream_schedule_pause_status=UNPAUSED" "${deploy_flags[@]}"
+databricks bundle deploy -t "$ENVIRONMENT" "${common_vars[@]}" "${deploy_flags[@]}"
 
 
 echo

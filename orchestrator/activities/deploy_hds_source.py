@@ -28,8 +28,9 @@ from urllib.parse import quote
 
 import requests
 
+from activities.private_reporting import PrivateReporting, ReportProject
 from shared.fabric_client import FabricClient
-from shared.onelake_client import OneLakeClient
+from shared.onelake_client import OneLakeClient, private_workspace_id
 from shared.poa_model import project_appointment_created_day
 from shared.cma_model import (
     activate_care_plan_person_link,
@@ -816,6 +817,21 @@ def validate_staged_payload(build_root: Path) -> dict[str, Any]:
 
 def _notebook_definition(path: Path, lakehouse_id: str = "", workspace_id: str = "") -> dict[str, Any]:
     notebook = json.loads(path.read_text(encoding="utf-8"))
+    if path.stem == "lakehouses_and_tables_deployer" and private_workspace_id():
+        # Phase 2 creates shortcuts at these paths. Do not hydrate conflicting directories.
+        _replace_notebook_text(notebook, {
+            "leaf_paths = flatten_folder_paths(manifest_folders)":
+                'leaf_paths = flatten_folder_paths(manifest_folders)\n'
+                '        if prefixed_name == "healthcare1_msft_bronze":\n'
+                '            leaf_paths = [p for p in leaf_paths if p not in '
+                '{"Ingest/Clinical/FHIR-NDJSON/FHIR-HDS", "Ingest/Imaging/DICOM/DICOM-HDS"}]',
+        })
+    if path.stem == "deployment_validator" and private_workspace_id():
+        target = PrivateReporting.from_env(workspace_id)
+        _replace_notebook_text(notebook, {
+            "/workspaces/{WORKSPACE_ID}/items?type={item_type}":
+                f"/workspaces/{target.reporting}/items?type={{item_type}}",
+        })
     if lakehouse_id:
         dependencies = notebook.setdefault("metadata", {}).setdefault("dependencies", {})
         dependencies["lakehouse"] = {
@@ -899,10 +915,17 @@ def validate_source_contract(
     master_job: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     expected = expected_source_contract(build_root)
+    private = PrivateReporting.from_env(workspace_id) if private_workspace_id() else None
     items = fabric.list_items(workspace_id)
     by_type: dict[str, set[str]] = {}
+    reporting_types = {"SemanticModel", "Report"}
     for item in items:
-        by_type.setdefault(str(item.get("type")), set()).add(str(item.get("displayName")))
+        if not private or item.get("type") not in reporting_types:
+            by_type.setdefault(str(item.get("type")), set()).add(str(item.get("displayName")))
+    if private:
+        for item in fabric.list_items(private.reporting):
+            if item.get("type") in reporting_types:
+                by_type.setdefault(item["type"], set()).add(item["displayName"])
     missing: dict[str, list[str]] = {}
     for item_type, names in expected.items():
         absent = sorted(names - by_type.get(item_type, set()))
@@ -1165,12 +1188,14 @@ def _upload_source_payload(
     onelake: OneLakeClient,
     workspace_name: str,
     build_root: Path,
+    deployment_lakehouse_id: str,
 ) -> Any:
     _event("upload", "running", "Streaming build artifacts to OneLake")
     try:
+        private_id = private_workspace_id()
         uploaded = onelake.upload_tree_with_azcopy(
-            workspace_name,
-            DEPLOYMENT_LAKEHOUSE,
+            private_id or workspace_name,
+            deployment_lakehouse_id if private_id else DEPLOYMENT_LAKEHOUSE,
             build_root / ARTIFACT_ROOT_NAME,
         )
     except Exception as exc:
@@ -1207,6 +1232,9 @@ def _publish_bootstrap_items(
         bootstrap_items: dict[str, dict[str, Any]] = {}
         for folder, folder_id in (("deployment_notebooks", deployment_folder), ("validation_notebooks", validation_folder)):
             for path in sorted((build_root / "bootstrap" / folder).glob("*.ipynb")):
+                if path.stem in {"powerbi_deployer", "master_deployer"} and private_workspace_id():
+                    # These notebooks only support same-workspace publication.
+                    continue
                 definition = _notebook_definition(path, deployment_lakehouse_id, workspace_id)
                 bootstrap_items[path.stem] = _ensure_item(
                     fabric,
@@ -1251,7 +1279,7 @@ def _run_source_setup_wave(
 ) -> tuple[Any, dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """Publish independent source prerequisites concurrently and drain every branch."""
     operations = {
-        "upload": (_upload_source_payload, (onelake, workspace_name, build_root)),
+        "upload": (_upload_source_payload, (onelake, workspace_name, build_root, deployment_lakehouse_id)),
         "environment": (_publish_hds_environment, (fabric, workspace_id, build_root)),
         "bootstrap": (
             _publish_bootstrap_items,
@@ -1374,27 +1402,45 @@ def _run_hydration_shards(
     }
 
 
+def _publish_private_hds_reports(fabric: FabricClient, workspace_id: str, build_root: Path) -> dict[str, Any]:
+    artifacts = build_root / ARTIFACT_ROOT_NAME / "healthcare-artifacts" / HDS_VERSION
+    projects = []
+    for binding, folder, name, title in (
+        ("cma-gold", "care-management-analytics", "CareManagementAnalytics", "Care Management Analytics"),
+        ("poa-gold", "patient-outreach-analytics-advanced", "PatientOutreachAdvanced", "Patient Outreach Analytics"),
+    ):
+        projects.append(ReportProject(
+            MANAGED_LAKEHOUSE_NAMES[binding], managed_artifact_name(f"{title} Semantic Model"),
+            managed_artifact_name(f"{title} BI Report"), artifacts / folder / "Datasets" / name,
+            artifacts / folder / "Reports" / name,
+        ))
+    reports = PrivateReporting.from_env(workspace_id).publish(fabric, *projects)
+    return {"status": "Completed", "reports": reports}
+
+
 def _run_deployment_stage(
     fabric: FabricClient,
     workspace_id: str,
     bootstrap_items: dict[str, dict[str, Any]],
     stage_name: str,
+    build_root: Path,
 ) -> dict[str, Any]:
     index = DEPLOYMENT_STAGE_NAMES.index(stage_name) + 1
-    stage = bootstrap_items[stage_name]
     _event(
         stage_name,
         "running",
         f"HDS stage {index}/{len(DEPLOYMENT_STAGE_NAMES)} starting",
     )
     try:
-        if stage_name == "lakehouses_and_tables_deployer":
-            job = _run_hydration_shards(fabric, workspace_id, str(stage["id"]))
+        if stage_name == "powerbi_deployer" and private_workspace_id():
+            job = _publish_private_hds_reports(fabric, workspace_id, build_root)
+        elif stage_name == "lakehouses_and_tables_deployer":
+            job = _run_hydration_shards(fabric, workspace_id, str(bootstrap_items[stage_name]["id"]))
         else:
             job = _execute_notebook_stage_job(
                 fabric,
                 workspace_id,
-                str(stage["id"]),
+                str(bootstrap_items[stage_name]["id"]),
                 stage_name,
                 f"HDS stage {index}/{len(DEPLOYMENT_STAGE_NAMES)}",
             )
@@ -1419,6 +1465,7 @@ def _run_deployment_stages(
     fabric: FabricClient,
     workspace_id: str,
     bootstrap_items: dict[str, dict[str, Any]],
+    build_root: Path = BUILD_ROOT,
 ) -> list[dict[str, Any]]:
     """Run the Microsoft stages as a fail-fast bounded dependency scheduler."""
     pending = set(DEPLOYMENT_STAGE_NAMES)
@@ -1444,6 +1491,7 @@ def _run_deployment_stages(
                         workspace_id,
                         bootstrap_items,
                         stage_name,
+                        build_root,
                     )
                     running[future] = stage_name
 
@@ -1496,7 +1544,12 @@ def run(
     if not workspace_name:
         raise ValueError("fabric_workspace_name is required")
     fabric = fabric or FabricClient(config.get("fabric_api_base", "https://api.fabric.microsoft.com/v1"))
-    if not workspace_id:
+    if private_workspace_id():
+        workspace_id = PrivateReporting.from_env(workspace_id).data
+        workspace = fabric.call("GET", f"/workspaces/{workspace_id}")
+        if workspace["displayName"] != workspace_name:
+            raise ValueError("Private workspace name does not match HLS_PRIVATE_WORKSPACE_ID")
+    elif not workspace_id:
         workspace = fabric.find_workspace(workspace_name)
         if not workspace:
             raise RuntimeError(f"Fabric workspace not found: {workspace_name}")
@@ -1522,7 +1575,7 @@ def run(
 
     _event("master", "running", "Running isolated HDS deployment stages")
     try:
-        deployment_jobs = _run_deployment_stages(fabric, workspace_id, bootstrap_items)
+        deployment_jobs = _run_deployment_stages(fabric, workspace_id, bootstrap_items, build_root)
     except Exception as exc:
         _event("master", "failed", str(exc))
         raise
@@ -1569,7 +1622,7 @@ def _cli(argv: list[str] | None = None) -> int:
             print("HDS source payload validation passed.")
             return 0
         fabric = FabricClient()
-        workspace_id = args.workspace_id
+        workspace_id = args.workspace_id or private_workspace_id()
         if not workspace_id:
             workspace = fabric.find_workspace(args.workspace)
             if not workspace:

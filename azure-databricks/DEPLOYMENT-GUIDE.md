@@ -244,6 +244,8 @@ The implementation must define stable job keys for bootstrap and validation; the
 
 #### Telemetry and claims
 
+Deployment pauses any existing `hls-stream-to-gold` schedule before updating the bundle and waits for active runs to finish. After the batch gate passes, it runs the stream job on demand. The five-minute schedule stays **paused**, including when the bundle redeploys to create Genie spaces. See [Refresh for a demo or revalidation](implementation/README.md#refresh-for-a-demo-or-revalidation).
+
 - Use Lakeflow streaming tables with the built-in Structured Streaming Kafka connector.
 - Connect to `<namespace>.servicebus.windows.net:9093` with SASL/SSL.
 - Retrieve the listen-only key from the approved secret scope; never embed the connection string.
@@ -312,8 +314,8 @@ Required clean cutover:
 
 ## Databricks-native teardown target
 
-1. Pause/disable SQL alert schedules and producer jobs.
-2. Stop Lakeflow continuous pipelines and wait for terminal state.
+1. Pause any demo stream schedule, SQL alert schedules, and producer jobs.
+2. Wait for active Lakeflow runs to finish.
 3. Export final run/validation evidence.
 4. Destroy bundle-managed resources for the selected target.
 5. Remove workspace bindings, external locations, volumes, schemas/catalog, and storage credential only when not shared.

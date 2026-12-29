@@ -15,6 +15,8 @@ services:
       - http://localhost:5173
       - http://127.0.0.1:5173
       - https://lean-alder-27335341c5-westus2.webapp.fabricapps.net
+      - https://hot-kelp-8969c479d0-westus2.webapp.fabricapps.net
+      - https://firm-cloud-6de5cbc2c0-westus2.webapp.fabricapps.net
     fabric:
       enabled: true
   data:

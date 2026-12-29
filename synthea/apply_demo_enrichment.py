@@ -9,14 +9,17 @@ import argparse
 import base64
 from collections import Counter
 from datetime import date, datetime, timezone
+from ipaddress import ip_address
 import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from enrich_demo_cohort import build_resources, transaction_bundles
 from outreach_demo_sources import build_outreach_sources
@@ -34,12 +37,36 @@ def azure_json(subscription: str, *arguments: str):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError("Unexpected redirect during private enrichment")
+
+
 class Client:
     def __init__(self, base: str, subscription: str):
         self.base = base.rstrip("/")
         self.subscription = subscription
         self._token = ""
         self._expires = 0.0
+        self._open = urlopen
+        self._fabric = None
+        mode = os.getenv("HLS_PRIVATE_DEPLOYMENT", "")
+        if mode in ("", "0"):
+            return
+        if mode != "1":
+            raise ValueError("Invalid HLS_PRIVATE_DEPLOYMENT flag")
+        self._open = build_opener(_NoRedirect).open
+        if self.base == FABRIC:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orchestrator"))
+            from shared.fabric_client import FabricClient
+            self._fabric = FabricClient()
+        else:
+            parsed = urlsplit(self.base)
+            if parsed.scheme != "https" or not parsed.netloc.endswith(".fhir.azurehealthcareapis.com"):
+                raise ValueError("Private enrichment requires an Azure FHIR service")
+            addresses = {ip_address(row[4][0]) for row in socket.getaddrinfo(parsed.hostname, 443, type=socket.SOCK_STREAM)}
+            if not addresses or not all(a.is_private and not a.is_loopback and not a.is_link_local for a in addresses):
+                raise RuntimeError("FHIR did not resolve to a private address")
 
     def request(self, method: str, url: str, body=None):
         url = urljoin(self.base + "/", url)
@@ -49,7 +76,10 @@ class Client:
         if (self.base == FABRIC and parsed.scheme == "https" and parsed.hostname
                 and parsed.hostname.endswith(".analysis.windows.net") and parsed.path.startswith("/v1/")):
             url = FABRIC + parsed.path + ("?" + parsed.query if parsed.query else "")
-        if urlsplit(url)[:2] != urlsplit(self.base)[:2]:
+        if self._fabric and parsed.path != "/v1/capacities":
+            # Keep the subscription-scoped CLI token audience global, even for private polls.
+            url = self._fabric._url(url, origin=self._fabric._private_base + "/")
+        elif urlsplit(url)[:2] != urlsplit(self.base)[:2]:
             raise RuntimeError("Refusing to send credentials to a different API origin")
         if time.time() >= self._expires - 300:
             token = azure_json(self.subscription, "account", "get-access-token", "--resource", self.base)
@@ -63,7 +93,7 @@ class Client:
         request = Request(url, data=json.dumps(body).encode() if body is not None else None,
                           headers=headers, method=method)
         try:
-            with urlopen(request, timeout=120) as response:
+            with self._open(request, timeout=120) as response:
                 raw = response.read()
                 return response.status, response.headers, json.loads(raw) if raw else {}
         except HTTPError as error:
@@ -287,6 +317,8 @@ def main():
     args = parser.parse_args()
     if args.mode in {"outreach", "sdoh"} and not args.workspace_id:
         parser.error(f"{args.mode} requires --workspace-id")
+    if os.getenv("HLS_PRIVATE_DEPLOYMENT") == "1":
+        args.no_capacity_resume = True
     if args.mode == "sdoh":
         apply_sdoh(Client(FABRIC, args.subscription), args.workspace_id, resume_capacity=not args.no_capacity_resume)
         return
@@ -297,6 +329,8 @@ def main():
         services = azure_json(args.subscription, "resource", "list", "--resource-group", args.resource_group,
                               "--resource-type", "Microsoft.HealthcareApis/workspaces/fhirservices")
         if not services:
+            if os.getenv("HLS_PRIVATE_DEPLOYMENT") == "1":
+                raise RuntimeError("Private demo enrichment requires a FHIR service")
             print("Skipping demo enrichment: no FHIR service exists in the resource group", flush=True)
             return
         if len(services) != 1:

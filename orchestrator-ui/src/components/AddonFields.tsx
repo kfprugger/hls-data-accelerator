@@ -66,6 +66,7 @@ export function AddonFields({ value, onChange, disabled = false, unavailable = [
             }} disabled={databricksDisabled}/>} disabled={databricksDisabled}/>
         <Typography className={styles.help} component="span" variant="caption">
           Runs after the base deployment using an isolated FHIR export snapshot. Adding later creates a fresh export.
+          After initial acceptance, the five-minute hls-stream-to-gold schedule pauses automatically. Resume it in Databricks to refresh streaming data.
           Unity Catalog metastore assignment is automatic when permitted. If account-admin permission is needed,
           the run pauses for up to 24 hours: ask a Databricks account admin to assign the regional metastore,
           then select Continue in the deployment monitor.

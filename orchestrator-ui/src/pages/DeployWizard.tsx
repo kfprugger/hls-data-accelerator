@@ -5,7 +5,7 @@ import { useState, useEffect, useMemo, useRef, type PointerEvent as ReactPointer
 import { useNavigate } from "react-router-dom";
 
 
-import { startDeployment, listCapacities, checkExistingDeployment, resumeCapacity, pauseCapacity, listFhirRegions, listSubscriptions, listDeployments, continueFailedDeployment, type DeploymentConfig, type DeploymentSummary, type FabricCapacity, type ExistingDeploymentInfo } from "../api";
+import { startDeployment, deploymentTags, normalizeDeploymentConfig, listCapacities, checkExistingDeployment, resumeCapacity, pauseCapacity, listFhirRegions, listSubscriptions, listDeployments, continueFailedDeployment, type DeploymentConfig, type DeploymentSummary, type FabricCapacity, type ExistingDeploymentInfo } from "../api";
 import { startMockDeployment } from "../mockDeployment";
 import { useAppState } from "../AppState";
 import { HistoryInput } from "../components/HistoryInput";
@@ -130,6 +130,11 @@ const useStyles = makeStyles({
     },
 });
 
+function tagRowsFor(tags: DeploymentConfig["tags"]) {
+    const rows = Object.entries(tags).map(([name, value]) => ({ name, value }));
+    return rows.length ? rows : [{ name: "", value: "" }];
+}
+
 function TagHistoryPanel({ onSelect }: {
     onSelect: (tags: Record<string, string>) => void;
 }) {
@@ -138,7 +143,7 @@ function TagHistoryPanel({ onSelect }: {
     useEffect(() => {
         getTagHistory()
             .then((h) => {
-            setTagHistory(h.filter((t) => Object.keys(t).length > 0));
+            setTagHistory(h.map(deploymentTags).filter((t) => Object.keys(t).length > 0));
             setLoaded(true);
         })
             .catch(() => setLoaded(true));
@@ -595,7 +600,9 @@ export function DeployWizard() {
     const supportedFhirRegionIds = useMemo(() => new Set((fhirRegions ?? []).map(normalizeAzureLocation)), [fhirRegions]);
     const fhirRegionLabels = useMemo(() => (fhirRegions ?? []).map(formatAzureLocationLabel), [fhirRegions]);
     const [showJsonEditor, setShowJsonEditor] = useState(false);
-    const [config, setConfig] = useState<DeploymentConfig>(draft?.config || {
+    const [invalidJson, setInvalidJson] = useState<{ value: string; error: string } | null>(null);
+    const tagsEdited = useRef(!!draft);
+    const [config, setConfig] = useState<DeploymentConfig>(() => draft ? normalizeDeploymentConfig(draft.config) : {
         expected_tenant_id: "",
         expected_subscription_id: "",
         resource_group_name: "",
@@ -603,7 +610,8 @@ export function DeployWizard() {
         admin_security_group: "",
         fabric_workspace_name: "",
         patient_count: 100,
-        tags: { SecurityControl: "Ignore" },
+        network_mode: "public",
+        tags: {},
         scaffolding_only: false,
         skip_base_infra: false,
         skip_fhir: false,
@@ -649,10 +657,13 @@ export function DeployWizard() {
     }, [authContext, selectedSubscription, subscriptions, ctxSubscriptions]);
     const [useNamingConvention, setUseNamingConvention] = useState(draft?.useNamingConvention ?? true);
     const [useTags, setUseTags] = useState(true);
-    const [tagRows, setTagRows] = useState<Array<{
-        name: string;
-        value: string;
-    }>>(Object.entries(draft?.config.tags || { SecurityControl: 'Ignore' }).map(([name, value]) => ({ name, value })));
+    const [tagRows, setTagRows] = useState(() => tagRowsFor(config.tags));
+    const restoreTags = (saved?: DeploymentConfig["tags"]) => {
+        if (!saved || tagsEdited.current) return;
+        const tags = deploymentTags(saved);
+        setTagRows(tagRowsFor(tags));
+        setConfig(prev => ({ ...prev, tags }));
+    };
     const [namingPrefix, setNamingPrefix] = useState(draft?.namingPrefix || '');
     const [lastWorkspaceName, setLastWorkspaceName] = useState("");
     const hydratedTargetRef = useRef("");
@@ -745,14 +756,7 @@ export function DeployWizard() {
             const restoredTags = (pc.tags && Object.keys(pc.tags).length > 0)
                 ? pc.tags
                 : (tagHist[0] && Object.keys(tagHist[0]).length > 0 ? tagHist[0] : null);
-            if (restoredTags) {
-                setTagRows((prev) => {
-                    const isDefaultOnly = prev.length === 1 && prev[0].name === "SecurityControl" && prev[0].value === "Ignore";
-                    if (!isDefaultOnly)
-                        return prev;
-                    return Object.entries(restoredTags).map(([name, value]) => ({ name, value }));
-                });
-            }
+            if (restoredTags) restoreTags(restoredTags);
         });
         return () => {
             cancelled = true;
@@ -776,7 +780,7 @@ export function DeployWizard() {
             return null;
         const newestStatus = (newest.customStatus ?? {}) as Record<string, unknown>;
         // Runs rebuilt from state files carry placeholder settings, so "reuse that run's settings" would be false.
-        if (newestStatus.reconciledFrom === "state-tracking")
+        if (newestStatus.reconciledFrom === "state-tracking" || (newestStatus.deployConfig as DeploymentConfig)?.network_mode === "private")
             return null;
         // A teardown started after the failure removes or is removing that estate; continuing would redeploy or race it.
         const estate = new Set([newestStatus.workspaceName, newestStatus.resourceGroupName]
@@ -791,8 +795,9 @@ export function DeployWizard() {
         });
         return tornDown ? null : newest;
     }, [priorDeployRuns, priorTeardownRuns, config.expected_tenant_id, config.expected_subscription_id]);
+    const beforePrivate = useRef<DeploymentConfig | null>(draft?.beforePrivate ?? null);
     useEffect(() => {
-        saveDraft({ config, namingPrefix, useNamingConvention, selectedCapacity, pauseAfterDeploy });
+        saveDraft({ config, beforePrivate: beforePrivate.current, namingPrefix, useNamingConvention, selectedCapacity, pauseAfterDeploy });
     }, [config, namingPrefix, useNamingConvention, selectedCapacity, pauseAfterDeploy, saveDraft]);
     const [existingDeploy, setExistingDeploy] = useState<ExistingDeploymentInfo | null>(null);
     const [checkingExisting, setCheckingExisting] = useState(false);
@@ -1267,6 +1272,7 @@ export function DeployWizard() {
             workspace: config.fabric_workspace_name,
             subscription: selectedSubscription,
             location: config.location,
+            networkMode: config.network_mode,
             capacity: selectedCapacity ? formatSelectedCapacityLabel(selectedCapacity) : "",
             patientCount: config.patient_count,
             estimatedDuration: getEstimatedDuration(),
@@ -1278,8 +1284,34 @@ export function DeployWizard() {
         navigator.clipboard?.writeText(JSON.stringify(plan, null, 2)).catch(() => undefined);
     };
     const update = (field: keyof DeploymentConfig, value: unknown) => {
+        if (field === "network_mode" && value === "private") beforePrivate.current = config;
         setConfig((prev) => {
             const next = { ...prev, [field]: value };
+            if (field === "network_mode" && prev.network_mode === "private" && value !== "private") {
+                const previous = beforePrivate.current;
+                if (previous) {
+                    for (const key of Object.keys(previous)) {
+                        if (/^(skip_|deploy_|reuse_|reseed_data$|scaffolding_only$|source_resource_group$)/.test(key)) {
+                            Object.assign(next, { [key]: previous[key as keyof DeploymentConfig] });
+                        }
+                    }
+                }
+                delete next.private_ssh_public_key;
+                delete next.private_vnet_prefix;
+            }
+            if (field === "network_mode" && value === "private") {
+                Object.assign(next, {
+                    private_vnet_prefix: prev.private_vnet_prefix || "10.240.0.0/16",
+                    deploy_databricks: false, deploy_cardiology: false, deploy_rayfin_apps: false,
+                    scaffolding_only: false, reuse_patients: false, reseed_data: false, source_resource_group: "",
+                    skip_base_infra: false, skip_fhir: false, skip_synthea: false, skip_fhir_export: false,
+                    skip_hds_pipelines: false, skip_hds_source: false, skip_dicom: false, skip_imaging: false,
+                    skip_fabric: true, skip_rti_phase2: true, skip_activator: true, skip_device_assoc: true,
+                    skip_data_agents: true, skip_ontology: true, skip_phase7: true, skip_payer_rti: true,
+                    skip_payer_activator: true, skip_ops_agent: true, skip_graph_agent: true,
+                    skip_quality_measures: false,
+                });
+            }
             if (field === "reuse_patients" && value) {
                 next.reseed_data = false;
                 next.use_cached_synthea = false;
@@ -1392,7 +1424,8 @@ export function DeployWizard() {
     useEffect(() => {
         const ws = config.fabric_workspace_name;
         const rg = config.resource_group_name;
-        if (!ws && !rg) {
+        if (config.network_mode === "private" || (!ws && !rg)) {
+            setCheckingExisting(false);
             setExistingDeploy(null);
             return;
         }
@@ -1410,6 +1443,7 @@ export function DeployWizard() {
                     // selected while this debounced lookup was in flight.
                     const pc = info.priorConfig;
                     setConfig((prev) => {
+                        if (prev.network_mode === "private") return prev;
                         const strategySelected = prev.reuse_patients || prev.reseed_data;
                         const reseedSelected = prev.reseed_data;
                         return {
@@ -1430,11 +1464,7 @@ export function DeployWizard() {
                         if (pc.capacity_name) {
                             setSelectedCapacity(pc.capacity_name);
                         }
-                        // Restore tags
-                        if (pc.tags && Object.keys(pc.tags).length > 0) {
-                            setUseTags(true);
-                            setTagRows(Object.entries(pc.tags).map(([name, value]) => ({ name, value })));
-                        }
+                        restoreTags(pc.tags);
                     }
                 }
             })
@@ -1451,7 +1481,7 @@ export function DeployWizard() {
             clearTimeout(timer);
             abortController.abort();
         };
-    }, [config.fabric_workspace_name, config.resource_group_name]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [config.fabric_workspace_name, config.resource_group_name, config.network_mode]); // eslint-disable-line react-hooks/exhaustive-deps
     // When naming prefix changes, auto-derive RG and workspace names
     const handleNamingChange = (prefix: string) => {
         // Azure resource names: max 90 chars, alphanumeric + dashes
@@ -1486,27 +1516,24 @@ export function DeployWizard() {
                 parsed[row.name.trim()] = row.value.trim();
             }
         }
-        update("tags", parsed);
+        tagsEdited.current = true;
+        update("tags", deploymentTags(parsed));
     };
     const updateTagRow = (index: number, field: "name" | "value", val: string) => {
-        setTagRows((prev) => {
-            const next = [...prev];
-            next[index] = { ...next[index], [field]: val };
-            syncTags(next);
-            return next;
-        });
+        const next = [...tagRows];
+        next[index] = { ...next[index], [field]: val };
+        setTagRows(next);
+        syncTags(next);
     };
     const addTagRow = () => {
+        tagsEdited.current = true;
         setTagRows((prev) => [...prev, { name: "", value: "" }]);
     };
     const removeTagRow = (index: number) => {
-        setTagRows((prev) => {
-            const next = prev.filter((_, i) => i !== index);
-            if (next.length === 0)
-                next.push({ name: "", value: "" });
-            syncTags(next);
-            return next;
-        });
+        const next = tagRows.filter((_, i) => i !== index);
+        if (!next.length) next.push({ name: "", value: "" });
+        setTagRows(next);
+        syncTags(next);
     };
     const buildDeploymentConfig = (): DeploymentConfig => {
         const cap = findCapacity(selectedCapacity);
@@ -1534,7 +1561,7 @@ export function DeployWizard() {
             pause_capacity_after_deploy: pauseAfterDeploy,
         };
     };
-    const startActualDeployment = async () => {
+    const startActualDeployment = async (expectedSshSourceIp?: string) => {
         setLoading(true);
         setDeploymentStartMessage("Validating local auth and starting the backend deployment run…");
         setError("");
@@ -1547,7 +1574,7 @@ export function DeployWizard() {
             if (Object.keys(config.tags).length > 0) {
                 addTagToHistory(config.tags);
             }
-            const { instanceId } = await startDeployment(deployConfig);
+            const { instanceId } = await startDeployment(deployConfig, expectedSshSourceIp);
             navigate(`/monitor/${instanceId}`);
         }
         catch (e) {
@@ -1605,6 +1632,13 @@ export function DeployWizard() {
         !supportedFhirRegionIds.has(normalizeAzureLocation(config.location));
     const validationErrors = useMemo(() => {
         const issues: string[] = [];
+        if (invalidJson) issues.push(invalidJson.error);
+        if (config.network_mode === "private") {
+            if (!config.private_vnet_prefix || !config.private_ssh_public_key)
+                issues.push("Enter a private /16 and your SSH public key.");
+            if (config.scaffolding_only || config.reseed_data || config.reuse_patients)
+                issues.push("Private requires a new deployment with synthetic data.");
+        }
         if (!selectedSubscription)
             issues.push("Select an Azure subscription.");
         if (!selectedCapacity)
@@ -1630,6 +1664,8 @@ export function DeployWizard() {
             issues.push(`Not an acceptable region. Please select a supported AHDS FHIR region.`);
         return issues;
     }, [
+        invalidJson, config.network_mode, config.private_vnet_prefix,
+        config.private_ssh_public_key, config.scaffolding_only, config.reseed_data, config.reuse_patients, config.skip_activator,
         selectedSubscription,
         selectedCapacity,
         capacities,
@@ -1650,6 +1686,7 @@ export function DeployWizard() {
             return;
         setError("");
     }, [
+        config.network_mode,
         selectedSubscription,
         selectedCapacity,
         config.admin_security_group,
@@ -1661,7 +1698,7 @@ export function DeployWizard() {
         useNamingConvention,
         namingPrefix,
     ]); // eslint-disable-line react-hooks/exhaustive-deps
-    return (<GuidedDeployment config={buildDeploymentConfig()} errors={validationErrors} starting={loading} onStart={startActualDeployment} onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}><div className="deployment-workspace" style={{ display: "flex", flexWrap: "wrap", gap: "32px", position: "relative" }}>
+    return (<GuidedDeployment config={buildDeploymentConfig()} errors={validationErrors} starting={loading} startError={error} onStart={startActualDeployment} onUpdateConfig={(patch) => setConfig((prev) => ({ ...prev, ...patch }))}><div className="deployment-workspace" style={{ display: "flex", flexWrap: "wrap", gap: "32px", position: "relative" }}>
       {/* Main content area */}
       <div style={{ flex: 1, minWidth: 0 }}>
         {loadWarning && (<div style={{
@@ -1802,7 +1839,7 @@ export function DeployWizard() {
             <Card className={styles.section}><CardHeader title={<Typography component="div" variant="subtitle1">Loading capacities and subscriptions...</Typography>}/></Card>
             <Card className={styles.section}><CardHeader title={<Typography component="div" variant="subtitle1">Preparing defaults...</Typography>}/></Card>
           </div>) : (<div className={`${styles.form} deploy-form-grid deploy-compact-padding`}>
-            {continuableRun && (() => {
+            {config.network_mode !== "private" && continuableRun && (() => {
                 const runStatus = (continuableRun.customStatus ?? {}) as Record<string, unknown>;
                 const runConfig = (runStatus.deployConfig ?? {}) as Partial<DeploymentConfig>;
                 const workspace = String(runConfig.fabric_workspace_name || runStatus.workspaceName || "");
@@ -1830,7 +1867,7 @@ export function DeployWizard() {
                 </Card>);
             })()}
             {/* Deployment Presets */}
-            <Card className={`${styles.section} ${styles.sectionFullWidth}`} style={{ overflow: "visible" }}>
+            {config.network_mode !== "private" && <Card className={`${styles.section} ${styles.sectionFullWidth}`} style={{ overflow: "visible" }}>
               <CardHeader title={<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                     <Typography component="div" variant="subtitle1">Deployment Presets</Typography>
                     <Chip component="span" size="small" variant="filled" color="primary" icon={<Bolt />} label={<>Fast start</>}/>
@@ -1851,7 +1888,7 @@ export function DeployWizard() {
                     Zero-data mode deploys Azure/Fabric infrastructure, Microsoft HDS source artifacts, RTI schemas, Eventstreams, and payer definitions. It does not launch Synthea, DICOM, telemetry, claim producers, exports, or ingestion/materialization pipelines.
                   </Typography>)}
               </div>
-            </Card>
+            </Card>}
 
             <div className="deploy-columns-row">
               <div className="deploy-column">
@@ -1957,6 +1994,36 @@ export function DeployWizard() {
                         {subscriptions.map((s) => (<MenuItem key={s.id} value={s.id}>{s.name}</MenuItem>))}
                       </Select>
                     </FormControl>
+                    <FormControl>
+                      <FormLabel id="network-mode-label" htmlFor="network-mode">Network mode</FormLabel>
+                      <Select id="network-mode" labelId="network-mode-label" aria-describedby="network-mode-help"
+                        value={config.network_mode} onChange={(event) => update("network_mode", event.target.value)}>
+                        <MenuItem value="public">Public (default)</MenuItem>
+                        <MenuItem value="auto">Auto (Azure Policy)</MenuItem>
+                        <MenuItem value="private">Private (batch only)</MenuItem>
+                      </Select>
+                      <FormHelperText id="network-mode-help">
+                        Public and Auto stop if policy blocks public access or cannot be checked. Neither creates a private network.
+                      </FormHelperText>
+                    </FormControl>
+                    {config.network_mode === "private" && <>
+                      <Alert severity="warning">
+                        New resource group only. Clinical and imaging batch loads with no telemetry, alerts or add-ons.
+                        The data workspace denies public access. DirectQuery uses a separate Entra-protected reporting workspace.
+                        Storage allows trusted services. The Ubuntu B2 jump VM has a static public IPv4 separate from outbound NAT.
+                        Only your detected public IPv4 can connect on SSH port 22. Review it after preflight.
+                        The VM starts deallocated. Its disk and IP, private endpoints, NAT and the gateway incur charges.
+                        Stage the runner image and pull identity before preflight. Sign in on the temporary runner and configure gateway connections when prompted.
+                      </Alert>
+                      <TextField label="Dedicated VNet (private /16)" size="small" fullWidth value={config.private_vnet_prefix ?? ""}
+                        onChange={e => update("private_vnet_prefix", e.target.value.trim())}/>
+                      <TextField label="Jump host SSH public key" size="small" fullWidth multiline maxRows={3}
+                        helperText="Paste only a .pub file (Ed25519 or RSA). Never paste a private key."
+                        value={config.private_ssh_public_key ?? ""} onChange={e => {
+                          const key = e.target.value.trim();
+                          update("private_ssh_public_key", /^ssh-(ed25519|rsa) /.test(key) ? key : "");
+                        }}/>
+                    </>}
                     <FormControl><FormLabel id="field-deploywizard-3-label" htmlFor="field-deploywizard-3">{<Tooltip title={"The Fabric capacity backing the workspace. Used to pause billing after deployment. Capacities are scanned across all subscriptions."} describeChild><Box component="span">
                           <span className={styles.fieldLabelWithIcon}>
                             <img src="/fabric_16_color.svg" alt="" width={16} height={16}/>
@@ -2092,6 +2159,7 @@ export function DeployWizard() {
                       <FormControlLabel label={"Add resource tags"} control={<Checkbox checked={useTags} onChange={(event) => {
                     const d = { checked: event.target.checked };
                     setUseTags(!!d.checked);
+                    tagsEdited.current = true;
                     if (!d.checked) {
                         update("tags", {});
                         setTagRows([{ name: "", value: "" }]);
@@ -2099,11 +2167,9 @@ export function DeployWizard() {
                 }}/>}/>
                       {useTags && (<div>
                           <TagHistoryPanel onSelect={(tags) => {
-                    const rows = Object.entries(tags).map(([name, value]) => ({ name, value }));
-                    if (rows.length === 0)
-                        rows.push({ name: "", value: "" });
-                    setTagRows(rows);
-                    syncTags(rows);
+                    tagsEdited.current = true;
+                    setTagRows(tagRowsFor(tags));
+                    update("tags", tags);
                 }}/>
                           <div style={{
                     display: "grid",
@@ -2131,12 +2197,13 @@ export function DeployWizard() {
                               <TextField value={row.name} onChange={(event) => {
                         const d = { value: event.target.value };
                         return updateTagRow(i, "name", d.value);
-                    }} placeholder="e.g. SecurityControl" fullWidth size="small"/>
+                    }} placeholder="e.g. Environment" fullWidth size="small"
+                          helperText={row.name.trim().toLowerCase() === "securitycontrol" ? "The backend manages this tag. Your entry will not be sent." : undefined}/>
                               <Typography style={{ color: "var(--m3-colorNeutralForeground3)" }} component="span" variant="body2">:</Typography>
                               <TextField value={row.value} onChange={(event) => {
                         const d = { value: event.target.value };
                         return updateTagRow(i, "value", d.value);
-                    }} placeholder="e.g. Ignore" fullWidth size="small"/>
+                    }} placeholder="e.g. Demo" fullWidth size="small"/>
                               <Button onClick={() => removeTagRow(i)} disabled={tagRows.length === 1 && !row.name && !row.value} variant="text" size="small" startIcon={<Close />}/>
                             </div>))}
                           <Button onClick={addTagRow} style={{ marginTop: "8px" }} variant="text" size="small" startIcon={<Add />}>
@@ -2312,19 +2379,20 @@ export function DeployWizard() {
                 ? "No patient bundles are generated or loaded in scaffolding-only mode."
                 : config.use_cached_synthea
                     ? "The cached canonical fixture contains exactly 100 patients. Patient Count is locked to 100; the FHIR loader still runs."
+                    : config.network_mode === "private" ? "Generates synthetic patients without live device telemetry."
                     : "Generates new randomized patient and medical device telemetry data on-the-fly using an Azure Synthea container."}
                       </Typography>
                     </div>
-                    <FormControl required><FormLabel id="field-deploywizard-9-label" htmlFor="field-deploywizard-9">{<Tooltip title={"Email address for clinical alert notifications via Data Activator (Reflex)."} describeChild><Box component="span">
+                    {config.network_mode !== "private" && <FormControl required><FormLabel id="field-deploywizard-9-label" htmlFor="field-deploywizard-9">{<Tooltip title={"Email address for clinical alert notifications via Data Activator (Reflex)."} describeChild><Box component="span">
                           Alert Email
                         </Box></Tooltip>}</FormLabel>
                       <HistoryInput field="alert-email" value={config.alert_email} onChange={(v) => update("alert_email", v)} placeholder="operator@example.com" type="email" id="field-deploywizard-9"/>
-                    </FormControl>
+                    </FormControl>}
                   </div>
                 </Card>
 
                 {/* Phase & Component Control */}
-                <Card className={`${styles.section} ${styles.cardOptional}`}>
+                {config.network_mode !== "private" && <Card className={`${styles.section} ${styles.cardOptional}`}>
                   <CardHeader className={styles.sectionHeader} title={<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <Typography component="div" variant="subtitle1">Phase &amp; Component Control</Typography>
                         <Chip component="span" size="small" variant="filled" color="default" label={<>Optional</>}/>
@@ -2567,16 +2635,16 @@ export function DeployWizard() {
                       </div>
                     </div>
                   </div>
-                </Card>
+                </Card>}
               </div>
             </div>
 
-            <Card className={`${styles.section} ${styles.cardOptional}`}>
+            {config.network_mode !== "private" && <Card className={`${styles.section} ${styles.cardOptional}`}>
               <CardHeader title={<Typography component="div" variant="subtitle1">Optional add-ons</Typography>} subheader={"Run these after the base deployment, or add them later from a completed deployment's monitor."}/>
               <div className={styles.fieldGroup}>
                 <AddonFields value={config} onChange={(patch) => setConfig((previous) => ({ ...previous, ...patch }))} disabled={loading} adminGroup={config.admin_security_group}/>
               </div>
-            </Card>
+            </Card>}
 
             {error && <div className={styles.error} ref={(el) => el?.scrollIntoView({ behavior: "smooth" })}>{error}</div>}
           </div>)}
@@ -2605,9 +2673,13 @@ export function DeployWizard() {
               <Typography style={{ color: "var(--m3-colorNeutralForeground3)", display: "block", marginBottom: "4px" }} component="span" variant="caption">
                 Directly edit parameters. Note: invalid JSON will prevent deployment.
               </Typography>
-              <textarea value={JSON.stringify(config, null, 2)} onChange={(e) => {
+              {invalidJson && <Alert severity="error" action={<Button onClick={() => setInvalidJson(null)}>Discard invalid edit</Button>}>{invalidJson.error}</Alert>}
+              <textarea aria-label="Raw JSON configuration" value={invalidJson?.value ?? JSON.stringify(config, null, 2)} onChange={(e) => {
                 try {
-                    const parsed = JSON.parse(e.target.value);
+                    const parsed = normalizeDeploymentConfig(JSON.parse(e.target.value));
+                    if (parsed.network_mode === "private" && config.network_mode !== "private") {
+                        beforePrivate.current = config;
+                    }
                     parsed.reseed_data = parsed.reseed_data === true;
                     if (parsed.scaffolding_only) {
                         Object.assign(parsed, {
@@ -2650,10 +2722,15 @@ export function DeployWizard() {
                     if (parsed.use_cached_synthea) {
                         parsed.patient_count = 100;
                     }
+                    tagsEdited.current = true;
+                    setTagRows(tagRowsFor(parsed.tags));
+                    if (Object.keys(parsed.tags).length) setUseTags(true);
+                    setInvalidJson(null);
                     setConfig({ ...parsed, ...getAddonOptions(parsed) });
                 }
-                catch {
-                    // Keep typing, don't crash on invalid JSON.
+                catch (cause) {
+                    setInvalidJson({ value: e.target.value, error: cause instanceof Error && !(cause instanceof SyntaxError)
+                        ? cause.message : "Correct or discard the invalid deployment JSON." });
                 }
             }} style={{
                 width: "100%",
@@ -2716,6 +2793,10 @@ export function DeployWizard() {
                 <Typography style={{ color: "var(--m3-colorNeutralForeground2)" }} component="div" variant="caption">
                   {subscriptions.find(s => s.id === selectedSubscription)?.name?.substring(0, 25) || "<not selected>"}
                 </Typography>
+              </div>
+              <div>
+                <Typography component="div" variant="caption" sx={{ fontWeight: 600 }}>Requested network mode</Typography>
+                <Typography component="div" variant="caption">{config.network_mode}</Typography>
               </div>
               <div>
                 <Typography component="div" variant="caption" sx={{

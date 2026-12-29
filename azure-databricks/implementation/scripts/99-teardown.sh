@@ -36,7 +36,7 @@ echo "  Azure source estate: PRESERVED (FHIR, ADLS source containers, Event Hubs
 read -r -p "Proceed? [y/N] " confirm
 [[ "$confirm" == "y" || "$confirm" == "Y" ]] || { echo "Aborted."; exit 1; }
 
-echo "1. Bundle destroy removes the active schedule and triggered workload resources."
+echo "1. Bundle destroy removes the stream schedule and triggered workload resources."
 
 echo "2. Exporting final validation evidence before destruction..."
 mkdir -p "$ROOT_DIR/.state"

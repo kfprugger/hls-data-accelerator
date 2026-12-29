@@ -5,8 +5,11 @@ param adminGroupObjectId string = ''
 param deployEventHubs bool = true
 param deployAcr bool = true
 
-// Tag required by Azure Policy to allow public network access
 param resourceTags object = {}
+param privateVnetId string = ''
+
+var privateMode = !empty(privateVnetId)
+var includeEventHubs = deployEventHubs && !privateMode
 
 param appNamePrefix string = 'masimo'
 
@@ -14,7 +17,7 @@ param appNamePrefix string = 'masimo'
 param appName string = '${appNamePrefix}${uniqueString(resourceGroup().id)}'
 
 // 1. Event Hub Namespace & Hub
-resource ehNamespace 'Microsoft.EventHub/namespaces@2021-11-01' = if (deployEventHubs) {
+resource ehNamespace 'Microsoft.EventHub/namespaces@2021-11-01' = if (includeEventHubs) {
   name: '${appName}-eh-ns'
   location: location
   tags: resourceTags
@@ -27,20 +30,20 @@ resource ehNamespace 'Microsoft.EventHub/namespaces@2021-11-01' = if (deployEven
 // NOTE: Microsoft.EventHub/namespaces/eventhubs (the hub entity) does NOT
 // support tags and does not inherit them from the namespace. Tags live on the
 // namespace (ehNamespace) above, which is the billable/governed resource.
-resource eventHub 'Microsoft.EventHub/namespaces/eventhubs@2021-11-01' = if (deployEventHubs) {
+resource eventHub 'Microsoft.EventHub/namespaces/eventhubs@2021-11-01' = if (includeEventHubs) {
   parent: ehNamespace
   name: 'telemetry-stream'
   properties: { messageRetentionInDays: 1, partitionCount: 2 }
 }
 
-resource claimEventHub 'Microsoft.EventHub/namespaces/eventhubs@2021-11-01' = if (deployEventHubs) {
+resource claimEventHub 'Microsoft.EventHub/namespaces/eventhubs@2021-11-01' = if (includeEventHubs) {
   parent: ehNamespace
   name: 'claim-stream'
   properties: { messageRetentionInDays: 1, partitionCount: 2 }
 }
 
 // Use namespace-level auth rule for better compatibility
-resource nsAuthRule 'Microsoft.EventHub/namespaces/authorizationRules@2021-11-01' = if (deployEventHubs) {
+resource nsAuthRule 'Microsoft.EventHub/namespaces/authorizationRules@2021-11-01' = if (includeEventHubs) {
   parent: ehNamespace
   name: 'emulator-access'
   properties: { rights: ['Send', 'Listen'] }
@@ -51,8 +54,13 @@ resource acr 'Microsoft.ContainerRegistry/registries@2023-01-01-preview' = if (d
   name: '${appName}acr'
   location: location
   tags: resourceTags
-  sku: { name: 'Basic' }
-  properties: { adminUserEnabled: true }
+  sku: { name: privateMode ? 'Premium' : 'Basic' }
+  properties: {
+    adminUserEnabled: !privateMode
+    publicNetworkAccess: privateMode ? 'Disabled' : null
+    // ACI requires trusted services even with private endpoints and managed identity.
+    networkRuleBypassOptions: privateMode ? 'AzureServices' : null
+  }
 }
 
 // 3. Key Vault (Created Empty initially)
@@ -64,16 +72,73 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-02-01' = {
     sku: { family: 'A', name: 'standard' }
     tenantId: tenantId
     enableRbacAuthorization: true  // Use RBAC instead of access policies
+    publicNetworkAccess: privateMode ? 'Disabled' : null
     accessPolicies: [] 
   }
 }
 
 // 4. Store the Secret
-resource secret 'Microsoft.KeyVault/vaults/secrets@2023-02-01' = if (deployEventHubs) {
+resource secret 'Microsoft.KeyVault/vaults/secrets@2023-02-01' = if (includeEventHubs) {
   parent: keyVault
   name: 'EventHubConnStr'
   properties: {
-    value: deployEventHubs ? nsAuthRule.listKeys().primaryConnectionString : ''
+    value: includeEventHubs ? nsAuthRule!.listKeys().primaryConnectionString : ''
+  }
+}
+
+module vaultEndpoint 'private-endpoint.bicep' = if (privateMode) {
+  name: 'pe-vault'
+  params: {
+    name: 'pe-vault'
+    location: location
+    privateVnetId: privateVnetId
+    targetId: keyVault.id
+    groupId: 'vault'
+    zones: ['privatelink.vaultcore.azure.net']
+    resourceTags: resourceTags
+  }
+}
+
+module acrEndpoint 'private-endpoint.bicep' = if (privateMode && deployAcr) {
+  name: 'pe-acr'
+  params: {
+    name: 'pe-acr'
+    location: location
+    privateVnetId: privateVnetId
+    targetId: acr.id
+    groupId: 'registry'
+    zones: ['privatelink.azurecr.io']
+    resourceTags: resourceTags
+  }
+}
+
+resource buildPool 'Microsoft.ContainerRegistry/registries/agentPools@2025-03-01-preview' = if (privateMode && deployAcr) {
+  parent: acr
+  name: 'hlsbuild'
+  location: location
+  tags: resourceTags
+  properties: {
+    count: 1
+    os: 'Linux'
+    tier: 'S1'
+    virtualNetworkSubnetResourceId: '${privateVnetId}/subnets/snet-acr'
+  }
+  dependsOn: [acrEndpoint]
+}
+
+resource aciPullIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (privateMode && deployAcr) {
+  name: 'id-aci-acr-pull'
+  location: location
+  tags: resourceTags
+}
+
+resource aciPullRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (privateMode && deployAcr) {
+  name: guid(acr.id, aciPullIdentity.id, '7f951dda-4ed3-4680-a7ca-43fe172d538d')
+  scope: acr
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')
+    principalId: aciPullIdentity!.properties.principalId
+    principalType: 'ServicePrincipal'
   }
 }
 
@@ -126,7 +191,7 @@ resource kvAdminRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
 }
 
 // Azure Event Hubs Data Owner for admin group
-resource ehDataOwnerRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(adminGroupObjectId) && deployEventHubs) {
+resource ehDataOwnerRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(adminGroupObjectId) && includeEventHubs) {
   name: guid(ehNamespace.id, adminGroupObjectId, 'f526a384-b230-433a-b45c-95f59c4a2dec')
   scope: ehNamespace
   properties: {
@@ -137,9 +202,10 @@ resource ehDataOwnerRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = 
 }
 
 // --- OUTPUTS ---
-output acrLoginServer string = deployAcr ? acr.properties.loginServer : ''
+output acrLoginServer string = deployAcr ? acr!.properties.loginServer : ''
 output acrName string = deployAcr ? acr.name : ''
-output eventHubName string = deployEventHubs ? eventHub.name : ''
-output claimEventHubName string = deployEventHubs ? claimEventHub.name : ''
-output eventHubNamespace string = deployEventHubs ? ehNamespace.name : ''
+output eventHubName string = includeEventHubs ? eventHub.name : ''
+output claimEventHubName string = includeEventHubs ? claimEventHub.name : ''
+output eventHubNamespace string = includeEventHubs ? ehNamespace.name : ''
 output keyVaultName string = keyVault.name
+output privateVnetId string = privateVnetId

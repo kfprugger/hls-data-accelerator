@@ -62,28 +62,19 @@ class PolicyTagTests(unittest.TestCase):
         )
 
 
-    def test_deploy_all_arg_builder_emits_tags_hashtable_for_normalized_tags(self) -> None:
-        normalized_tags = self.policy_tags.normalize_policy_tags({})
-
-        command = self.deploy_command(self.base_deploy_config(tags=normalized_tags))
-
-        self.assertIn("-Tags @{'SecurityControl'='Ignore'}", command)
-        self.assertNotIn(" -File ", command)
-
-    def test_deploy_all_arg_builder_normalizes_empty_tags_before_launch_args(self) -> None:
-        command = self.deploy_command(self.base_deploy_config(tags={}))
-
-        self.assertIn("-Tags @{'SecurityControl'='Ignore'}", command)
-        self.assertIn("'SecurityControl'='Ignore'", command)
-
-    def test_deploy_all_arg_builder_forces_security_control_ignore_for_caller_tags(self) -> None:
-        command = self.deploy_command(
-            self.base_deploy_config(tags={"Owner": "clinical", "SecurityControl": "Audit"})
-        )
-
-        self.assertIn("'Owner'='clinical'", command)
-        self.assertIn("'SecurityControl'='Ignore'", command)
-        self.assertNotIn("'SecurityControl'='Audit'", command)
+    def test_network_mode_forwarded_without_policy_exemption(self) -> None:
+        for mode in ("auto", "public", "private"):
+            with self.subTest(mode=mode):
+                config = self.base_deploy_config(network_mode=mode, tags={"securityCONTROL": "Ignore"})
+                args = self.invoke_powershell._build_deploy_args(config)
+                self.assertIn("-File", args)
+                self.assertEqual(args[args.index("-NetworkMode") + 1], mode)
+                self.assertNotIn("Ignore", " ".join(args))
+                config["tags"]["Owner"] = "clinical"
+                command = self.deploy_command(config)
+                self.assertIn(f"-NetworkMode '{mode}'", command)
+                self.assertIn("'Owner'='clinical'", command)
+                self.assertNotIn("securitycontrol", command.lower())
 
     def test_deploy_all_arg_builder_preserves_and_escapes_custom_tags(self) -> None:
         normalized_tags = self.policy_tags.normalize_policy_tags(
@@ -101,7 +92,8 @@ class PolicyTagTests(unittest.TestCase):
         self.assertIn("-AlertEmail 'ops''team@example.com'", command)
         self.assertIn("'Owner'='Joey''s Lab'", command)
         self.assertIn("'CostCenter'='hds'", command)
-        self.assertIn("'SecurityControl'='Ignore'", command)
+        self.assertIn("-NetworkMode 'public'", command)
+        self.assertNotIn("SecurityControl", command)
 
 
 

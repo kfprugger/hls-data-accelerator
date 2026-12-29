@@ -8,14 +8,13 @@ REQUIRED_POLICY_TAG_KEY = "SecurityControl"
 REQUIRED_POLICY_TAG_VALUE = "Ignore"
 
 
-def normalize_policy_tags(tags: Mapping[str, str] | None) -> dict[str, str]:
-    """Return deployment tags with the required Azure Policy bypass tag.
+def user_tags(tags: Mapping[str, str] | None) -> dict[str, str]:
+    """Exclude the reserved Azure tag, including variants from old drafts."""
+    return {k: v for k, v in (tags or {}).items() if k.strip().lower() != REQUIRED_POLICY_TAG_KEY.lower()}
 
-    Caller-provided tags are preserved except SecurityControl, which is forced
-    to the value required by the deployment Azure Policy exemption. The
-    localhost orchestrator must not launch a run that can recreate the Event Hub
-    namespace without this bypass tag.
-    """
-    normalized = dict(tags or {})
+
+def normalize_policy_tags(tags: Mapping[str, str] | None) -> dict[str, str]:
+    """Apply only to a deployment already approved for public access."""
+    normalized = user_tags(tags)
     normalized[REQUIRED_POLICY_TAG_KEY] = REQUIRED_POLICY_TAG_VALUE
     return normalized

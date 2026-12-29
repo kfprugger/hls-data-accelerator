@@ -9,10 +9,32 @@ param (
     [string]$SpnTenantId = "",
     [string]$FabricWorkspaceName = "",
     [switch]$SkipTelemetry,
-    [switch]$SkipEmulator
+    [switch]$SkipEmulator,
+    [ValidateSet('public','private')][string]$NetworkMode = 'public',
+    [string]$ExpectedSubscriptionId = "",
+    [string]$ExpectedTenantId = ""
 )
 
 $ErrorActionPreference = "Stop"
+$privateMode = $NetworkMode -eq 'private'
+$privateVnetId = if ($privateMode) { $env:HLS_PRIVATE_VNET_ID } else { '' }
+if ($privateMode -or $env:HLS_PRIVATE_DEPLOYMENT -eq '1') {
+    . (Join-Path $PSScriptRoot '../utilities/network-mode.ps1')
+    $network = Resolve-HlsNetworkMode -NetworkMode $NetworkMode -SubscriptionId $ExpectedSubscriptionId `
+        -TenantId $ExpectedTenantId -ResourceGroupName $ResourceGroupName
+    if (-not $privateMode -or $network.resolved -ne 'private' -or $env:HLS_PRIVATE_DEPLOYMENT -ne '1' -or
+        [string]::IsNullOrWhiteSpace($env:HLS_PRIVATE_VNET_ID)) {
+        throw 'Private infrastructure requires the authorized private deployment runner.'
+    }
+    if (-not $SkipTelemetry -or -not $SkipEmulator) {
+        throw 'Private batch deployments require -SkipTelemetry and -SkipEmulator.'
+    }
+    if ($Tags['SecurityControl'] -eq 'Ignore') { throw 'Private deployments cannot bypass security policy.' }
+    $context = az account show --query '{id:id,tenant:tenantId}' -o json | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $context.id -ne $ExpectedSubscriptionId -or $context.tenant -ne $ExpectedTenantId) {
+        throw 'The private runner Azure CLI context does not match the deployment.'
+    }
+}
 
 # Sanitize and truncate FabricWorkspaceName to form appNamePrefix
 $appNamePrefix = "masimo"
@@ -241,6 +263,7 @@ $tagsParamContent = @{
 $tagsParamContent | ConvertTo-Json -Depth 5 | Set-Content $tagsParamFile -Encoding utf8
 $tagsParamRef = "@$tagsParamFile"
 
+if (-not $privateMode) {
 Write-Host "--- STEP 1: GENERATING PYTHON CODE ---" -ForegroundColor Cyan
 
 # 1.1 Python Code - Using Managed Identity for Event Hub (no connection strings needed)
@@ -388,6 +411,7 @@ WORKDIR /app
 CMD ["python", "-u", "emulator.py"]
 "@
 Set-Content -Path "Dockerfile" -Value $dockerfile
+}
 
 # Helper to check if a deployment succeeded and retrieve its outputs
 function Get-ExistingDeploymentOutputs {
@@ -406,9 +430,16 @@ function Get-ExistingDeploymentOutputs {
 }
 
 Write-Host "--- STEP 2: DEPLOYING INFRASTRUCTURE ---" -ForegroundColor Cyan
-az group create --name $ResourceGroupName --location $Location | Out-Null
+if (-not $privateMode) {
+    az group create --name $ResourceGroupName --location $Location | Out-Null
+}
 
 $existingInfraOutputs = Get-ExistingDeploymentOutputs -ResourceGroup $ResourceGroupName -DeploymentName "infra"
+if ($existingInfraOutputs -and [string]$existingInfraOutputs.privateVnetId.value -ne $privateVnetId) {
+    throw 'The existing infrastructure uses a different network. Use a new resource group.'
+}
+# Reconcile private resources and reactivate the dedicated build pool on a retry.
+if ($privateMode) { $existingInfraOutputs = $null }
 $infra = $null
 
 if ($existingInfraOutputs) {
@@ -418,7 +449,7 @@ if ($existingInfraOutputs) {
     # Purge only soft-deleted vaults that belonged to this deployment's resource
     # group. Prefix matching can irreversibly purge unrelated deployments.
     $deletedVaults = @()
-    $deletedVaultJson = az keyvault list-deleted -o json 2>$null
+    $deletedVaultJson = if (-not $privateMode) { az keyvault list-deleted -o json 2>$null }
     if ($LASTEXITCODE -eq 0 -and $deletedVaultJson) {
         $resourceGroupPattern = "/resourceGroups/$([regex]::Escape($ResourceGroupName))/"
         $deletedVaults = @($deletedVaultJson | ConvertFrom-Json | Where-Object {
@@ -452,6 +483,9 @@ if ($existingInfraOutputs) {
     $bicepParams = @("--parameters", "adminGroupObjectId=$adminGroupObjectId", "--parameters", $tagsParamRef, "--parameters", "appNamePrefix=$appNamePrefix")
     if ($SkipTelemetry) {
         $bicepParams += @("--parameters", "deployEventHubs=false")
+    }
+    if ($privateMode) {
+        $bicepParams += @("--parameters", "privateVnetId=$env:HLS_PRIVATE_VNET_ID", "location=$Location")
     }
 
     $infra = Invoke-ArmGroupDeployment `
@@ -499,14 +533,20 @@ $acrLoginServer = $infraJson.acrLoginServer.value
 $ehName = $infraJson.eventHubName.value
 $ehNamespace = $infraJson.eventHubNamespace.value
 $kvName = $infraJson.keyVaultName.value
+if ($privateMode -and ($infraJson.privateVnetId.value -ne $env:HLS_PRIVATE_VNET_ID -or -not $acrName -or $ehNamespace)) {
+    throw 'Private batch infrastructure outputs do not match the runner network.'
+}
 
 # Store SPN secrets in Key Vault if provided
 if ($SpnClientId -and $SpnClientSecret) {
     Write-Host "  [Key Vault] Storing SPN credentials securely in '$kvName'..." -ForegroundColor White
     az keyvault secret set --vault-name $kvName --name "SpnClientId" --value $SpnClientId --only-show-errors | Out-Null
+    if ($privateMode -and $LASTEXITCODE) { throw 'Cannot save client ID to the private vault.' }
     az keyvault secret set --vault-name $kvName --name "SpnClientSecret" --value $SpnClientSecret --only-show-errors | Out-Null
+    if ($privateMode -and $LASTEXITCODE) { throw 'Cannot save client secret to the private vault.' }
     if ($SpnTenantId) {
         az keyvault secret set --vault-name $kvName --name "SpnTenantId" --value $SpnTenantId --only-show-errors | Out-Null
+        if ($privateMode -and $LASTEXITCODE) { throw 'Cannot save tenant ID to the private vault.' }
     }
     Write-Host "  ✓ SPN credentials saved as Key Vault secrets" -ForegroundColor Green
 }
@@ -517,10 +557,12 @@ if (-not $SkipTelemetry) {
         exit 1
     }
     Write-Host "Infrastructure ready. Event Hub Namespace: $ehNamespace" -ForegroundColor Green
+} elseif ($privateMode) {
+    Write-Host "Private registry and Key Vault ready. Telemetry is disabled." -ForegroundColor Green
 } else {
     Write-Host "Infrastructure ready (Telemetry/ACR skipped)." -ForegroundColor Green
 }
-if ($SkipEmulator) {
+if ($SkipEmulator -and -not $privateMode) {
     $emulatorProbeOutput = @(az container show --resource-group $ResourceGroupName --name "masimo-emulator-grp" --query name -o tsv --only-show-errors 2>&1)
     $emulatorProbeExitCode = $LASTEXITCODE
     $emulatorProbeText = ($emulatorProbeOutput -join "`n").Trim()

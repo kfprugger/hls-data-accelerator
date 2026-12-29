@@ -7,6 +7,9 @@
 
 param (
     [string]$FabricWorkspaceName = "",
+    [string]$ResourceGroupName = "rg-medtech-rti-fhir",
+    [string]$CardiologyResourceGroup = "",
+    [ValidateSet('auto','public','private')][string]$NetworkMode = 'public',
     [string]$Location = "eastus",
     [string]$AdminSecurityGroup = "",
     [string]$DicomToolkitPath = "",
@@ -105,6 +108,22 @@ $warnings = @()
 $checks = @()
 $azCliAccount = $null
 $azPsContext = $null
+
+# Provider checks below can register providers. Resolve policy before any writes.
+. (Join-Path $PSScriptRoot 'utilities/network-mode.ps1')
+$policySubscription = $ExpectedSubscriptionId
+if (-not $policySubscription -and $NetworkMode -ne 'private' -and (Get-Command az -ErrorAction SilentlyContinue)) {
+    $policySubscription = az account show --query id -o tsv 2>$null
+}
+$network = Resolve-HlsNetworkMode -NetworkMode $NetworkMode -SubscriptionId $policySubscription `
+    -TenantId $ExpectedTenantId -ResourceGroupName $ResourceGroupName -CardiologyResourceGroup $CardiologyResourceGroup -Preflight
+$networkDetail = "$($network.requested) -> $($network.resolved). $($network.reason)"
+$checks += @{ name = 'Network mode'; status = $(if ($network.allowed) { 'pass' } else { 'fail' }); detail = $networkDetail }
+if (-not $network.allowed) {
+    $failures += $networkDetail
+    @{ passed = $false; checks = $checks; failures = $failures; warnings = $warnings; network_mode = $network } | ConvertTo-Json -Depth 5
+    exit 1
+}
 
 # 0. Host architecture visibility
 try {
@@ -517,6 +536,7 @@ Write-Host ""
 # Output JSON result for the API
 $result = @{
     passed   = ($failures.Count -eq 0)
+    network_mode = $network
     checks   = $checks
     failures = $failures
     warnings = $warnings

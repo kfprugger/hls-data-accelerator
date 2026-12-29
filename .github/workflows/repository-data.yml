@@ -42,6 +42,13 @@ jobs:
           model = EnvConfigModel.from_str('{"storage":{"secondary_lake":{"location":"Files/Secondary"}}}')
           assert model.secondary_lake_location == 'Files/Secondary'
           PY
+      - name: Exercise Databricks acceptance and schedule controls
+        run: python -m unittest discover -s azure-databricks/tests -p 'test_stream_acceptance.py'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Exercise wizard network mode decisions
+        run: node --test orchestrator-ui/src/networkMode.test.mjs
       - name: Exercise backend regressions
         working-directory: orchestrator
         run: python -m unittest discover -s tests -p 'test_*.py'

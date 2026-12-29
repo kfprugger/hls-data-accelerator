@@ -10,6 +10,8 @@ services:
       - http://localhost:5173
       - http://127.0.0.1:5173
       - https://key-light-c976f47909-westus2.webapp.fabricapps.net
+      - https://dense-bough-fd06f1d035-westus2.webapp.fabricapps.net
+      - https://honey-dew-4faac30dce-westus2.webapp.fabricapps.net
   data:
     enabled: true
     dialect: mssql
